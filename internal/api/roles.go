@@ -141,6 +141,10 @@ func (h *api) updateRole(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		if liftsOwnDeny(before, m.Org.ID, p.User.ID, id, before.RoleRules(id), after.RoleRules(id)) {
+			denied = policy.ErrEscalation
+			return denied
+		}
 		// Wherever the role takes effect, the writer must already hold what it now grants.
 		if !isOrgRole(before, m.Org.ID, p.User.ID, store.RoleOwner) {
 			rights := before.Rights(p.User.ID)
@@ -175,12 +179,28 @@ func (h *api) deleteRole(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	p, _ := auth.PrincipalFrom(r.Context())
+	var denied error
 	if !h.commit(w, r, func(tx *store.Store) error {
+		if err := tx.LockOrg(r.Context(), m.Org.ID); err != nil {
+			return err
+		}
+		z, err := txIAM(r.Context(), tx)
+		if err != nil {
+			return err
+		}
+		if liftsOwnDeny(z, m.Org.ID, p.User.ID, id, z.RoleRules(id), nil) {
+			denied = policy.ErrEscalation
+			return denied
+		}
 		if err := tx.DeleteRole(r.Context(), m.Org.ID, id); err != nil {
 			return err
 		}
 		return tx.Audit(r.Context(), auditEntry(r, &m.Org.ID, store.ActionRoleDelete, authz.RoleObject(id), store.ResultAllowed))
 	}) {
+		if denied != nil {
+			h.auditDenied(r, m.Org.ID, authz.RoleObject(id), store.ActionRoleDelete)
+		}
 		return
 	}
 	h.fleet.NotifyOrg(m.Org.ID)

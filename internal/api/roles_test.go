@@ -254,3 +254,29 @@ func TestGrantChecksSeeUnreloadedState(t *testing.T) {
 		t.Fatalf("grant with unreloaded deny: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// A deny bound to an org admin may only be lifted by an owner, whether through the binding or the role itself.
+func TestAdminCannotLiftOwnDenyThroughRole(t *testing.T) {
+	e := newEnv(t)
+	_, ownerTok := e.user("alice")
+	admin, adminTok := e.user("bob")
+	org := e.createOrg(ownerTok, "Acme")
+	e.addMember(org, admin, store.RoleAdmin)
+	deny := `{"name":"no-delete","rules":[{"effect":"deny","actions":["compute:vm:delete"],"resources":["obs:*:*:*"]}]}`
+	role := e.createRole(ownerTok, org, deny)
+	other := e.createRole(ownerTok, org, `{"name":"other","rules":[{"effect":"deny","actions":["compute:vm:delete"],"resources":["obs:*:*:*"]}]}`)
+	e.bindRole(e.orgAccount(org), admin, role)
+	lifted := `{"name":"no-delete","rules":[]}`
+	if rec := e.send("PUT", rolePath(org, role), adminTok, lifted); rec.Code != 403 {
+		t.Fatalf("admin strips own deny: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.do("DELETE", rolePath(org, role), adminTok); rec.Code != 403 {
+		t.Fatalf("admin deletes own deny role: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.send("PUT", rolePath(org, other), adminTok, `{"name":"other","rules":[]}`); rec.Code != 204 {
+		t.Fatalf("admin edits a role not bound to them: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.send("PUT", rolePath(org, role), ownerTok, lifted); rec.Code != 204 {
+		t.Fatalf("owner lifts: %d %s", rec.Code, rec.Body.String())
+	}
+}

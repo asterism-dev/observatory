@@ -122,11 +122,13 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		cur, err := tx.Membership(r.Context(), m.Org.ID, p.User.ID)
-		if err != nil {
+		caller, err := tx.ShareLockMember(r.Context(), m.Org.ID, p.User.ID)
+		if errors.Is(err, store.ErrNotMember) {
+			return errForbidden
+		} else if err != nil {
 			return err
 		}
-		if !leaving && privileged(current) && cur.Role != store.RoleOwner {
+		if !leaving && privileged(current) && caller != store.RoleOwner {
 			removeErr = errForbidden
 			return removeErr
 		}

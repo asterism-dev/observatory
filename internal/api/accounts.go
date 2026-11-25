@@ -121,19 +121,25 @@ func (h *api) meAccounts(user uuid.UUID) []meAccountJSON {
 		if !a.Platform {
 			j.OrgID = &a.OrgID
 		}
-		// Conditional allows can match without context (negated operators, Null, time windows), so only unconditional ones count.
-		rights := h.iam.Rights(user)
-		probe := policy.Rights{UserID: rights.UserID, UserEmail: rights.UserEmail, Accounts: map[uuid.UUID][]policy.Rule{
-			a.ID: slices.DeleteFunc(slices.Clone(rights.Accounts[a.ID]), func(r policy.Rule) bool { return r.Effect == policy.Allow && len(r.Conditions) > 0 }),
-		}}
-		for _, action := range policy.Actions {
-			svc, rest, _ := strings.Cut(action, ":")
-			typ, _, _ := strings.Cut(rest, ":")
-			if policy.Decide(probe, policy.Request{Acting: a.ID, Action: action, Resource: policy.NewID(svc, a.ID, typ, uuid.Nil.String())}).Allowed {
-				j.Permissions = append(j.Permissions, action)
-			}
-		}
+		j.Permissions = append(j.Permissions, heldActions(h.iam.Rights(user), a.ID)...)
 		out = append(out, j)
+	}
+	return out
+}
+
+// heldActions lists the actions rights allow in acc on its own resources without any condition or resource restriction.
+func heldActions(rights policy.Rights, acc uuid.UUID) []string {
+	// Conditional allows can match without context (negated operators, Null, time windows), so only unconditional ones count.
+	probe := policy.Rights{UserID: rights.UserID, UserEmail: rights.UserEmail, Accounts: map[uuid.UUID][]policy.Rule{
+		acc: slices.DeleteFunc(slices.Clone(rights.Accounts[acc]), func(r policy.Rule) bool { return r.Effect == policy.Allow && len(r.Conditions) > 0 }),
+	}}
+	var out []string
+	for _, action := range policy.Actions {
+		svc, rest, _ := strings.Cut(action, ":")
+		typ, _, _ := strings.Cut(rest, ":")
+		if policy.Decide(probe, policy.Request{Acting: acc, Action: action, Resource: policy.NewID(svc, acc, typ, uuid.Nil.String())}).Allowed {
+			out = append(out, action)
+		}
 	}
 	return out
 }

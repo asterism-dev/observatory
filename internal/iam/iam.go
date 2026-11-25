@@ -229,6 +229,14 @@ func (s *Service) RoleAccounts(role uuid.UUID) []uuid.UUID {
 	return out
 }
 
+// RoleBoundTo reports whether role takes effect for user in any account.
+func (s *Service) RoleBoundTo(role, user uuid.UUID) bool {
+	st := s.cur.Load()
+	return slices.ContainsFunc(st.snap.Bindings, func(b store.AccountBinding) bool {
+		return b.UserID == user && b.RoleID != nil && st.reaches(*b.RoleID, role, map[uuid.UUID]bool{})
+	})
+}
+
 func (st *state) reaches(from, to uuid.UUID, seen map[uuid.UUID]bool) bool {
 	if from == to {
 		return true

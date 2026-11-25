@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"slices"
 	"time"
 
@@ -62,24 +63,38 @@ func checkGrant(z *iam.Service, user uuid.UUID, acc store.Account, builtin strin
 	if isOrgRole(z, acc.OrgID, user, store.RoleOwner) {
 		return nil
 	}
-	var rules []policy.Rule
-	switch {
-	case role != nil:
-		rules = z.RoleRules(*role)
-		// CanGrant lets denies through; who they restrict is for org admins to decide.
-		if hasDeny(rules) && !isOrgRole(z, acc.OrgID, user, store.RoleAdmin) {
-			return policy.ErrEscalation
-		}
-	case builtin == "admin":
-		rules = []policy.Rule{{Effect: policy.Allow, Actions: []string{"iam:*"}, Resources: []string{"obs:iam:${account}:*"}}}
-	}
 	rights := z.Rights(user)
+	if role == nil {
+		// Built-in roles use service wildcards CanGrant can't match against concrete holdings, so compare what each allows in acc.
+		held := heldActions(rights, acc.ID)
+		for _, a := range heldActions(policy.Rights{Accounts: map[uuid.UUID][]policy.Rule{acc.ID: policy.BuiltinRole(builtin)}}, acc.ID) {
+			if !slices.Contains(held, a) {
+				return policy.ErrEscalation
+			}
+		}
+		return nil
+	}
+	rules := z.RoleRules(*role)
+	// CanGrant lets denies through; who they restrict is for org admins to decide.
+	if hasDeny(rules) && !isOrgRole(z, acc.OrgID, user, store.RoleAdmin) {
+		return policy.ErrEscalation
+	}
 	for _, rule := range rules {
 		if policy.CanGrant(rights, acc.ID, rule) != nil {
 			return policy.ErrEscalation
 		}
 	}
 	return nil
+}
+
+// liftsOwnDeny reports whether a role change drops a deny of before while the role applies to user; only org owners may do that.
+func liftsOwnDeny(z *iam.Service, org, user, role uuid.UUID, before, after []policy.Rule) bool {
+	if isOrgRole(z, org, user, store.RoleOwner) || !z.RoleBoundTo(role, user) {
+		return false
+	}
+	return slices.ContainsFunc(before, func(d policy.Rule) bool {
+		return d.Effect == policy.Deny && !slices.ContainsFunc(after, func(r policy.Rule) bool { return reflect.DeepEqual(r, d) })
+	})
 }
 
 // auditEscalation writes a denied audit row when err refused a grant; commit already answered the request.

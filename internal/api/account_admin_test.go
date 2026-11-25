@@ -199,14 +199,18 @@ func TestBindingEscalationRefused(t *testing.T) {
 	carol, carolTok := e.user("carol")
 	dave, daveTok := e.user("dave")
 	outsider, _ := e.user("erin")
+	iamer, iamerTok := e.user("frank")
+	orgAdmin, orgAdminTok := e.user("gina")
 	org := e.createOrg(ownerTok, "Acme")
-	for _, u := range []store.User{bob, carol, dave} {
+	for _, u := range []store.User{bob, carol, dave, iamer} {
 		e.addMember(org, u, store.RoleMember)
 	}
+	e.addMember(org, orgAdmin, store.RoleAdmin)
 	ml := e.createAccount(ownerTok, org, "ml")
 	e.bindAccount(ml, bob, "admin")
 	binder := e.customRole(org, "binder", "allow", "iam:binding:*", "obs:iam:${account}:*")
 	e.bindRole(ml, dave, binder)
+	e.bindRole(ml, iamer, e.customRole(org, "iam", "allow", "iam:*", "obs:iam:${account}:*"))
 	wide := e.customRole(org, "wide", "allow", "iam:*", "obs:iam:*:*")
 	path := accPath(ml, "/bindings")
 	body := func(u store.User, kind, v string) string {
@@ -216,8 +220,20 @@ func TestBindingEscalationRefused(t *testing.T) {
 	if rec := e.send("POST", path, daveTok, body(carol, "builtin", "admin")); rec.Code != 403 {
 		t.Fatalf("binder grants admin: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.send("POST", path, daveTok, body(carol, "builtin", "member")); rec.Code != 201 {
-		t.Fatalf("binder grants member: %d %s", rec.Code, rec.Body.String())
+	// A built-in role grants what it holds: binding rights alone hand out none of it.
+	for _, builtin := range []string{"viewer", "member"} {
+		if rec := e.send("POST", path, daveTok, body(carol, "builtin", builtin)); rec.Code != 403 {
+			t.Fatalf("binder grants %s: %d %s", builtin, rec.Code, rec.Body.String())
+		}
+		if rec := e.send("POST", path, daveTok, body(dave, "builtin", builtin)); rec.Code != 403 {
+			t.Fatalf("binder self-grants %s: %d %s", builtin, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := e.send("POST", path, iamerTok, body(iamer, "builtin", "admin")); rec.Code != 403 {
+		t.Fatalf("iam holder self-grants admin: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.send("POST", path, orgAdminTok, body(carol, "builtin", "member")); rec.Code != 201 {
+		t.Fatalf("org admin grants member: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := e.send("POST", path, bobTok, body(carol, "roleId", wide.String())); rec.Code != 403 {
 		t.Fatalf("account admin grants wider role: %d %s", rec.Code, rec.Body.String())
@@ -246,7 +262,7 @@ func TestBindingEscalationRefused(t *testing.T) {
 		RoleID              *string
 	}
 	decode(t, e.do("GET", path, bobTok), &list)
-	if len(list) != 6 {
+	if len(list) != 7 {
 		t.Fatalf("list: %+v", list)
 	}
 	if got := e.bindingsOf(carol); !slices.Equal(got, []string{"ml:admin", "ml:member"}) {
