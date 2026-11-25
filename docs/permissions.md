@@ -239,8 +239,8 @@ acting in the VM's account:
   integrations, since nobody's rights allow them.
 - Rights are re-evaluated on every push to the node, so a removed binding or share takes the items away. Removing a
   member, or their binding, removes the env and integrations from the VMs they created at the next push.
-- Boot checks run without request keys. Allows conditioned on `obs:SourceIp`, `obs:SecureTransport` or
-  `obs:CurrentTime` never apply at boot; denies on those keys do.
+- Boot checks carry no `obs:SourceIp` or `obs:SecureTransport`: allows conditioned on them never apply at boot, denies
+  on them always do. `obs:CurrentTime` is the time of the push.
 
 ## Devices
 
