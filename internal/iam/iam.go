@@ -22,10 +22,10 @@ type state struct {
 
 // Service swaps an immutable snapshot atomically on Reload.
 type Service struct {
-	load func(context.Context) (store.IAMSnapshot, error)
-	mu   sync.Mutex
-	cur  atomic.Pointer[state]
-	hook func(context.Context)
+	load  func(context.Context) (store.IAMSnapshot, error)
+	mu    sync.Mutex
+	cur   atomic.Pointer[state]
+	hooks []func(context.Context)
 }
 
 func New(ctx context.Context, load func(context.Context) (store.IAMSnapshot, error)) (*Service, error) {
@@ -46,17 +46,17 @@ func (s *Service) Reload(ctx context.Context) error {
 		return err
 	}
 	s.cur.Store(build(snap))
-	if s.hook != nil {
-		s.hook(ctx)
+	for _, fn := range s.hooks {
+		fn(ctx)
 	}
 	return nil
 }
 
-// OnReload runs fn after every successful reload, under the reload lock.
+// OnReload adds fn to run after every successful reload, under the reload lock.
 func (s *Service) OnReload(fn func(context.Context)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.hook = fn
+	s.hooks = append(s.hooks, fn)
 }
 
 func build(snap store.IAMSnapshot) *state {
@@ -236,6 +236,10 @@ func (s *Service) Can(user, acting uuid.UUID, action string, id policy.ID, ctx p
 
 // CanConnect decides device access to v and whether user's SSH keys boot with v.
 func (s *Service) CanConnect(user uuid.UUID, v store.VM) bool {
+	// Acting in the VM's own account, Decide allows only on the user's rules there; skipping the rest saves its allocations.
+	if len(s.Rights(user).Accounts[v.AccountID]) == 0 {
+		return false
+	}
 	id := policy.NewID("compute", v.AccountID, "vm", v.ID.String())
 	return s.Can(user, v.AccountID, "compute:vm:connect", id, policy.ResourceContext(v.Tags, v.CreatedBy)).Allowed
 }

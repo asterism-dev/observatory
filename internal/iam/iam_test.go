@@ -151,3 +151,17 @@ func TestOnReloadRunsAfterSuccessfulSwap(t *testing.T) {
 		t.Fatalf("failed reload: %v, %d calls", err, calls)
 	}
 }
+
+func TestOnReloadRunsEveryHook(t *testing.T) {
+	snap, _ := snapshot()
+	s, err := iam.New(context.Background(), func(context.Context) (store.IAMSnapshot, error) { return snap, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ran []int
+	s.OnReload(func(context.Context) { ran = append(ran, 1) })
+	s.OnReload(func(context.Context) { ran = append(ran, 2) })
+	if err := s.Reload(context.Background()); err != nil || len(ran) != 2 {
+		t.Fatalf("reload: %v, hooks ran %v", err, ran)
+	}
+}

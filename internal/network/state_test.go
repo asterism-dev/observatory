@@ -561,3 +561,23 @@ func TestAllowListFollowsConnectRule(t *testing.T) {
 		t.Errorf("port %+v", p)
 	}
 }
+
+// Connect is decided in the VM's own account: a share from it grants neither device reach nor SSH keys.
+func TestShareGrantsNoConnect(t *testing.T) {
+	f := newFixture(t)
+	ops := f.account("ops")
+	def, _ := f.iam.AccountByName(f.orgA, "default")
+	if _, err := f.s.CreateAccountShare(context.Background(), store.AccountShare{Owner: ops.ID, Grantees: []uuid.UUID{def.ID},
+		Rule: policy.Rule{Effect: policy.Allow, Actions: []string{"compute:vm:connect"}, Resources: []string{"obs:compute:${account}:vm/*"}}}); err != nil {
+		t.Fatal(err)
+	}
+	d := f.device(f.orgA, f.a1, "laptop")
+	v := f.accountVM(ops.ID, "v")
+	st := f.state()
+	if !slices.ContainsFunc(f.iam.Rights(f.a1).Shares, func(sh policy.Share) bool { return sh.Owner == ops.ID }) {
+		t.Fatal("share not in a1's rights")
+	}
+	if allowed(t, st, v, d) || f.iam.CanConnect(f.a1, v) {
+		t.Error("share granted connect")
+	}
+}
