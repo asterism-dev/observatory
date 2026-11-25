@@ -237,7 +237,10 @@ acting in the VM's account:
   other accounts by account name, then the oldest.
 - A VM without a known creator keeps its own account's variables unchecked, gets nothing from other accounts and no
   integrations, since nobody's rights allow them.
-- Rights are re-evaluated on every push to the node, so a removed binding or share takes the items away.
+- Rights are re-evaluated on every push to the node, so a removed binding or share takes the items away. Removing a
+  member, or their binding, removes the env and integrations from the VMs they created at the next push.
+- Boot checks run without request keys. Allows conditioned on `obs:SourceIp`, `obs:SecureTransport` or
+  `obs:CurrentTime` never apply at boot; denies on those keys do.
 
 ## Devices
 
@@ -266,7 +269,8 @@ Org roles only cover administration of the org; they grant nothing on resources,
   time the creator must still be a member who may invite, and still pass the escalation rule for the bindings;
   otherwise the invite is invalid. An account or role deleted meanwhile voids it.
 - Removing a member leaves what they created in its accounts; nothing blocks the removal. Their bindings, devices and
-  subscriptions in the org go, and their telemetry tokens are revoked.
+  subscriptions in the org go, and their telemetry tokens are revoked. The env and integrations of the VMs they created
+  go at the next push ([What a VM receives](#what-a-vm-receives)).
 
 ## Limits
 
@@ -315,6 +319,8 @@ database once, on its first start:
   Of several image defaults per account the org's was kept.
 - The **report** of renames, dropped rules, dropped limits and image defaults, and accounts left with several
   integrations of one kind, is in the hub log (`accounts migration`) and in the audit log as `accounts:migrated`.
+- **Behind a TLS-terminating proxy,** `obs:SourceIp` is the proxy's address and `obs:SecureTransport` is false
+  ([Conditions](#conditions)).
 - **The API moved** from `/api/orgs/{org}/<resource>` to `/api/accounts/{account}/<resource>`; org routes keep only
   administration (members, invites, accounts, roles, limits, audit, devices). The old routes are gone. The web app and
   the CLI ship with the hub; update the CLI with the hub.
