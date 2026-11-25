@@ -169,3 +169,31 @@ func TestMeListsAccounts(t *testing.T) {
 		}
 	}
 }
+
+func TestMePermissionsSkipConditionalAllows(t *testing.T) {
+	e := newEnv(t)
+	alice, _ := e.user("alice")
+	carol, carolTok := e.user("carol")
+	acc, org := e.defaultAccount(alice)
+	var role uuid.UUID
+	if err := e.pool.QueryRow(context.Background(), `INSERT INTO roles (org_id, name) VALUES ($1, 'cond') RETURNING id`, org).Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`INSERT INTO policy_rules (role_id, position, effect, actions, resources, conditions) VALUES ($1, 0, 'allow', '{compute:vm:read}', '{obs:*:*:*}',
+		'[{"op":"NotIpAddress","key":"obs:SourceIp","values":["10.0.0.0/8"]}]')`, role)
+	e.exec(`INSERT INTO account_bindings (account_id, user_id, role_id) VALUES ($1, $2, $3)`, acc, carol.ID, role)
+	e.reloadIAM()
+
+	var got struct {
+		Accounts []struct {
+			ID, Role    string
+			Permissions []string
+		}
+	}
+	decode(t, e.do("GET", "/api/me", carolTok), &got)
+	for _, a := range got.Accounts {
+		if a.ID == acc.String() && (a.Role != "custom" || len(a.Permissions) != 0) {
+			t.Fatalf("conditional allow listed: %+v", a)
+		}
+	}
+}
