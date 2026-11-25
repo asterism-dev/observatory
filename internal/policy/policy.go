@@ -106,6 +106,10 @@ func Decide(r Rights, q Request) Decision {
 	if id, err := ParseID(q.Resource.String()); err != nil || id != q.Resource {
 		return Decision{Reason: "invalid-resource"}
 	}
+	if owners, tagged := q.Context["obs:ResourceTag/obs:owner"]; tagged && q.Action == "integrations:integration:use" &&
+		strings.HasPrefix(q.Resource.Path, "integration/") && (r.UserID == "" || !slices.Contains(owners, r.UserID)) {
+		return Decision{Reason: "owner-only"}
+	}
 	a, b := q.Acting, q.Resource.Account
 	ctx := maps.Clone(q.Context)
 	if ctx == nil {

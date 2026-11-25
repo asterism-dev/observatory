@@ -143,3 +143,22 @@ func TestRuleValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestDecideOwnerTaggedIntegration(t *testing.T) {
+	admin := func(uid string) Rights {
+		return Rights{UserID: uid, Accounts: map[uuid.UUID][]Rule{accA: {allow([]string{"*"}, mine)}}}
+	}
+	res := NewID("integrations", accA, "integration", "i1")
+	check := func(uid, action, tag, want string) {
+		t.Helper()
+		q := Request{Acting: accA, Action: action, Resource: res, Context: Context{"obs:ResourceTag/obs:owner": []string{tag}}}
+		if d := Decide(admin(uid), q); d.Reason != want {
+			t.Errorf("%q %s tag=%q = %+v, want %s", uid, action, tag, d, want)
+		}
+	}
+	check("bob", "integrations:integration:use", "alice", "owner-only")
+	check("alice", "integrations:integration:use", "alice", "allow")
+	check("bob", "integrations:integration:read", "alice", "allow")
+	check("", "integrations:integration:use", "", "owner-only")
+	check("bob", "integrations:integration:use", "", "owner-only")
+}
