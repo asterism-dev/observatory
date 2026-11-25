@@ -144,6 +144,9 @@ func (c *cli) findMember(key string) (memberJSON, error) {
 
 // userName names a user by ID for output, falling back to the ID when they are no member of the org.
 func (c *cli) userName(id string) string {
+	if id == "" {
+		return "–"
+	}
 	if me, err := c.cachedMe(); err == nil && me.User.ID == id {
 		return me.User.Name
 	}
@@ -154,7 +157,7 @@ func (c *cli) userName(id string) string {
 	if i := slices.IndexFunc(l, func(m memberJSON) bool { return m.ID == id }); i >= 0 {
 		return l[i].Name
 	}
-	return orDash(id)
+	return id
 }
 
 func (c *cli) orgAccounts() ([]ref, json.RawMessage, error) {

@@ -248,6 +248,7 @@ func TestAccountSelectionPrecedence(t *testing.T) {
 		{name: "flag org overrides config account", flagOrg: "acme", cfg: "a1", want: "a2"},
 		{name: "id implies its org", flag: "a3", cfgOrg: "o1", want: "a3"},
 		{name: "platform account by id", flag: "p1", want: "p1"},
+		{name: "platform account with an org", flagOrg: "acme", flag: "p1", want: "p1"},
 		{name: "unknown account", flag: "nope", code: 5},
 		{name: "id outside the flag org", flagOrg: "ada", flag: "a3", code: 2},
 	} {

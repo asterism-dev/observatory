@@ -271,7 +271,7 @@ func (c *cli) pickAccount(me meJSON) (accountJSON, error) {
 			continue
 		}
 		if a, ok := accountByID(me.Accounts, l[1]); ok {
-			if l[0] != "" && a.OrgID != org.ID {
+			if l[0] != "" && a.OrgID != "" && a.OrgID != org.ID {
 				return accountJSON{}, usagef("account %s is not in org %s", l[1], l[0])
 			}
 			return a, nil
