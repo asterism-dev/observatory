@@ -126,7 +126,7 @@ func (h *api) startBuild(w http.ResponseWriter, r *http.Request) {
 func (h *api) checkRefUse(w http.ResponseWriter, r *http.Request, img store.Image, refs []store.RecipeRef) bool {
 	denied := false
 	msg, err := refsUsable(r.Context(), h.store, img.OrgID, refs, func(obj, act string) bool {
-		denied = !h.authorize(w, r, img.OrgID, obj, act)
+		denied = !h.authorizeOrg(w, r, img.OrgID, obj, act)
 		return !denied
 	})
 	switch {

@@ -33,7 +33,7 @@ func networkAudit(r *http.Request, action string, n store.Network) store.AuditEn
 
 func (h *api) listNetworks(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjNetworks, "network:read") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjNetworks, "network:read") {
 		return
 	}
 	ns, err := h.store.Networks(r.Context(), m.Org.ID)
@@ -65,7 +65,7 @@ func (h *api) createNetwork(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid name")
 		return
 	}
-	if !h.authorize(w, r, m.Org.ID, authz.ObjNetworks, store.ActionNetworkCreate) {
+	if !h.authorizeOrg(w, r, m.Org.ID, authz.ObjNetworks, store.ActionNetworkCreate) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -112,7 +112,7 @@ func (h *api) deleteNetwork(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "network", err)
 		return
 	}
-	if !h.authorize(w, r, n.OrgID, authz.NetworkObject(n.ID), store.ActionNetworkDelete) {
+	if !h.authorizeOrg(w, r, n.OrgID, authz.NetworkObject(n.ID), store.ActionNetworkDelete) {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {

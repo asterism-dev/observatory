@@ -44,7 +44,7 @@ func telemetryTokenAudit(r *http.Request, action string, t store.TelemetryToken)
 
 func (h *api) listTelemetryTokens(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjSettings, "telemetry:token") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjSettings, "telemetry:token") {
 		return
 	}
 	ts, err := h.store.TelemetryTokens(r.Context(), m.Org.ID)
@@ -64,7 +64,7 @@ func (h *api) createTelemetryToken(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !h.authorize(w, r, m.Org.ID, authz.ObjSettings, "telemetry:token") {
+	if !h.authorizeOrg(w, r, m.Org.ID, authz.ObjSettings, "telemetry:token") {
 		return
 	}
 	name, ok := readName(w, r)
@@ -96,7 +96,7 @@ func (h *api) createTelemetryToken(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) revokeTelemetryToken(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjSettings, "telemetry:token") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjSettings, "telemetry:token") {
 		return
 	}
 	id, ok := pathID(w, r, "id")

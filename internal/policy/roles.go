@@ -3,6 +3,20 @@ package policy
 // Services are the services whose resources an account member works with; iam is administration.
 var Services = []string{"compute", "secrets", "integrations", "images", "telemetry"}
 
+// Actions lists the concrete account-level actions; Task 6–12 add verbs as their routes appear.
+var Actions = []string{
+	"compute:vm:read", "compute:vm:list", "compute:vm:create", "compute:vm:delete", "compute:vm:power", "compute:vm:connect",
+	"compute:vm:snapshot", "compute:vm:restore", "compute:vm:fork", "compute:vm:disks", "compute:vm:network", "compute:vm:metrics",
+	"compute:disk:read", "compute:disk:list", "compute:disk:create", "compute:disk:delete", "compute:disk:use",
+	"compute:node:read", "compute:node:list", "compute:node:create", "compute:node:update", "compute:node:delete", "compute:node:use", "compute:node:metrics",
+	"compute:network:read", "compute:network:list", "compute:network:create", "compute:network:delete", "compute:network:use",
+	"secrets:env:read", "secrets:env:list", "secrets:env:set", "secrets:env:delete", "secrets:env:use",
+	"integrations:integration:read", "integrations:integration:list", "integrations:integration:set", "integrations:integration:delete", "integrations:integration:use",
+	"images:image:read", "images:image:list", "images:image:use", "images:image:build", "images:image:edit", "images:image:default",
+	"telemetry:dashboard:read", "telemetry:dashboard:list", "telemetry:dashboard:create", "telemetry:dashboard:edit",
+	"telemetry:logs:read", "telemetry:token:create",
+}
+
 // Resources in other accounts are reachable only where their owner shares them, so the identity side may name any account.
 func anyResource() []string { return []string{"obs:*:*:*"} }
 

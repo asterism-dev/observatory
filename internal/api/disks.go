@@ -131,7 +131,7 @@ func (h *api) diskOwner(w http.ResponseWriter, r *http.Request, org uuid.UUID, o
 		writeError(w, http.StatusBadRequest, "invalid owner")
 		return false
 	}
-	return h.authorize(w, r, org, obj, store.ActionDiskCreate)
+	return h.authorizeOrg(w, r, org, obj, store.ActionDiskCreate)
 }
 
 // diskFromPath loads {id} within the caller's org and authorizes act on it.
@@ -153,7 +153,7 @@ func (h *api) diskFromPath(w http.ResponseWriter, r *http.Request, act string) (
 		serverError(w, "disk", err)
 		return store.Disk{}, false
 	}
-	return d, h.authorize(w, r, d.OrgID, authz.DiskObject(d.ID), act)
+	return d, h.authorizeOrg(w, r, d.OrgID, authz.DiskObject(d.ID), act)
 }
 
 func (h *api) listDisks(w http.ResponseWriter, r *http.Request) {

@@ -201,10 +201,10 @@ func (h *api) accountByID(w http.ResponseWriter, r *http.Request, org, id uuid.U
 // writableIntegrationFromPath loads the path's integration and checks integration:set on its scope.
 func (h *api) writableIntegrationFromPath(w http.ResponseWriter, r *http.Request) (store.Integration, bool) {
 	v, ok := h.integrationFromPath(w, r)
-	return v, ok && h.authorize(w, r, v.OrgID, integrationObject(v.Scope, v.OwnerID), store.ActionIntegrationSet)
+	return v, ok && h.authorizeOrg(w, r, v.OrgID, integrationObject(v.Scope, v.OwnerID), store.ActionIntegrationSet)
 }
 
-func (h *api) accountFromPath(w http.ResponseWriter, r *http.Request) (store.Integration, store.IntegrationAccount, bool) {
+func (h *api) integrationAccountFromPath(w http.ResponseWriter, r *http.Request) (store.Integration, store.IntegrationAccount, bool) {
 	v, ok := h.writableIntegrationFromPath(w, r)
 	if !ok {
 		return v, store.IntegrationAccount{}, false
@@ -393,7 +393,7 @@ func (h *api) connectIntegration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := h.envTarget(w, r, m.Org.ID, body.Scope, body.TeamID)
-	if !ok || !h.authorize(w, r, m.Org.ID, integrationObject(body.Scope, owner), store.ActionIntegrationSet) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, integrationObject(body.Scope, owner), store.ActionIntegrationSet) {
 		return
 	}
 	var sec store.IntegrationSecret
@@ -431,7 +431,7 @@ func (h *api) connectIntegration(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) replaceIntegrationToken(w http.ResponseWriter, r *http.Request) {
 	old, ok := h.integrationFromPath(w, r)
-	if !ok || !h.authorize(w, r, old.OrgID, integrationObject(old.Scope, old.OwnerID), store.ActionIntegrationSet) {
+	if !ok || !h.authorizeOrg(w, r, old.OrgID, integrationObject(old.Scope, old.OwnerID), store.ActionIntegrationSet) {
 		return
 	}
 	var body struct {
@@ -495,7 +495,7 @@ func (h *api) commitReplace(w http.ResponseWriter, r *http.Request, old, v store
 
 func (h *api) setIntegrationMode(w http.ResponseWriter, r *http.Request) {
 	old, ok := h.integrationFromPath(w, r)
-	if !ok || !h.authorize(w, r, old.OrgID, integrationObject(old.Scope, old.OwnerID), store.ActionIntegrationSet) {
+	if !ok || !h.authorizeOrg(w, r, old.OrgID, integrationObject(old.Scope, old.OwnerID), store.ActionIntegrationSet) {
 		return
 	}
 	var body struct {
@@ -567,7 +567,7 @@ func (h *api) setIntegrationMode(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) deleteIntegration(w http.ResponseWriter, r *http.Request) {
 	v, ok := h.integrationFromPath(w, r)
-	if !ok || !h.authorize(w, r, v.OrgID, integrationObject(v.Scope, v.OwnerID), store.ActionIntegrationDelete) {
+	if !ok || !h.authorizeOrg(w, r, v.OrgID, integrationObject(v.Scope, v.OwnerID), store.ActionIntegrationDelete) {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
@@ -638,7 +638,7 @@ func (h *api) startClaudeSignIn(w http.ResponseWriter, r *http.Request) {
 		}
 		si.Scope, si.OwnerID = body.Scope, owner
 	}
-	if !h.authorize(w, r, m.Org.ID, integrationObject(si.Scope, si.OwnerID), store.ActionIntegrationSet) {
+	if !h.authorizeOrg(w, r, m.Org.ID, integrationObject(si.Scope, si.OwnerID), store.ActionIntegrationSet) {
 		return
 	}
 	if si.ReplaceID != nil && replaceKind != integrations.Claude {
@@ -700,7 +700,7 @@ func (h *api) finishClaudeSignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The caller's rights may have changed since the sign-in started.
-	if !h.authorize(w, r, m.Org.ID, integrationObject(si.Scope, si.OwnerID), store.ActionIntegrationSet) {
+	if !h.authorizeOrg(w, r, m.Org.ID, integrationObject(si.Scope, si.OwnerID), store.ActionIntegrationSet) {
 		return
 	}
 	var old store.Integration
@@ -804,7 +804,7 @@ func (h *api) commitAddAccount(w http.ResponseWriter, r *http.Request, v store.I
 }
 
 func (h *api) replaceAccountToken(w http.ResponseWriter, r *http.Request) {
-	v, a, ok := h.accountFromPath(w, r)
+	v, a, ok := h.integrationAccountFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -843,7 +843,7 @@ func (h *api) commitReplaceAccount(w http.ResponseWriter, r *http.Request, v sto
 }
 
 func (h *api) activateIntegrationAccount(w http.ResponseWriter, r *http.Request) {
-	v, a, ok := h.accountFromPath(w, r)
+	v, a, ok := h.integrationAccountFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -885,7 +885,7 @@ func (h *api) orderIntegrationAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) deleteIntegrationAccount(w http.ResponseWriter, r *http.Request) {
-	v, a, ok := h.accountFromPath(w, r)
+	v, a, ok := h.integrationAccountFromPath(w, r)
 	if !ok {
 		return
 	}

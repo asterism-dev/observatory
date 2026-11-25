@@ -126,7 +126,7 @@ func (h *api) imageFromPath(w http.ResponseWriter, r *http.Request, act string) 
 		}
 		return img, true
 	}
-	return img, h.authorize(w, r, m.Org.ID, imageObject(img.Scope, img.OwnerID), act)
+	return img, h.authorizeOrg(w, r, m.Org.ID, imageObject(img.Scope, img.OwnerID), act)
 }
 
 func (h *api) teamNames(ctx context.Context, org uuid.UUID) (map[uuid.UUID]string, error) {
@@ -305,7 +305,7 @@ func (h *api) createImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := h.envTarget(w, r, m.Org.ID, body.Scope, body.TeamID)
-	if !ok || !h.authorize(w, r, m.Org.ID, imageObject(body.Scope, owner), "image:edit") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, imageObject(body.Scope, owner), "image:edit") {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -427,7 +427,7 @@ func (h *api) updateImage(w http.ResponseWriter, r *http.Request) {
 			v.AutoOnBaseChange = *body.AutoOnBaseChange
 		}
 		// Automatic builds run as whoever set them up, so that person needs the build right too.
-		if !h.authorize(w, r, old.OrgID, imageObject(old.Scope, old.OwnerID), "image:build") {
+		if !h.authorizeOrg(w, r, old.OrgID, imageObject(old.Scope, old.OwnerID), "image:build") {
 			return
 		}
 		if old.RecipeRevision == nil && old.Source == (store.ImageSource{}) && (v.AutoSchedule != "" || v.AutoOnBaseChange) {
@@ -457,7 +457,7 @@ func (h *api) updateImage(w http.ResponseWriter, r *http.Request) {
 		}
 		v.Scope, v.OwnerID = *body.Scope, owner
 		if v.Scope != old.Scope || !sameOwner(v.OwnerID, old.OwnerID) {
-			if !h.authorize(w, r, old.OrgID, imageObject(v.Scope, v.OwnerID), "image:edit") {
+			if !h.authorizeOrg(w, r, old.OrgID, imageObject(v.Scope, v.OwnerID), "image:edit") {
 				return
 			}
 			// Moving to another team shares the versions with new people just like widening.
@@ -559,7 +559,7 @@ func (h *api) deleteImageSource(w http.ResponseWriter, r *http.Request) {
 // setImageSource needs image:build too: automatic builds of the source run as the caller.
 func (h *api) setImageSource(w http.ResponseWriter, r *http.Request, src store.ImageSource) {
 	img, ok := h.imageFromPath(w, r, "image:edit")
-	if !ok || !h.authorize(w, r, img.OrgID, imageObject(img.Scope, img.OwnerID), "image:build") {
+	if !ok || !h.authorizeOrg(w, r, img.OrgID, imageObject(img.Scope, img.OwnerID), "image:build") {
 		return
 	}
 	ctx := r.Context()
@@ -700,7 +700,7 @@ func (h *api) checkRefs(w http.ResponseWriter, r *http.Request, img store.Image,
 		var found bool
 		var err error
 		if j.Kind == "secret" {
-			if !h.authorize(w, r, img.OrgID, envObject(ref.Scope, ref.OwnerID), "env:use") {
+			if !h.authorizeOrg(w, r, img.OrgID, envObject(ref.Scope, ref.OwnerID), "env:use") {
 				return nil, false
 			}
 			if envs == nil {
@@ -710,7 +710,7 @@ func (h *api) checkRefs(w http.ResponseWriter, r *http.Request, img store.Image,
 				return v.Scope == ref.Scope && sameOwner(v.OwnerID, ref.OwnerID) && v.Name == ref.Name
 			})
 		} else {
-			if !h.authorize(w, r, img.OrgID, integrationObject(ref.Scope, ref.OwnerID), "integration:use") {
+			if !h.authorizeOrg(w, r, img.OrgID, integrationObject(ref.Scope, ref.OwnerID), "integration:use") {
 				return nil, false
 			}
 			if igs == nil {
@@ -879,7 +879,7 @@ func (h *api) editRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A references edit on a sourced image makes the editor the user automatic builds run as.
-	if sourced && !h.authorize(w, r, img.OrgID, imageObject(img.Scope, img.OwnerID), "image:build") {
+	if sourced && !h.authorizeOrg(w, r, img.OrgID, imageObject(img.Scope, img.OwnerID), "image:build") {
 		return
 	}
 	if body.Base != currentRevision(img) {
@@ -1169,7 +1169,7 @@ func (h *api) defaultLevelFromPath(w http.ResponseWriter, r *http.Request, act s
 		writeError(w, http.StatusNotFound, "not found")
 		return l, false
 	}
-	return l, h.authorize(w, r, m.Org.ID, imageObject(l.scope, l.owner), act)
+	return l, h.authorizeOrg(w, r, m.Org.ID, imageObject(l.scope, l.owner), act)
 }
 
 func (h *api) resolver() images.Resolver { return images.Resolver{Store: h.store, Authz: h.z} }

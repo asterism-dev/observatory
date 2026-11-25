@@ -207,7 +207,7 @@ func (h *api) forkSnapshot(w http.ResponseWriter, r *http.Request) {
 	if src.TeamID != nil {
 		scope = authz.TeamVMsObject(*src.TeamID)
 	}
-	if !h.authorize(w, r, src.OrgID, scope, store.ActionVMCreate) || !h.authorize(w, r, src.OrgID, authz.NodeObject(src.NodeID), "node:use") {
+	if !h.authorizeOrg(w, r, src.OrgID, scope, store.ActionVMCreate) || !h.authorizeOrg(w, r, src.OrgID, authz.NodeObject(src.NodeID), "node:use") {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())

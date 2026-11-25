@@ -118,7 +118,7 @@ func (st *state) flatten(id uuid.UUID, seen map[uuid.UUID]bool) []policy.Rule {
 	return rules
 }
 
-// Rights returns the user's rights; the empty value for an unknown user.
+// Rights returns the user's rights, the empty value for an unknown user; the maps are shared, so callers must not mutate them.
 func (s *Service) Rights(user uuid.UUID) policy.Rights {
 	st := s.cur.Load()
 	if r, ok := st.rights[user]; ok {
@@ -140,11 +140,41 @@ func (s *Service) AccountsOf(user uuid.UUID) []store.Account {
 	st := s.cur.Load()
 	var out []store.Account
 	for _, a := range st.snap.Accounts {
-		if _, ok := st.rights[user].Accounts[a.ID]; ok {
+		if len(st.rights[user].Accounts[a.ID]) > 0 {
 			out = append(out, a)
 		}
 	}
 	return out
+}
+
+func (s *Service) Account(id uuid.UUID) (store.Account, bool) {
+	a, ok := s.cur.Load().accounts[id]
+	return a, ok
+}
+
+// Role names the user's role in the account: admin wins, then any custom role, then the strongest built-in binding.
+func (s *Service) Role(user, account uuid.UUID) string {
+	st := s.cur.Load()
+	if a := st.accounts[account]; !a.Platform && slices.ContainsFunc(st.snap.Members, func(m store.MemberRole) bool {
+		return m.OrgID == a.OrgID && m.UserID == user && (m.Role == "owner" || m.Role == "admin")
+	}) {
+		return "admin"
+	}
+	ranks := []string{"", "viewer", "member", "admin"}
+	best, custom := "", false
+	for _, b := range st.snap.Bindings {
+		if b.UserID != user || b.AccountID != account {
+			continue
+		}
+		custom = custom || b.RoleID != nil
+		if slices.Index(ranks, b.Builtin) > slices.Index(ranks, best) {
+			best = b.Builtin
+		}
+	}
+	if custom && best != "admin" {
+		return "custom"
+	}
+	return best
 }
 
 // OrgOf returns the zero uuid for the platform account or an unknown one.

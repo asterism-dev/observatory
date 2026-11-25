@@ -81,7 +81,7 @@ func (h *api) createDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	if !h.authorize(w, r, m.Org.ID, authz.UserDevicesObject(p.User.ID), store.ActionDeviceCreate) {
+	if !h.authorizeOrg(w, r, m.Org.ID, authz.UserDevicesObject(p.User.ID), store.ActionDeviceCreate) {
 		return
 	}
 	priv, pub, err := wgkey.Generate()
@@ -141,7 +141,7 @@ func (h *api) deleteDevice(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "device", err)
 		return
 	}
-	if !h.authorize(w, r, d.OrgID, authz.UserDevicesObject(d.UserID), store.ActionDeviceDelete) {
+	if !h.authorizeOrg(w, r, d.OrgID, authz.UserDevicesObject(d.UserID), store.ActionDeviceDelete) {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {

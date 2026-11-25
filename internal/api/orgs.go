@@ -48,8 +48,8 @@ func (h *api) orgFromPath(w http.ResponseWriter, r *http.Request) (store.Members
 	return store.Membership{}, false
 }
 
-// authorize audits and 403s a denial; it doesn't check membership, so resolve org via orgFromPath first.
-func (h *api) authorize(w http.ResponseWriter, r *http.Request, org uuid.UUID, obj, act string) bool {
+// authorizeOrg audits and 403s a denial; it doesn't check membership, so resolve org via orgFromPath first.
+func (h *api) authorizeOrg(w http.ResponseWriter, r *http.Request, org uuid.UUID, obj, act string) bool {
 	p, _ := auth.PrincipalFrom(r.Context())
 	allowed := h.z.Enforcer().Allowed(authz.UserSubject(p.User.ID), org, obj, act)
 	if h.shadow != nil {
@@ -118,7 +118,7 @@ var storeErrorStatus = []struct {
 	{store.ErrInvalid, http.StatusBadRequest},
 }
 
-// commit runs fn in a transaction that only commits if the resulting policy still builds, then reloads the enforcer.
+// commit runs fn in a transaction that only commits if the resulting policy still builds, then reloads the enforcer and iam.
 func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.Store) error) bool {
 	ctx := r.Context()
 	err := h.store.InTx(ctx, func(tx *store.Store) error {
@@ -171,6 +171,9 @@ func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.S
 	// Committed: report success so clients don't retry and duplicate; a hang-up must not leave the enforcer stale.
 	if err := h.z.Reload(context.WithoutCancel(ctx)); err != nil {
 		slog.Error("authz reload after commit", "err", err)
+	}
+	if err := h.iam.Reload(context.WithoutCancel(ctx)); err != nil {
+		slog.Error("iam reload after commit", "err", err)
 	}
 	return true
 }
@@ -251,7 +254,7 @@ func (h *api) getOrg(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) renameOrg(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjSettings, store.ActionOrgUpdate) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjSettings, store.ActionOrgUpdate) {
 		return
 	}
 	name, ok := readName(w, r)
@@ -274,7 +277,7 @@ func (h *api) renameOrg(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) orgAudit(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjAudit, store.ActionAuditRead) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjAudit, store.ActionAuditRead) {
 		return
 	}
 	f, err := auditFilter(r)

@@ -70,17 +70,17 @@ func (s *Store) AccountSnapshot(ctx context.Context) (AccountSnapshot, error) {
 	return readAccounts(ctx, tx)
 }
 
+func listAccounts(ctx context.Context, q querier) ([]Account, error) {
+	return collect(ctx, q, `SELECT id, coalesce(org_id, '00000000-0000-0000-0000-000000000000'::uuid), team_id, name, platform FROM accounts`, func(r pgx.CollectableRow) (a Account, err error) {
+		err = r.Scan(&a.ID, &a.OrgID, &a.TeamID, &a.Name, &a.Platform)
+		return
+	})
+}
+
 func readAccounts(ctx context.Context, q querier) (AccountSnapshot, error) {
 	snap := AccountSnapshot{Resources: map[string]uuid.UUID{}}
-	rows, err := q.Query(ctx, `SELECT id, coalesce(org_id, '00000000-0000-0000-0000-000000000000'::uuid), team_id, name, platform FROM accounts`)
-	if err != nil {
-		return snap, err
-	}
-	snap.Accounts, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (Account, error) {
-		var a Account
-		return a, r.Scan(&a.ID, &a.OrgID, &a.TeamID, &a.Name, &a.Platform)
-	})
-	if err != nil {
+	var err error
+	if snap.Accounts, err = listAccounts(ctx, q); err != nil {
 		return snap, err
 	}
 	for _, t := range []struct{ kind, table string }{
@@ -98,7 +98,7 @@ func readAccounts(ctx context.Context, q querier) (AccountSnapshot, error) {
 			return snap, err
 		}
 	}
-	rows, err = q.Query(ctx, `SELECT id, account_id, user_id FROM integrations
+	rows, err := q.Query(ctx, `SELECT id, account_id, user_id FROM integrations
 		WHERE scope = 'user' AND kind IN ('claude', 'gcloud') AND account_id IS NOT NULL`)
 	if err != nil {
 		return snap, err

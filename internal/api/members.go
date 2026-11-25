@@ -44,7 +44,7 @@ func privileged(role store.Role) bool { return role == store.RoleOwner || role =
 
 func (h *api) listMembers(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjMembers, "member:read") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, "member:read") {
 		return
 	}
 	ms, err := h.store.Members(r.Context(), m.Org.ID)
@@ -68,7 +68,7 @@ func (h *api) listMembers(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) setMemberRole(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole) {
 		return
 	}
 	target, ok := pathID(w, r, "user")
@@ -108,7 +108,7 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 	action := store.ActionMemberLeave
 	if !leaving {
 		action = store.ActionMemberRemove
-		if !h.authorize(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberRemove) {
+		if !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberRemove) {
 			return
 		}
 	}
@@ -172,7 +172,7 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) listInvites(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
 		return
 	}
 	invs, err := h.store.Invites(r.Context(), m.Org.ID)
@@ -196,14 +196,14 @@ func (h *api) listInvites(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) createInvite(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
 		return
 	}
 	role, ok := readRole(w, r)
 	if !ok {
 		return
 	}
-	if privileged(role) && !h.authorize(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole) {
+	if privileged(role) && !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -229,7 +229,7 @@ func (h *api) createInvite(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) revokeInvite(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
 		return
 	}
 	id, ok := pathID(w, r, "id")

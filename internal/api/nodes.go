@@ -109,12 +109,12 @@ func (h *api) nodeFromPath(w http.ResponseWriter, r *http.Request, act string) (
 		serverError(w, "node", err)
 		return store.Node{}, false
 	}
-	return n, h.authorize(w, r, n.OrgID, authz.NodeObject(n.ID), act)
+	return n, h.authorizeOrg(w, r, n.OrgID, authz.NodeObject(n.ID), act)
 }
 
 func (h *api) listNodes(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjNodes, "node:read") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjNodes, "node:read") {
 		return
 	}
 	nodes, err := h.store.Nodes(r.Context(), m.Org.ID)
@@ -142,7 +142,7 @@ func (h *api) listNodes(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) createNode(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjNodes, "node:create") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjNodes, "node:create") {
 		return
 	}
 	name, ok := readName(w, r)

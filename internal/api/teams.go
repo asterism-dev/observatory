@@ -25,7 +25,7 @@ func toTeamJSON(t store.Team) teamJSON { return teamJSON{t.ID, t.Name, t.MemberC
 
 func (h *api) listTeams(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjTeams, "team:read") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjTeams, "team:read") {
 		return
 	}
 	ts, err := h.store.Teams(r.Context(), m.Org.ID)
@@ -52,7 +52,7 @@ func readTeamName(w http.ResponseWriter, r *http.Request) (string, bool) {
 
 func (h *api) createTeam(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjTeams, store.ActionTeamCreate) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjTeams, store.ActionTeamCreate) {
 		return
 	}
 	name, ok := readTeamName(w, r)
@@ -76,7 +76,7 @@ func (h *api) createTeam(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) getTeam(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjTeams, "team:read") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjTeams, "team:read") {
 		return
 	}
 	id, ok := pathID(w, r, "team")
@@ -196,7 +196,7 @@ func (h *api) setTeamMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admin := *body.Admin
-	if admin && !h.authorize(w, r, m.Org.ID, authz.TeamObject(id), store.ActionTeamUpdate) {
+	if admin && !h.authorizeOrg(w, r, m.Org.ID, authz.TeamObject(id), store.ActionTeamUpdate) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -303,7 +303,7 @@ func (h *api) teamAction(w http.ResponseWriter, r *http.Request, act string) (st
 		return m, uuid.Nil, false
 	}
 	id, ok := pathID(w, r, "team")
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.TeamObject(id), act) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.TeamObject(id), act) {
 		return m, uuid.Nil, false
 	}
 	return m, id, true

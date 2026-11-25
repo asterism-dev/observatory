@@ -97,7 +97,7 @@ func (h *api) logsRequest(w http.ResponseWriter, r *http.Request) (org, user uui
 		return org, user, false
 	}
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjLogs, store.ActionLogsRead) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjLogs, store.ActionLogsRead) {
 		return org, user, false
 	}
 	p, _ := auth.PrincipalFrom(r.Context())

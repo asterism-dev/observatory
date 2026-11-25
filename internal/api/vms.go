@@ -228,7 +228,7 @@ func (h *api) vmFromPath(w http.ResponseWriter, r *http.Request, act string) (st
 		serverError(w, "vm", err)
 		return store.VM{}, false
 	}
-	return v, h.authorize(w, r, v.OrgID, authz.VMObject(v.ID), act)
+	return v, h.authorizeOrg(w, r, v.OrgID, authz.VMObject(v.ID), act)
 }
 
 func (h *api) listVMs(w http.ResponseWriter, r *http.Request) {
@@ -327,7 +327,7 @@ func (h *api) createVM(w http.ResponseWriter, r *http.Request) {
 		}
 		v.DeleteAt = &at
 	}
-	if !h.authorize(w, r, m.Org.ID, obj, store.ActionVMCreate) || !h.authorize(w, r, m.Org.ID, authz.NodeObject(v.NodeID), "node:use") {
+	if !h.authorizeOrg(w, r, m.Org.ID, obj, store.ActionVMCreate) || !h.authorizeOrg(w, r, m.Org.ID, authz.NodeObject(v.NodeID), "node:use") {
 		return
 	}
 	if !h.resolveVMImage(w, r, &v, body.Image) {
@@ -497,7 +497,7 @@ func (h *api) setVMNetworks(w http.ResponseWriter, r *http.Request) {
 		attached[n.NetworkID] = true
 	}
 	for _, id := range body.NetworkIDs {
-		if !attached[id] && !h.authorize(w, r, v.OrgID, authz.NetworkObject(id), "network:use") {
+		if !attached[id] && !h.authorizeOrg(w, r, v.OrgID, authz.NetworkObject(id), "network:use") {
 			return
 		}
 	}

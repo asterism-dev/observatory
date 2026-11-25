@@ -202,7 +202,7 @@ func (h *api) dashboardFromPath(w http.ResponseWriter, r *http.Request) (store.D
 		serverError(w, "dashboard", err)
 		return store.Dashboard{}, dashboardAccess{}, false
 	}
-	return d, a, h.authorize(w, r, m.Org.ID, dashboardObject(d.Scope, d.OwnerID), "dashboard:read")
+	return d, a, h.authorizeOrg(w, r, m.Org.ID, dashboardObject(d.Scope, d.OwnerID), "dashboard:read")
 }
 
 func (h *api) dashboardEditable(w http.ResponseWriter, r *http.Request, a dashboardAccess, d store.Dashboard) bool {
@@ -235,7 +235,7 @@ func (h *api) createDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := h.envTarget(w, r, m.Org.ID, body.Scope, body.TeamID)
-	if !ok || !h.authorize(w, r, m.Org.ID, dashboardObject(body.Scope, owner), "dashboard:create") {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, dashboardObject(body.Scope, owner), "dashboard:create") {
 		return
 	}
 	a, err := h.dashboardAccess(r, m.Org.ID)
@@ -289,7 +289,7 @@ func (h *api) updateDashboard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	if moved && !h.authorize(w, r, old.OrgID, dashboardObject(body.Scope, owner), "dashboard:create") {
+	if moved && !h.authorizeOrg(w, r, old.OrgID, dashboardObject(body.Scope, owner), "dashboard:create") {
 		return
 	}
 	d := old

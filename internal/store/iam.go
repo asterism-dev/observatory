@@ -53,46 +53,36 @@ func (s *Store) IAMSnapshot(ctx context.Context) (IAMSnapshot, error) {
 	return readIAM(ctx, tx)
 }
 
-func collect[T any](ctx context.Context, q querier, sql string, scan func(pgx.Rows) (T, error)) ([]T, error) {
+func collect[T any](ctx context.Context, q querier, sql string, scan pgx.RowToFunc[T]) ([]T, error) {
 	rows, err := q.Query(ctx, sql)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []T
-	for rows.Next() {
-		v, err := scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, scan)
 }
 
 func readIAM(ctx context.Context, q querier) (IAMSnapshot, error) {
 	var snap IAMSnapshot
-	accs, err := readAccounts(ctx, q)
-	if err != nil {
+	var err error
+	if snap.Accounts, err = listAccounts(ctx, q); err != nil {
 		return snap, err
 	}
-	snap.Accounts = accs.Accounts
 
-	if snap.Members, err = collect(ctx, q, `SELECT org_id, user_id, role FROM memberships`, func(r pgx.Rows) (m MemberRole, err error) {
+	if snap.Members, err = collect(ctx, q, `SELECT org_id, user_id, role FROM memberships`, func(r pgx.CollectableRow) (m MemberRole, err error) {
 		err = r.Scan(&m.OrgID, &m.UserID, &m.Role)
 		return
 	}); err != nil {
 		return snap, err
 	}
 
-	if snap.Bindings, err = collect(ctx, q, `SELECT account_id, user_id, coalesce(builtin, ''), role_id FROM account_bindings`, func(r pgx.Rows) (b AccountBinding, err error) {
+	if snap.Bindings, err = collect(ctx, q, `SELECT account_id, user_id, coalesce(builtin, ''), role_id FROM account_bindings`, func(r pgx.CollectableRow) (b AccountBinding, err error) {
 		err = r.Scan(&b.AccountID, &b.UserID, &b.Builtin, &b.RoleID)
 		return
 	}); err != nil {
 		return snap, err
 	}
 
-	if snap.Roles, err = collect(ctx, q, `SELECT id, org_id, name FROM roles ORDER BY name, id`, func(r pgx.Rows) (p PolicyRole, err error) {
+	if snap.Roles, err = collect(ctx, q, `SELECT id, org_id, name FROM roles ORDER BY name, id`, func(r pgx.CollectableRow) (p PolicyRole, err error) {
 		err = r.Scan(&p.ID, &p.OrgID, &p.Name)
 		return
 	}); err != nil {
@@ -107,7 +97,7 @@ func readIAM(ctx context.Context, q querier) (IAMSnapshot, error) {
 		role uuid.UUID
 		rule policy.Rule
 	}
-	rules, err := collect(ctx, q, `SELECT role_id, effect, actions, resources, conditions FROM policy_rules ORDER BY role_id, position`, func(r pgx.Rows) (rr ruleRow, err error) {
+	rules, err := collect(ctx, q, `SELECT role_id, effect, actions, resources, conditions FROM policy_rules ORDER BY role_id, position`, func(r pgx.CollectableRow) (rr ruleRow, err error) {
 		var cond []byte
 		if err = r.Scan(&rr.role, &rr.rule.Effect, &rr.rule.Actions, &rr.rule.Resources, &cond); err == nil {
 			err = json.Unmarshal(cond, &rr.rule.Conditions)
@@ -127,7 +117,7 @@ func readIAM(ctx context.Context, q querier) (IAMSnapshot, error) {
 		role   uuid.UUID
 		parent string
 	}
-	parents, err := collect(ctx, q, `SELECT role_id, coalesce(parent_builtin, parent_role::text) FROM role_parents ORDER BY role_id, 2`, func(r pgx.Rows) (pr parentRow, err error) {
+	parents, err := collect(ctx, q, `SELECT role_id, coalesce(parent_builtin, parent_role::text) FROM role_parents ORDER BY role_id, 2`, func(r pgx.CollectableRow) (pr parentRow, err error) {
 		err = r.Scan(&pr.role, &pr.parent)
 		return
 	})
@@ -140,7 +130,7 @@ func readIAM(ctx context.Context, q querier) (IAMSnapshot, error) {
 		}
 	}
 
-	if snap.Shares, err = collect(ctx, q, `SELECT owner_account_id, grantees, effect, actions, resources, conditions FROM account_shares ORDER BY created_at, id`, func(r pgx.Rows) (sh policy.Share, err error) {
+	if snap.Shares, err = collect(ctx, q, `SELECT owner_account_id, grantees, effect, actions, resources, conditions FROM account_shares ORDER BY created_at, id`, func(r pgx.CollectableRow) (sh policy.Share, err error) {
 		var cond []byte
 		if err = r.Scan(&sh.Owner, &sh.Grantees, &sh.Rule.Effect, &sh.Rule.Actions, &sh.Rule.Resources, &cond); err == nil {
 			err = json.Unmarshal(cond, &sh.Rule.Conditions)
@@ -151,18 +141,19 @@ func readIAM(ctx context.Context, q querier) (IAMSnapshot, error) {
 	}
 
 	snap.Emails = map[uuid.UUID]string{}
-	emails, err := collect(ctx, q, `SELECT id, email FROM users WHERE id IN (SELECT user_id FROM memberships UNION SELECT user_id FROM account_bindings)`, func(r pgx.Rows) (e [2]string, err error) {
-		var id uuid.UUID
-		if err = r.Scan(&id, &e[1]); err == nil {
-			e[0] = id.String()
-		}
+	type emailRow struct {
+		id    uuid.UUID
+		email string
+	}
+	emails, err := collect(ctx, q, `SELECT id, email FROM users WHERE id IN (SELECT user_id FROM memberships UNION SELECT user_id FROM account_bindings)`, func(r pgx.CollectableRow) (e emailRow, err error) {
+		err = r.Scan(&e.id, &e.email)
 		return
 	})
 	if err != nil {
 		return snap, err
 	}
 	for _, e := range emails {
-		snap.Emails[uuid.MustParse(e[0])] = e[1]
+		snap.Emails[e.id] = e.email
 	}
 	return snap, nil
 }

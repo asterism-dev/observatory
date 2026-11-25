@@ -220,7 +220,7 @@ func (h *api) createEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := h.envTarget(w, r, m.Org.ID, body.Scope, body.TeamID)
-	if !ok || !h.authorize(w, r, m.Org.ID, envObject(body.Scope, owner), store.ActionEnvSet) {
+	if !ok || !h.authorizeOrg(w, r, m.Org.ID, envObject(body.Scope, owner), store.ActionEnvSet) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -242,7 +242,7 @@ func (h *api) createEnv(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) updateEnv(w http.ResponseWriter, r *http.Request) {
 	old, ok := h.envFromPath(w, r)
-	if !ok || !h.authorize(w, r, old.OrgID, envObject(old.Scope, old.OwnerID), store.ActionEnvSet) {
+	if !ok || !h.authorizeOrg(w, r, old.OrgID, envObject(old.Scope, old.OwnerID), store.ActionEnvSet) {
 		return
 	}
 	v := old
@@ -306,7 +306,7 @@ func (h *api) updateEnv(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) moveEnv(w http.ResponseWriter, r *http.Request) {
 	old, ok := h.envFromPath(w, r)
-	if !ok || !h.authorize(w, r, old.OrgID, envObject(old.Scope, old.OwnerID), store.ActionEnvDelete) {
+	if !ok || !h.authorizeOrg(w, r, old.OrgID, envObject(old.Scope, old.OwnerID), store.ActionEnvDelete) {
 		return
 	}
 	var body struct {
@@ -317,7 +317,7 @@ func (h *api) moveEnv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := h.envTarget(w, r, old.OrgID, body.Scope, body.TeamID)
-	if !ok || !h.authorize(w, r, old.OrgID, envObject(body.Scope, owner), store.ActionEnvSet) {
+	if !ok || !h.authorizeOrg(w, r, old.OrgID, envObject(body.Scope, owner), store.ActionEnvSet) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -337,7 +337,7 @@ func (h *api) moveEnv(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) deleteEnv(w http.ResponseWriter, r *http.Request) {
 	v, ok := h.envFromPath(w, r)
-	if !ok || !h.authorize(w, r, v.OrgID, envObject(v.Scope, v.OwnerID), store.ActionEnvDelete) {
+	if !ok || !h.authorizeOrg(w, r, v.OrgID, envObject(v.Scope, v.OwnerID), store.ActionEnvDelete) {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
