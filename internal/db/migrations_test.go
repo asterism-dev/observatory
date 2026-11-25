@@ -148,3 +148,39 @@ func TestMigration00033BackfillsClashingTeamNames(t *testing.T) {
 		t.Fatalf("accounts = %d (team %d), want 4 (team 3)", accounts, teamAccounts)
 	}
 }
+
+func TestMigration00034RoundTrip(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.New(t)
+	conn := stdlib.OpenDB(*pool.Config().ConnConfig)
+	defer conn.Close()
+	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("migrations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.DownTo(ctx, 33); err != nil {
+		t.Fatalf("down: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		WITH o AS (INSERT INTO orgs (name) VALUES ('o') RETURNING id)
+		INSERT INTO teams (org_id, name) SELECT o.id, 't' FROM o`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := provider.UpTo(ctx, 34); err != nil {
+			t.Fatalf("up: %v", err)
+		}
+		var tables, columns int
+		if err := pool.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM information_schema.tables WHERE table_name IN ('account_bindings', 'policy_rules', 'account_shares', 'accounts_migration')),
+			(SELECT count(*) FROM information_schema.columns WHERE column_name = 'account_id' AND table_name IN ('limits', 'vm_history', 'image_defaults'))`).Scan(&tables, &columns); err != nil {
+			t.Fatal(err)
+		}
+		if tables != 4 || columns != 3 {
+			t.Fatalf("tables = %d, columns = %d, want 4 and 3", tables, columns)
+		}
+		if _, err := provider.DownTo(ctx, 33); err != nil {
+			t.Fatalf("down: %v", err)
+		}
+	}
+}
