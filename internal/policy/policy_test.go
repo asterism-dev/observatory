@@ -159,6 +159,10 @@ func TestDecideOwnerTaggedIntegration(t *testing.T) {
 	check("bob", "integrations:integration:use", []string{"alice"}, "owner-only")
 	check("alice", "integrations:integration:use", []string{"alice"}, "allow")
 	check("bob", "integrations:integration:read", []string{"alice"}, "allow")
+	check("bob", "integrations:integration:set", []string{"alice"}, "owner-only")
+	check("alice", "integrations:integration:set", []string{"alice"}, "allow")
+	check("bob", "integrations:integration:delete", []string{"alice"}, "allow")
+	check("bob", "integrations:integration:tag", []string{"alice"}, "allow")
 	check("", "integrations:integration:use", []string{""}, "owner-only")
 	check("bob", "integrations:integration:use", []string{""}, "owner-only")
 	for _, uid := range []string{"alice", "bob"} {

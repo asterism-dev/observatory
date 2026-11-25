@@ -106,7 +106,8 @@ func Decide(r Rights, q Request) Decision {
 	if id, err := ParseID(q.Resource.String()); err != nil || id != q.Resource {
 		return Decision{Reason: "invalid-resource"}
 	}
-	if owners, tagged := q.Context["obs:ResourceTag/obs:owner"]; tagged && q.Action == "integrations:integration:use" &&
+	// Changing a subscription could route its token elsewhere (vm mode, another account), so set is the owner's too.
+	if owners, tagged := q.Context["obs:ResourceTag/obs:owner"]; tagged && (q.Action == "integrations:integration:use" || q.Action == "integrations:integration:set") &&
 		strings.HasPrefix(q.Resource.Path, "integration/") && (r.UserID == "" || len(owners) != 1 || owners[0] != r.UserID) {
 		return Decision{Reason: "owner-only"}
 	}
