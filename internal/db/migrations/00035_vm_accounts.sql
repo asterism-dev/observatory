@@ -22,6 +22,7 @@ END
 $$;
 -- +goose StatementEnd
 ALTER TABLE disks DROP CONSTRAINT disks_check;
+UPDATE vm_history SET account_id = account_for(org_id, team_id, false) WHERE account_id IS NULL;
 
 -- +goose Down
 ALTER TABLE disks ADD CONSTRAINT disks_check CHECK (deleted_at IS NOT NULL OR (user_id IS NULL) <> (team_id IS NULL)) NOT VALID;

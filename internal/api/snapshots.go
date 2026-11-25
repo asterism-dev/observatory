@@ -204,7 +204,10 @@ func (h *api) forkSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	// The fork lands in the source's account with its tags on its node, so the caller must be allowed to create VMs there and use that node.
 	node, err := h.store.Node(r.Context(), src.OrgID, src.NodeID)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	} else if err != nil {
 		serverError(w, "node", err)
 		return
 	}
