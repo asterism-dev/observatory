@@ -26,14 +26,15 @@ import LogGroupView from '@/views/LogGroupView.vue'
 import LogsView from '@/views/LogsView.vue'
 import LoginView from '@/views/LoginView.vue'
 import InviteView from '@/views/InviteView.vue'
-import BuilderVMsView from '@/views/org/BuilderVMsView.vue'
+import AccountSettingsLayout from '@/views/account/AccountSettingsLayout.vue'
+import AccountSettingsView from '@/views/account/AccountSettingsView.vue'
+import BuilderVMsView from '@/views/account/BuilderVMsView.vue'
+import TelemetryTokensView from '@/views/account/TelemetryTokensView.vue'
+import AccountsView from '@/views/org/AccountsView.vue'
 import OrgAuditView from '@/views/org/OrgAuditView.vue'
 import LimitsView from '@/views/org/LimitsView.vue'
 import RoleEditorView from '@/views/org/RoleEditorView.vue'
 import RolesView from '@/views/org/RolesView.vue'
-import TeamDetailView from '@/views/org/TeamDetailView.vue'
-import TelemetryTokensView from '@/views/org/TelemetryTokensView.vue'
-import TeamsView from '@/views/org/TeamsView.vue'
 import MembersView from '@/views/org/MembersView.vue'
 import OrgSettingsLayout from '@/views/org/OrgSettingsLayout.vue'
 import OrgSettingsView from '@/views/org/OrgSettingsView.vue'
@@ -76,14 +77,20 @@ export const router = createRouter({
       children: [
         { path: 'settings', component: OrgSettingsView },
         { path: 'members', component: MembersView },
-        { path: 'teams', component: TeamsView },
-        { path: 'teams/:teamId', component: TeamDetailView },
+        { path: 'accounts', component: AccountsView },
         { path: 'roles', component: RolesView },
         { path: 'roles/:roleId', component: RoleEditorView },
         { path: 'limits', component: LimitsView },
         { path: 'audit', component: OrgAuditView },
-        { path: 'builders', component: BuilderVMsView },
+      ],
+    },
+    {
+      path: '/accounts/:accountId',
+      component: AccountSettingsLayout,
+      children: [
+        { path: 'settings', component: AccountSettingsView },
         { path: 'telemetry', component: TelemetryTokensView },
+        { path: 'builders', component: BuilderVMsView },
       ],
     },
     { path: '/invite/:token', component: InviteView },

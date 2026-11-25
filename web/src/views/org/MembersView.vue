@@ -16,10 +16,20 @@ interface Member {
   role: string
   joinedAt: string
 }
+interface InviteBinding {
+  account: string
+  builtin?: string
+  roleId?: string
+}
 interface Invite {
   id: string
   role: string
+  bindings: InviteBinding[]
   expiresAt: string
+}
+interface Named {
+  id: string
+  name: string
 }
 
 const { t, d } = useI18n()
@@ -31,6 +41,11 @@ const members = ref<Member[]>([])
 const invites = ref<Invite[]>([])
 const pending = ref<Member | null>(null)
 const inviteRole = ref('member')
+const inviteBindings = ref<InviteBinding[]>([])
+const bindAccount = ref<string | null>(null)
+const bindRole = ref<string | null>(null)
+const accounts = ref<Named[]>([])
+const customRoles = ref<Named[]>([])
 const link = ref('')
 const linkBox = ref<HTMLElement | null>(null)
 const copied = ref(false)
@@ -42,6 +57,20 @@ const roleOptions = computed(() =>
   (can('member:set-role') ? ['member', 'admin', 'owner'] : ['member']).map((r) => ({ value: r, label: t(`role.${r}`) })),
 )
 const isSelf = (m: Member) => m.id === me.value?.user.id
+const accountOptions = computed(() => accounts.value.map((a) => ({ value: a.id, label: a.name })))
+const bindRoleOptions = computed(() => [
+  ...['viewer', 'member', 'admin'].map((b) => ({ value: `builtin:${b}`, label: t(`role.${b}`) })),
+  ...customRoles.value.map((r) => ({ value: r.id, label: r.name })),
+])
+const bindingLabel = (b: InviteBinding) =>
+  `${accounts.value.find((a) => a.id === b.account)?.name ?? b.account.slice(0, 8)}: ${b.builtin ? t(`role.${b.builtin}`) : (customRoles.value.find((r) => r.id === b.roleId)?.name ?? b.roleId)}`
+
+function addBinding() {
+  const role = bindRole.value ?? ''
+  const b: InviteBinding = role.startsWith('builtin:') ? { account: bindAccount.value!, builtin: role.slice(8) } : { account: bindAccount.value!, roleId: role }
+  if (!inviteBindings.value.some((x) => JSON.stringify(x) === JSON.stringify(b))) inviteBindings.value.push(b)
+  bindAccount.value = bindRole.value = null
+}
 
 const columns = computed<TableColumn[]>(() => [
   { key: 'name', label: t('members.name') },
@@ -52,6 +81,7 @@ const columns = computed<TableColumn[]>(() => [
 ])
 const inviteColumns = computed<TableColumn[]>(() => [
   { key: 'role', label: t('members.role') },
+  { key: 'bindings', label: t('members.bindings') },
   { key: 'expiresAt', label: t('members.expires') },
   { key: 'actions', label: '' },
 ])
@@ -65,11 +95,19 @@ async function refresh() {
   const base = `/api/orgs/${id}`
   try {
     const ms = await api<Member[]>(`${base}/members`)
-    const invs = canInvite.value ? await api<Invite[]>(`${base}/invites`) : []
+    const [invs, as, rs] = canInvite.value
+      ? await Promise.all([
+          api<Invite[]>(`${base}/invites`),
+          api<Named[]>(`${base}/accounts`),
+          api<(Named & { builtin?: boolean })[]>(`${base}/roles`),
+        ])
+      : [[], [], []]
     // Org switched while loading.
     if (id !== org.value?.id) return
     members.value = ms
     invites.value = invs
+    accounts.value = as
+    customRoles.value = rs.filter((r) => !r.builtin)
   } catch (e) {
     if (id === org.value?.id) error.value = message(e)
   }
@@ -122,8 +160,9 @@ const createInvite = () =>
   run(async () => {
     const res = await api<{ url: string }>(`/api/orgs/${org.value?.id}/invites`, {
       method: 'POST',
-      body: JSON.stringify({ role: inviteRole.value }),
+      body: JSON.stringify({ role: inviteRole.value, bindings: inviteBindings.value }),
     })
+    inviteBindings.value = []
     link.value = res.url
     copied.value = false
     await refresh()
@@ -150,6 +189,7 @@ watch(
   () => {
     link.value = error.value = ''
     members.value = invites.value = []
+    inviteBindings.value = []
     refresh()
   },
   { immediate: true },
@@ -192,6 +232,18 @@ watch(
           <Select v-model="inviteRole" :options="roleOptions" :aria-label="t('members.role')" />
           <Button variant="accent" :disabled="busy" @click="createInvite">{{ t('members.invite') }}</Button>
         </div>
+        <span class="muted">{{ t('members.bindingsHint') }}</span>
+        <div class="row">
+          <Select v-model="bindAccount" :options="accountOptions" :placeholder="t('nav.accounts')" :aria-label="t('nav.accounts')" />
+          <Select v-model="bindRole" :options="bindRoleOptions" :placeholder="t('members.role')" :aria-label="t('members.accountRole')" />
+          <Button :disabled="!bindAccount || !bindRole" @click="addBinding">{{ t('members.addBinding') }}</Button>
+        </div>
+        <div v-if="inviteBindings.length" class="row">
+          <Tag v-for="(b, i) in inviteBindings" :key="i">
+            {{ bindingLabel(b) }}
+            <button type="button" class="chip-x" :aria-label="t('rules.remove', { value: bindingLabel(b) })" @click="inviteBindings.splice(i, 1)">x</button>
+          </Tag>
+        </div>
         <div v-if="link" ref="linkBox" class="link">
           <span class="muted">{{ t('members.linkOnce') }}</span>
           <div class="row">
@@ -202,6 +254,9 @@ watch(
       </Card>
       <DataTable :columns="inviteColumns" :rows="invites" row-key="id">
         <template #cell-role="{ row }"><Tag>{{ t(`role.${row.role}`) }}</Tag></template>
+        <template #cell-bindings="{ row }">
+          <span class="row"><Tag v-for="(b, i) in row.bindings ?? []" :key="i">{{ bindingLabel(b) }}</Tag></span>
+        </template>
         <template #cell-expiresAt="{ row }">{{ fmt(row.expiresAt) }}</template>
         <template #cell-actions="{ row }">
           <Button variant="danger" size="sm" :disabled="busy" @click="revokeInvite(row)">{{ t('profile.revoke') }}</Button>
@@ -232,6 +287,13 @@ watch(
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+.chip-x {
+  padding: 0 0 0 4px;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
 }
 .link {
   display: grid;

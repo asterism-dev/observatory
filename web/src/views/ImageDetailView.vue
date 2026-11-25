@@ -29,7 +29,7 @@ import { Card, CommandBox, CopyButton, DataTable, KeyValue, KeyValueList, PageHe
 const { t, d } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { account } = useAccount()
+const { account, can } = useAccount()
 const { me } = useMe()
 const { setCrumbs } = useCrumbs()
 
@@ -360,7 +360,7 @@ watch(
           </Section>
           <Section :label="t('tags.title')">
             <Card>
-              <TagsEditor v-model="image.tags" :url="`${base()}/tags`" :disabled="!image.canEdit" />
+              <TagsEditor v-model="image.tags" :url="`${base()}/tags`" :disabled="!image.canEdit || !can('images:image:tag')" />
             </Card>
           </Section>
           <Section :label="t('images.autoTitle')" :description="t('images.autoHint')">

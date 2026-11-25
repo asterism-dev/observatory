@@ -1,20 +1,16 @@
 <script setup lang="ts">
-import { Button, Combobox, SegmentedControl, Textarea, TextInput } from '@asterism-dev/lumen'
+import { Button, Combobox, Textarea, TextInput } from '@asterism-dev/lumen'
 import { computed, ref, watch, watchEffect } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
 import { api } from '@/api'
+import RuleEditor from '@/components/RuleEditor.vue'
 import { useCrumbs } from '@/composables/useCrumbs'
 import { useOrg } from '@/composables/useOrg'
+import { editable, fromEditable, ruleProblem, type EditableRule, type Rule } from '@/composables/rules'
 import { Card, Section, Tag } from '@/ui'
 
-interface Rule {
-  uid: number
-  effect: 'allow' | 'deny'
-  object: string
-  action: string
-}
 interface Role {
   id?: string
   key?: string
@@ -24,26 +20,21 @@ interface Role {
   rules: Rule[]
   parents?: string[]
 }
-interface Perm {
-  action: string
-  object: string
-}
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { org, can, reload } = useOrg()
+const { org, can } = useOrg()
 
 const roles = ref<Role[]>([])
-const catalog = ref<Perm[]>([])
+const catalog = ref<string[]>([])
 const name = ref('')
 const description = ref('')
 const parents = ref<string[]>([])
-const rules = ref<Rule[]>([])
+const rules = ref<(EditableRule & { uid: number })[]>([])
 const addParent = ref('')
 let nextUid = 0
-const withUid = (r: Omit<Rule, 'uid'>): Rule => ({ ...r, uid: nextUid++ })
-const searches = ref<Record<string, string>>({})
+const withUid = (r: Rule) => ({ ...editable(r), uid: nextUid++ })
 const busy = ref(false)
 const error = ref('')
 
@@ -55,34 +46,15 @@ watchEffect(() => {
   const label = roleId.value === 'new' ? t('roles.create') : current.value?.name
   if (label) setCrumbs(route.path, [{ label, to: route.path }])
 })
-const canDeny = computed(() => ['owner', 'admin'].includes(org.value?.role ?? ''))
 
-const effectOptions = computed(() => [
-  { value: 'allow' as const, label: t('roles.allow') },
-  { value: 'deny' as const, label: t('roles.deny'), disabled: !canDeny.value },
-])
 const parentLabel = (p: string) => roles.value.find((r) => (r.key ?? r.id) === p)?.name ?? p
 const parentOptions = computed(() =>
   roles.value
-    .filter((r) => (r.id ? r.id !== roleId.value : r.key !== 'owner'))
+    .filter((r) => r.builtin || r.id !== roleId.value)
     .map((r) => ({ value: r.key ?? r.id!, label: r.name }))
     .filter((o) => !parents.value.includes(o.value)),
 )
-
-const objects = computed(() => [...new Set(catalog.value.map((p) => p.object))])
-const actions = computed(() => {
-  const all = catalog.value.map((p) => p.action)
-  const types = new Set(all.map((a) => a.split(':')[0] + ':*'))
-  return ['*', ...types, ...new Set(all)]
-})
-
-// Combobox filters are the caller's job; the typed text is offered as a pick so free-form values work.
-function suggestions(pool: string[], key: string) {
-  const q = (searches.value[key] ?? '').trim()
-  const hits = pool.filter((v) => v.toLowerCase().includes(q.toLowerCase())).slice(0, 50)
-  if (q && !pool.includes(q)) hits.unshift(q)
-  return hits.map((v) => ({ value: v, label: v }))
-}
+const invalid = computed(() => rules.value.some((r) => ruleProblem(fromEditable(r))))
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -91,7 +63,7 @@ async function load() {
   const id = org.value.id
   try {
     const base = `/api/orgs/${id}`
-    const [rs, cat] = await Promise.all([api<Role[]>(`${base}/roles`), api<Perm[]>(`${base}/catalog`)])
+    const [rs, cat] = await Promise.all([api<Role[]>(`${base}/roles`), api<string[]>(`${base}/actions`)])
     // Org switched while loading.
     if (id !== org.value?.id) return
     roles.value = rs
@@ -112,12 +84,11 @@ async function save() {
   error.value = ''
   const isNew = roleId.value === 'new'
   try {
-    const body = { name: name.value.trim(), description: description.value, rules: rules.value.map(({ effect, object, action }) => ({ effect, object, action })), parents: parents.value }
+    const body = { name: name.value.trim(), description: description.value, rules: rules.value.map(fromEditable), parents: parents.value }
     await api(`/api/orgs/${org.value?.id}/roles${isNew ? '' : `/${roleId.value}`}`, {
       method: isNew ? 'POST' : 'PUT',
       body: JSON.stringify(body),
     })
-    await reload()
     await router.push(`/orgs/${org.value?.id}/roles`)
   } catch (e) {
     error.value = message(e)
@@ -130,7 +101,6 @@ watch(
   [() => org.value?.id, roleId],
   () => {
     error.value = ''
-    searches.value = {}
     load()
   },
   { immediate: true },
@@ -140,6 +110,7 @@ watch(
 <template>
   <template v-if="org">
     <p v-if="current?.builtin" class="muted">{{ t('roles.builtinNote') }}</p>
+    <p class="muted">{{ t('roles.bindingsMoved') }} <router-link :to="`/orgs/${org.id}/accounts`">{{ t('nav.accounts') }}</router-link></p>
     <p v-if="error" role="alert">{{ error }}</p>
 
     <Section :label="t('nav.general')">
@@ -171,32 +142,16 @@ watch(
     </Section>
 
     <Section :label="t('roles.rules')">
-      <Card>
-        <div v-for="(rule, i) in rules" :key="rule.uid" class="row">
-          <SegmentedControl v-model="rule.effect" :options="effectOptions" :disabled="readonly" />
-          <Combobox
-            v-model="rule.object"
-            v-model:search="searches[`o${rule.uid}`]"
-            :items="suggestions(objects, `o${rule.uid}`)"
-            :placeholder="t('roles.object')"
-            :disabled="readonly"
-          />
-          <Combobox
-            v-model="rule.action"
-            v-model:search="searches[`a${rule.uid}`]"
-            :items="suggestions(actions, `a${rule.uid}`)"
-            :placeholder="t('audit.action')"
-            :disabled="readonly"
-          />
-          <Button v-if="!readonly" size="sm" variant="danger" @click="rules.splice(i, 1)">{{ t('roles.removeRule') }}</Button>
-        </div>
-        <p v-if="!readonly"><Button @click="rules.push(withUid({ effect: 'allow', object: '', action: '' }))">{{ t('roles.addRule') }}</Button></p>
+      <Card v-for="(rule, i) in rules" :key="rule.uid">
+        <RuleEditor :model-value="rule" :catalog="catalog" :disabled="readonly" />
+        <p v-if="!readonly"><Button size="sm" variant="danger" @click="rules.splice(i, 1)">{{ t('roles.removeRule') }}</Button></p>
       </Card>
+      <p v-if="!readonly"><Button @click="rules.push(withUid({ effect: 'allow', actions: [], resources: ['obs:*:${account}:*'] }))">{{ t('roles.addRule') }}</Button></p>
     </Section>
 
     <div class="row">
       <Button @click="router.push(`/orgs/${org.id}/roles`)">{{ t('roles.back') }}</Button>
-      <Button v-if="!readonly" variant="accent" :disabled="busy || !name.trim()" @click="save">{{ t('org.save') }}</Button>
+      <Button v-if="!readonly" variant="accent" :disabled="busy || !name.trim() || invalid" @click="save">{{ t('org.save') }}</Button>
     </div>
   </template>
 </template>

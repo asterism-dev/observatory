@@ -18,7 +18,7 @@ import { useCrumbs } from '@/composables/useCrumbs'
 import { EmptyState, PageHeader } from '@/ui'
 
 const { t } = useI18n()
-const { account } = useAccount()
+const { account, can } = useAccount()
 const route = useRoute()
 const router = useRouter()
 const { setCrumbs } = useCrumbs()
@@ -119,7 +119,7 @@ async function save() {
       method: 'PUT',
       body: JSON.stringify({ name: draft.value.name.trim(), panels: draft.value.panels, updatedAt: d.updatedAt }),
     })
-    if (JSON.stringify(draft.value.tags) !== JSON.stringify(userTags(d.tags)))
+    if (can('telemetry:dashboard:tag') && JSON.stringify(draft.value.tags) !== JSON.stringify(userTags(d.tags)))
       saved.tags = (await api<{ tags: Tags }>(`${url}/tags`, { method: 'PUT', body: JSON.stringify({ tags: draft.value.tags }) })).tags
     dash.value = saved
     stopEdit()
@@ -208,7 +208,7 @@ onBeforeUnmount(() => {
           </label>
           <div class="editbar__tags">
             {{ t('tags.title') }}
-            <TagsEditor v-model="draft.tags" v-model:valid="tagsValid" />
+            <TagsEditor v-model="draft.tags" v-model:valid="tagsValid" :disabled="!can('telemetry:dashboard:tag')" />
           </div>
           <div class="actions">
             <Button :icon="Plus" :disabled="draft.panels.length >= 20" @click="openEditor(null)">{{ t('dashboards.addPanel') }}</Button>

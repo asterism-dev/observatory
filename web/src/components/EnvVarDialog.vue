@@ -6,6 +6,7 @@ import { useI18n } from 'vue-i18n'
 import { api, ApiError } from '@/api'
 import TagsEditor from '@/components/TagsEditor.vue'
 import { invalidHost, parseHosts, type EnvVar } from '@/composables/env'
+import { useAccount } from '@/composables/useAccount'
 import { userTags, type Tags } from '@/composables/tags'
 
 const props = defineProps<{ open: boolean; accountId: string; editing: EnvVar | null }>()
@@ -27,6 +28,8 @@ const hosts = computed(() => parseHosts(hostsText.value))
 const wasBound = computed(() => (props.editing?.hosts.length ?? 0) > 0)
 const hostsChanged = computed(() => !props.editing || hosts.value.join('\n') !== [...props.editing.hosts].sort().join('\n'))
 const tooMany = computed(() => secret.value && hosts.value.length > 10)
+const { can } = useAccount()
+const canTag = computed(() => can('secrets:env:tag'))
 const badHost = computed(() => (secret.value ? invalidHost(hosts.value) : undefined))
 const unbinding = computed(() => secret.value && wasBound.value && hosts.value.length === 0)
 const firstBinding = computed(() => secret.value && !wasBound.value && hosts.value.length > 0)
@@ -59,7 +62,7 @@ async function save() {
       if (value.value !== '' || !lockedSecret.value) body.value = value.value
       if (secret.value && hostsChanged.value) body.hosts = hosts.value
       await api(`/api/accounts/${props.accountId}/env/${props.editing.id}`, { method: 'PATCH', body: JSON.stringify(body) })
-      if (JSON.stringify(tags.value) !== JSON.stringify(userTags(props.editing.tags)))
+      if (canTag.value && JSON.stringify(tags.value) !== JSON.stringify(userTags(props.editing.tags)))
         await api(`/api/accounts/${props.accountId}/env/${props.editing.id}/tags`, { method: 'PUT', body: JSON.stringify({ tags: tags.value }) })
     } else {
       await api(`/api/accounts/${props.accountId}/env`, {
@@ -106,7 +109,7 @@ async function save() {
       <p v-if="confirmUnbind" role="alert">{{ t('env.unbindBody') }}</p>
     </template>
     <span>{{ t('tags.title') }}</span>
-    <TagsEditor v-model="tags" v-model:valid="tagsValid" />
+    <TagsEditor v-model="tags" v-model:valid="tagsValid" :disabled="!canTag" />
     <p v-if="error" role="alert">{{ error }}</p>
     <template #actions>
       <Button :disabled="busy" @click="emit('update:open', false)">{{ t('profile.cancel') }}</Button>

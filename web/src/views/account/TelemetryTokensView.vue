@@ -16,7 +16,7 @@ interface Token {
 }
 
 const { t, d } = useI18n()
-const { account } = useAccount()
+const { account, can } = useAccount()
 
 const tokens = ref<Token[]>([])
 const creators = ref<Record<string, string>>({})
@@ -113,14 +113,14 @@ watch(
   <template v-if="account">
     <Section :label="t('grafana.title')" :description="t('grafana.hint')">
       <p v-if="error" role="alert">{{ error }}</p>
-      <div><Button variant="accent" @click="openCreate">{{ t('grafana.create') }}</Button></div>
+      <div v-if="can('telemetry:token:create')"><Button variant="accent" @click="openCreate">{{ t('grafana.create') }}</Button></div>
       <DataTable :columns="columns" :rows="tokens" row-key="id">
         <template #cell-name="{ row }"><span class="mono">{{ row.name }}</span></template>
         <template #cell-createdBy="{ row }">{{ creators[row.createdBy] ?? row.createdBy }}</template>
         <template #cell-createdAt="{ row }">{{ fmt(row.createdAt) }}</template>
         <template #cell-lastUsedAt="{ row }">{{ row.lastUsedAt ? fmt(row.lastUsedAt) : t('grafana.never') }}</template>
         <template #cell-actions="{ row }">
-          <Button variant="danger" size="sm" @click="pending = row">{{ t('profile.revoke') }}</Button>
+          <Button v-if="can('telemetry:token:delete')" variant="danger" size="sm" @click="pending = row">{{ t('profile.revoke') }}</Button>
         </template>
         <template #empty><span class="muted">{{ t('grafana.empty') }}</span></template>
       </DataTable>

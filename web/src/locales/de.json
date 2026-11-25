@@ -19,7 +19,6 @@
     "profile": "Benutzereinstellungen",
     "audit": "Audit-Log",
     "members": "Mitglieder",
-    "teams": "Teams",
     "roles": "Rollen",
     "limits": "Limits",
     "adminOrgs": "Organisationen",
@@ -41,14 +40,17 @@
     "docs": "Doku",
     "breadcrumb": "Brotkrumen-Navigation",
     "settings": "Einstellungen",
-    "orgSettingsSubtitle": "Mitglieder, Teams, Rollen, Limits und Audit deiner Organisation.",
+    "orgSettingsSubtitle": "Mitglieder, Konten, Rollen, Limits und Audit deiner Organisation.",
     "platformSettingsSubtitle": "Organisationen, Benutzer und Audit der gesamten Plattform.",
     "images": "Images",
     "builders": "Builder-VMs",
     "adminRegistry": "Registry",
     "telemetry": "Telemetrie",
     "dashboards": "Dashboards",
-    "logs": "Logs"
+    "logs": "Logs",
+    "accounts": "Konten",
+    "accountSettings": "Kontoeinstellungen",
+    "access": "Zugriff"
   },
   "theme": {
     "system": "System",
@@ -105,7 +107,8 @@
   "role": {
     "owner": "Eigentümer",
     "admin": "Admin",
-    "member": "Mitglied"
+    "member": "Mitglied",
+    "viewer": "Betrachter"
   },
   "org": {
     "createTitle": "Organisation erstellen",
@@ -136,29 +139,16 @@
     "linkOnce": "Kopiere diesen Link jetzt; er wird nur einmal angezeigt.",
     "link": "Einladungslink",
     "copy": "Kopieren",
-    "copied": "Kopiert"
+    "copied": "Kopiert",
+    "bindings": "Kontozugriff",
+    "bindingsHint": "Optional: Rollen, die das neue Mitglied in Konten erhält.",
+    "accountRole": "Kontorolle",
+    "addBinding": "Hinzufügen"
   },
   "invite": {
     "title": "Einladung",
     "accepting": "Einladung wird angenommen...",
     "home": "Zurück zum Start"
-  },
-  "teams": {
-    "name": "Name",
-    "members": "Mitglieder",
-    "create": "Team erstellen",
-    "empty": "Keine Teams",
-    "admin": "Team-Admin",
-    "promote": "Zum Admin machen",
-    "demote": "Admin entziehen",
-    "noMembers": "Keine Mitglieder",
-    "addMember": "Mitglied hinzufügen",
-    "add": "Hinzufügen",
-    "delete": "Team löschen",
-    "deleteTitle": "Team löschen?",
-    "deleteBody": "{name} und seine Rollenzuweisungen werden entfernt.",
-    "leave": "Team verlassen",
-    "memberCount": "{n} Mitglied | {n} Mitglieder"
   },
   "roles": {
     "create": "Rolle erstellen",
@@ -167,9 +157,6 @@
     "delete": "Löschen",
     "builtin": "Eingebaut",
     "builtinNote": "Eingebaute Rollen sind schreibgeschützt.",
-    "bindings": "Rollenzuweisungen",
-    "subject": "Mitglied oder Team",
-    "teamLabel": "Team: {name}",
     "bind": "Zuweisen",
     "unbind": "Entfernen",
     "noBindings": "Keine Zuweisungen",
@@ -181,16 +168,15 @@
     "rules": "Regeln",
     "allow": "Erlauben",
     "deny": "Verbieten",
-    "object": "Objekt",
     "addRule": "Regel hinzufügen",
     "removeRule": "Entfernen",
     "back": "Zurück",
-    "notFound": "Rolle nicht gefunden"
+    "notFound": "Rolle nicht gefunden",
+    "hint": "Eigene Rollen kombinieren Regeln und eingebaute Rollen. Zugewiesen werden sie in den Einstellungen eines Kontos.",
+    "bindingsMoved": "Rollen werden Mitgliedern pro Konto zugewiesen:"
   },
   "limits": {
     "org": "Organisation (von Plattform-Admins gesetzt)",
-    "teams": "Teams",
-    "members": "Mitglieder",
     "vcpu": "vCPU",
     "ramMb": "RAM (MB)",
     "diskGb": "Disk (GB)",
@@ -199,7 +185,11 @@
     "required": "Wert eingeben oder unbegrenzt wählen",
     "invalid": "Ganze Zahl ab 0 verwenden",
     "snapshotCount": "Snapshots",
-    "imageStorageGb": "Image-Speicher (GB)"
+    "imageStorageGb": "Image-Speicher (GB)",
+    "orgHint": "Von Plattform-Admins gesetzt; Kontolimits bleiben darunter.",
+    "accounts": "Konten",
+    "account": "Limits",
+    "accountHint": "Von Org-Eigentümern und -Admins gesetzt."
   },
   "admin": {
     "members": "Mitglieder",
@@ -908,7 +898,7 @@
     "revokeBody": "Grafana-Datenquellen mit {name} funktionieren sofort nicht mehr."
   },
   "dashboards": {
-    "subtitle": "Diagramme deiner eigenen Metriken und der eingebauten VM- und Node-Auslastung, privat, mit einem Team oder der Organisation geteilt.",
+    "subtitle": "Diagramme deiner eigenen Metriken und der eingebauten VM- und Node-Auslastung, in diesem Konto, auch mit anderen Konten teilbar.",
     "create": "Neues Dashboard",
     "createTitle": "Neues Dashboard",
     "name": "Name",
@@ -1022,5 +1012,55 @@
   },
   "resource": {
     "createdBy": "Erstellt von {name}"
+  },
+  "accounts": {
+    "hint": "Ressourcen liegen in Konten. Mitglieder erhalten Zugriff auf ein Konto über Zuweisungen in dessen Einstellungen.",
+    "name": "Kontoname",
+    "nameHint": "Kleinbuchstaben, Ziffern und Bindestriche.",
+    "create": "Konto erstellen",
+    "rename": "Umbenennen",
+    "default": "Standard",
+    "deleteTitle": "Konto löschen?",
+    "deleteBody": "{name} wird gelöscht. Nur ein leeres Konto kann gelöscht werden."
+  },
+  "bindings": {
+    "title": "Mitglieder",
+    "hint": "Wer welche Rolle in diesem Konto hat. Org-Eigentümer und -Admins sind in jedem Konto Admin."
+  },
+  "shares": {
+    "title": "Freigaben",
+    "hint": "Regeln, mit denen andere Konten dieser Organisation die Ressourcen dieses Kontos nutzen dürfen.",
+    "create": "Mit Konten teilen",
+    "editTitle": "Freigabe bearbeiten",
+    "grantees": "Konten",
+    "rule": "Regel",
+    "empty": "Nichts freigegeben",
+    "conditions": "mit {n} Bedingung | mit {n} Bedingungen",
+    "deleteTitle": "Freigabe löschen?",
+    "deleteBody": "Die anderen Konten verlieren den Zugriff aus dieser Freigabe."
+  },
+  "rules": {
+    "actions": "Aktionen",
+    "resources": "Ressourcen",
+    "add": "Hinzufügen…",
+    "remove": "{value} entfernen",
+    "resourceHint": "Ressourcen: obs:Dienst:Konto:Typ/ID. {'${account}'} steht für das Konto, in dem die Regel gilt, * ist ein Platzhalter.",
+    "conditions": "Bedingungen",
+    "operator": "Operator",
+    "key": "Schlüssel",
+    "values": "Werte, kommagetrennt",
+    "quantifier": "Quantor",
+    "single": "Einzelwert",
+    "addCondition": "Bedingung hinzufügen",
+    "problem": {
+      "effect": "Unbekannte Wirkung {value}",
+      "empty": "Eine Regel braucht mindestens eine Aktion und eine Ressource",
+      "resource": "Ungültiges Ressourcenmuster {value}",
+      "operator": "Unbekannter Operator {value}",
+      "quantifier": "Unbekannter Quantor {value}",
+      "key": "Unbekannter Bedingungsschlüssel {value}",
+      "values": "Eine Bedingung braucht mindestens einen Wert",
+      "value": "Ungültiger Wert {value} für diesen Operator"
+    }
   }
 }

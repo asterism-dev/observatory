@@ -32,7 +32,7 @@ import { Card, KeyValue, KeyValueList, Meter, PageHeader, Section, Tag } from '@
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { account: current } = useAccount()
+const { account: current, can } = useAccount()
 const { me } = useMe()
 const { setCrumbs } = useCrumbs()
 
@@ -233,7 +233,7 @@ watch(
 
         <Section :label="t('tags.title')">
           <Card>
-            <TagsEditor v-model="item.tags" :url="`${base()}/tags`" :disabled="!editable" />
+            <TagsEditor v-model="item.tags" :url="`${base()}/tags`" :disabled="!editable || !can('integrations:integration:tag')" />
           </Card>
         </Section>
 

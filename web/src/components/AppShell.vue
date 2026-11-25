@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Button, List, ListItem } from '@asterism-dev/lumen'
-import { Box, Building2, ChartLine, HardDrive, KeyRound, Laptop, Layers, LayoutDashboard, Network, Plug, ScrollText, Server } from '@lucide/vue'
+import { Box, Building2, ChartLine, HardDrive, KeyRound, Laptop, Layers, LayoutDashboard, Network, Plug, ScrollText, Server, Wallet } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
@@ -22,7 +22,7 @@ const router = useRouter()
 const { me, activeOrg, activeAccount, selectOrg, selectAccount, load: loadMe } = useMe()
 const { org, load: loadOrg } = useOrg()
 const { can } = useAccount()
-const { orgTabs, platformTabs } = useSettingsNav()
+const { orgTabs, accountTabs, platformTabs } = useSettingsNav()
 const { extra } = useCrumbs()
 const creating = ref(false)
 
@@ -116,8 +116,11 @@ const navGroups = computed(() => {
       ...(can('telemetry:logs:read') ? [{ path: accountPath(id, 'logs'), label: t('nav.logs'), icon: ScrollText }] : []),
     ],
   ]
-  const settings = orgTabs.value[0]
-  if (settings) groups.push([{ path: settings.path, label: t('nav.settings'), icon: Building2 }])
+  const settings = [
+    ...(accountTabs.value[0] ? [{ path: accountTabs.value[0].path, label: t('nav.accountSettings'), icon: Wallet }] : []),
+    ...(orgTabs.value[0] ? [{ path: orgTabs.value[0].path, label: t('nav.settings'), icon: Building2 }] : []),
+  ]
+  if (settings.length) groups.push(settings)
   return groups
 })
 const navItems = computed(() => navGroups.value.flat())
@@ -136,14 +139,17 @@ const crumbs = computed<Crumb[]>(() => {
   const out: Crumb[] = [{ label: org.value.name, to: home ? accountPath(home.id, 'dashboard') : `/orgs/${crumbOrgId}/settings` }]
   if (onAccountRoute.value && activeAccount.value) out.push({ label: activeAccount.value.name, to: accountPath(activeAccount.value.id, 'dashboard') })
   const tab = orgTabs.value.find((i) => under(i.path))
+  const accountTab = onAccountRoute.value ? accountTabs.value.find((i) => under(i.path)) : undefined
   const item = navItems.value.find((i) => under(i.path))
   if (tab) out.push({ label: t('nav.orgSettings'), to: `/orgs/${crumbOrgId}/settings` }, { label: tab.label, to: tab.path })
+  else if (accountTab) out.push({ label: t('nav.accountSettings'), to: accountTabs.value[0]!.path }, { label: accountTab.label, to: accountTab.path })
   else if (item) out.push({ label: item.label, to: item.path })
   return [...out, ...own]
 })
 
 const activePath = computed(() => {
   if (orgTabs.value.some((tab) => under(tab.path))) return orgTabs.value[0]?.path ?? route.path
+  if (accountTabs.value.some((tab) => under(tab.path))) return accountTabs.value[0]?.path ?? route.path
   return navItems.value.find((i) => under(i.path))?.path ?? route.path
 })
 </script>

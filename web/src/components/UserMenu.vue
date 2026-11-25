@@ -16,7 +16,7 @@ const emit = defineEmits<{ switch: [orgId: string]; switchAccount: [accountId: s
 const { t, locale } = useI18n()
 const router = useRouter()
 const { me, activeOrg, activeAccount, orgAccounts } = useMe()
-const { orgTabs, platformTabs } = useSettingsNav()
+const { orgTabs, accountTabs, platformTabs } = useSettingsNav()
 const open = ref(false)
 const { theme } = useTheme()
 
@@ -77,6 +77,9 @@ async function signOut() {
           <Plus :size="16" :stroke-width="1.75" />{{ t('nav.newOrg') }}
         </button>
         <hr />
+        <RouterLink v-if="accountTabs.length" :to="accountTabs[0]!.path" class="row" @click="open = false">
+          <Wallet :size="16" :stroke-width="1.75" />{{ t('nav.accountSettings') }}
+        </RouterLink>
         <RouterLink v-if="orgTabs.length" :to="orgTabs[0]!.path" class="row" @click="open = false">
           <Building2 :size="16" :stroke-width="1.75" />{{ t('nav.orgSettings') }}
         </RouterLink>
