@@ -232,14 +232,16 @@ func TestBindingEscalationRefused(t *testing.T) {
 	if rec := e.send("POST", path, iamerTok, body(iamer, "builtin", "admin")); rec.Code != 403 {
 		t.Fatalf("iam holder self-grants admin: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.send("POST", path, orgAdminTok, body(carol, "builtin", "member")); rec.Code != 201 {
-		t.Fatalf("org admin grants member: %d %s", rec.Code, rec.Body.String())
+	for _, builtin := range []string{"viewer", "member", "admin"} {
+		if rec := e.send("POST", path, orgAdminTok, body(carol, "builtin", builtin)); rec.Code != 201 {
+			t.Fatalf("org admin grants %s: %d %s", builtin, rec.Code, rec.Body.String())
+		}
 	}
 	if rec := e.send("POST", path, bobTok, body(carol, "roleId", wide.String())); rec.Code != 403 {
 		t.Fatalf("account admin grants wider role: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.send("POST", path, bobTok, body(carol, "builtin", "admin")); rec.Code != 201 {
-		t.Fatalf("account admin grants admin: %d %s", rec.Code, rec.Body.String())
+	if rec := e.send("POST", path, bobTok, body(carol, "builtin", "admin")); rec.Code != 409 {
+		t.Fatalf("account admin grants admin again: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := e.send("POST", path, ownerTok, body(dave, "roleId", wide.String())); rec.Code != 201 {
 		t.Fatalf("owner grants wide: %d %s", rec.Code, rec.Body.String())
@@ -262,10 +264,10 @@ func TestBindingEscalationRefused(t *testing.T) {
 		RoleID              *string
 	}
 	decode(t, e.do("GET", path, bobTok), &list)
-	if len(list) != 7 {
+	if len(list) != 8 {
 		t.Fatalf("list: %+v", list)
 	}
-	if got := e.bindingsOf(carol); !slices.Equal(got, []string{"ml:admin", "ml:member"}) {
+	if got := e.bindingsOf(carol); !slices.Equal(got, []string{"ml:admin", "ml:member", "ml:viewer"}) {
 		t.Fatalf("carol: %v", got)
 	}
 	var id string
@@ -282,6 +284,30 @@ func TestBindingEscalationRefused(t *testing.T) {
 	}
 	if es := e.audit("iam:binding:create"); len(es) == 0 || es[0].Resource != "obs:iam:"+ml.String()+":binding/"+list[len(list)-1].ID || es[0].Result != store.ResultAllowed {
 		t.Fatalf("audit: %+v", es)
+	}
+}
+
+// Built-in roles grant on every account's resources and are checked like any rule: resource scope and narrow denies count.
+func TestBuiltinGrantNeedsScopeAndNoDeny(t *testing.T) {
+	e := newEnv(t)
+	_, ownerTok := e.user("alice")
+	local, localTok := e.user("bob")
+	restricted, restrictedTok := e.user("carol")
+	target, _ := e.user("dave")
+	org := e.createOrg(ownerTok, "Acme")
+	for _, u := range []store.User{local, restricted, target} {
+		e.addMember(org, u, store.RoleMember)
+	}
+	acc := e.orgAccount(org)
+	path := accPath(acc, "/bindings")
+	e.bindRole(acc, local, e.customRole(org, "local", "allow", "*", "obs:*:${account}:*"))
+	if rec := e.send("POST", path, localTok, `{"userId":"`+local.ID.String()+`","builtin":"member"}`); rec.Code != 403 {
+		t.Fatalf("own-account-only writer self-grants member: %d %s", rec.Code, rec.Body.String())
+	}
+	e.bindAccount(acc, restricted, "admin")
+	e.bindRole(acc, restricted, e.customRole(org, "keep-prod", "deny", "compute:vm:delete", "obs:compute:${account}:vm/"+uuid.NewString()))
+	if rec := e.send("POST", path, restrictedTok, `{"userId":"`+target.ID.String()+`","builtin":"member"}`); rec.Code != 403 {
+		t.Fatalf("admin with a narrow deny grants member: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

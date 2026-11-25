@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -65,11 +66,11 @@ func checkGrant(z *iam.Service, user uuid.UUID, acc store.Account, builtin strin
 	}
 	rights := z.Rights(user)
 	if role == nil {
-		// Built-in roles use service wildcards CanGrant can't match against concrete holdings, so compare what each allows in acc.
-		held := heldActions(rights, acc.ID)
-		for _, a := range heldActions(policy.Rights{Accounts: map[uuid.UUID][]policy.Rule{acc.ID: policy.BuiltinRole(builtin)}}, acc.ID) {
-			if !slices.Contains(held, a) {
-				return policy.ErrEscalation
+		for _, rule := range policy.BuiltinRole(builtin) {
+			for _, c := range concreteRules(rule) {
+				if policy.CanGrant(rights, acc.ID, c) != nil {
+					return policy.ErrEscalation
+				}
 			}
 		}
 		return nil
@@ -85,6 +86,30 @@ func checkGrant(z *iam.Service, user uuid.UUID, acc store.Account, builtin strin
 		}
 	}
 	return nil
+}
+
+// concreteRules expands a built-in rule's action patterns to the listed actions they cover, since a held
+// compute:vm:* can never cover a granted *:*:read pattern though it covers every action that pattern means.
+func concreteRules(r policy.Rule) []policy.Rule {
+	var actions, iamActions []string
+	for _, a := range policy.Actions {
+		if slices.ContainsFunc(r.Actions, func(p string) bool { return policy.CoversAction(p, a) }) {
+			if strings.HasPrefix(a, "iam:") {
+				iamActions = append(iamActions, a)
+			} else {
+				actions = append(actions, a)
+			}
+		}
+	}
+	var out []policy.Rule
+	if len(actions) > 0 {
+		out = append(out, policy.Rule{Effect: policy.Allow, Actions: actions, Resources: r.Resources})
+	}
+	// ponytail: viewer's *:*:list reaches iam objects of accounts that share them; checked at the admin's own-account scope until iam shares matter.
+	if len(iamActions) > 0 {
+		out = append(out, policy.Rule{Effect: policy.Allow, Actions: iamActions, Resources: []string{"obs:iam:${account}:*"}})
+	}
+	return out
 }
 
 // liftsOwnDeny reports whether a role change drops a deny of before while the role applies to user; only org owners may do that.
