@@ -102,7 +102,7 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	a.Routes(mux)
-	f, err := fleet.New(ctx, s, z, nh)
+	f, err := fleet.New(ctx, s, z, rights, nh)
 	if err != nil {
 		return err
 	}

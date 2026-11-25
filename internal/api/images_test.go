@@ -299,7 +299,7 @@ func TestRecipeEditConflict(t *testing.T) {
 
 func TestRefsScopeRule(t *testing.T) {
 	e := newEnv(t)
-	_, aliceTok := e.user("alice")
+	alice, aliceTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(aliceTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
@@ -307,10 +307,10 @@ func TestRefsScopeRule(t *testing.T) {
 	other := e.createTeam(aliceTok, org, "other")
 	e.makeTeamAdmin(aliceTok, org, team, bob)
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret","scope":"org"}`)
-	e.createEnv(aliceTok, org, `{"name":"TEAM_TOKEN","value":"v","kind":"secret","scope":"team","teamId":"`+team.String()+`"}`)
+	e.legacyEnv(org, alice.ID, store.EnvScopeTeam, team, "TEAM_TOKEN")
 	e.createEnv(aliceTok, org, `{"name":"SHARED","value":"v","kind":"secret","scope":"org"}`)
-	e.createEnv(aliceTok, org, `{"name":"SHARED","value":"v","kind":"secret","scope":"team","teamId":"`+team.String()+`"}`)
-	e.createEnv(aliceTok, org, `{"name":"OTHER_TOKEN","value":"v","kind":"secret","scope":"team","teamId":"`+other.String()+`"}`)
+	e.legacyEnv(org, alice.ID, store.EnvScopeTeam, team, "SHARED")
+	e.legacyEnv(org, alice.ID, store.EnvScopeTeam, other, "OTHER_TOKEN")
 	orgImg := e.createImage(aliceTok, org, `{"name":"base","scope":"org"}`)
 	teamImg := e.createImage(bobTok, org, `{"name":"base","scope":"team","teamId":"`+team.String()+`"}`)
 	privImg := e.createImage(bobTok, org, `{"name":"base","scope":"user"}`)
@@ -349,7 +349,7 @@ func TestRefsRefuseGcloud(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	e.connect(tok, org, gcloudBody("user", adcJSON("authorized_user", dummyGRefres, "my-project"), ""))
+	e.connect(tok, org, gcloudBody(adcJSON("authorized_user", dummyGRefres, "my-project"), ""))
 	img := e.createImage(tok, org, `{"name":"base","scope":"user"}`)
 	rec := e.putRecipe(tok, org, img, recipeTar(t, dockerfile), `[{"kind":"integration","scope":"user","name":"gcloud"}]`)
 	if rec.Code != 422 || !strings.Contains(rec.Body.String(), "gcloud cannot be used in builds") {
@@ -409,7 +409,7 @@ func TestWidenRefusedWithPrivateRefs(t *testing.T) {
 	e.addMember(org, bob, store.RoleMember)
 	team := e.createTeam(aliceTok, org, "core")
 	e.makeTeamAdmin(aliceTok, org, team, bob)
-	e.createEnv(bobTok, org, `{"name":"MY_TOKEN","value":"v","kind":"secret","scope":"user"}`)
+	e.legacyEnv(org, bob.ID, store.EnvScopeUser, bob.ID, "MY_TOKEN")
 	id := e.createImage(bobTok, org, `{"name":"tools","scope":"user"}`)
 	if rec := e.putRecipe(bobTok, org, id, recipeTar(t, dockerfile), `[{"kind":"secret","scope":"user","name":"MY_TOKEN"}]`); rec.Code != 200 {
 		t.Fatalf("recipe: %d %s", rec.Code, rec.Body.String())

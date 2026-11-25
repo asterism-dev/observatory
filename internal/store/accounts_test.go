@@ -87,7 +87,9 @@ func TestAccountSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sub := newClaude(t, e.s.WithMasterKey(testKey(1)), e.org, e.user, store.EnvScopeUser, integrations.ModeProxy)
+	sub := newClaude(t, e.s.WithMasterKey(testKey(1)), e.org, e.user, true, integrations.ModeProxy)
+	// Subscriptions are read from the old model, before the migration tags them.
+	execSQL(t, e.pool, "UPDATE integrations SET scope = 'user', user_id = $1 WHERE id = $2", e.user, sub.ID)
 
 	snap, err := e.s.AccountSnapshot(ctx)
 	if err != nil {

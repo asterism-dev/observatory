@@ -82,13 +82,8 @@ func validateTags(tags map[string]string) error {
 	return nil
 }
 
-// resourceContext holds the condition keys of an existing resource.
 func resourceContext(tags map[string]string, createdBy uuid.UUID) policy.Context {
-	ctx := policy.Context{"obs:CreatedBy": {createdBy.String()}}
-	for k, v := range tags {
-		ctx["obs:ResourceTag/"+k] = []string{v}
-	}
-	return ctx
+	return policy.ResourceContext(tags, createdBy)
 }
 
 // requestTagContext holds the condition keys of the tags a request sets, added to ctx.

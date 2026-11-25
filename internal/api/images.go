@@ -704,7 +704,7 @@ func (h *api) checkRefs(w http.ResponseWriter, r *http.Request, img store.Image,
 				return nil, false
 			}
 			if envs == nil {
-				envs, err = h.store.EnvVars(ctx, img.OrgID)
+				envs, err = h.store.OrgEnvVars(ctx, img.OrgID)
 			}
 			found = slices.ContainsFunc(envs, func(v store.EnvVar) bool {
 				return v.Scope == ref.Scope && sameOwner(v.OwnerID, ref.OwnerID) && v.Name == ref.Name
@@ -714,7 +714,7 @@ func (h *api) checkRefs(w http.ResponseWriter, r *http.Request, img store.Image,
 				return nil, false
 			}
 			if igs == nil {
-				igs, err = h.store.Integrations(ctx, img.OrgID)
+				igs, err = h.store.OrgIntegrations(ctx, img.OrgID)
 			}
 			found = slices.ContainsFunc(igs, func(v store.Integration) bool {
 				return v.Scope == ref.Scope && sameOwner(v.OwnerID, ref.OwnerID) && string(v.Kind) == ref.Name

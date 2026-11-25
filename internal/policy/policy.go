@@ -165,3 +165,12 @@ func Decide(r Rights, q Request) Decision {
 		return Decision{Allowed: true, Reason: "cross-account-allow"}
 	}
 }
+
+// ResourceContext holds the condition keys of an existing resource.
+func ResourceContext(tags map[string]string, createdBy uuid.UUID) Context {
+	ctx := Context{"obs:CreatedBy": {createdBy.String()}}
+	for k, v := range tags {
+		ctx["obs:ResourceTag/"+k] = []string{v}
+	}
+	return ctx
+}

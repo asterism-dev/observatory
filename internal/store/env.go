@@ -5,15 +5,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/egress"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/seal"
@@ -41,9 +37,10 @@ const (
 	EnvScopeUser EnvScope = "user"
 )
 
-// OwnerID is the team or user id, nil for org scope; Hosts is nil unless the secret is host-bound.
+// Scope and OwnerID are the old model's, still read by image recipes; Hosts is nil unless the secret is host-bound.
 type EnvVar struct {
-	ID, OrgID            uuid.UUID
+	ID, OrgID, AccountID uuid.UUID
+	Tags                 map[string]string
 	Kind                 EnvKind
 	Scope                EnvScope
 	OwnerID              *uuid.UUID
@@ -53,10 +50,10 @@ type EnvVar struct {
 	CreatedAt, UpdatedAt time.Time
 }
 
-const envCols = "id, org_id, kind, scope, coalesce(team_id, user_id), name, hosts, created_by, updated_by, created_at, updated_at"
+const envCols = "id, org_id, coalesce(account_id, '00000000-0000-0000-0000-000000000000'::uuid), tags, kind, scope, coalesce(team_id, user_id), name, hosts, created_by, updated_by, created_at, updated_at"
 
 func scanEnvVar(r pgx.Row) (v EnvVar, err error) {
-	err = r.Scan(&v.ID, &v.OrgID, &v.Kind, &v.Scope, &v.OwnerID, &v.Name, &v.Hosts, &v.CreatedBy, &v.UpdatedBy, &v.CreatedAt, &v.UpdatedAt)
+	err = r.Scan(&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Kind, &v.Scope, &v.OwnerID, &v.Name, &v.Hosts, &v.CreatedBy, &v.UpdatedBy, &v.CreatedAt, &v.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -171,16 +168,30 @@ func (s *Store) lockEnvOwner(ctx context.Context, v EnvVar) error {
 	return err
 }
 
-func (s *Store) EnvVars(ctx context.Context, org uuid.UUID) ([]EnvVar, error) {
-	rows, err := s.q.Query(ctx, "SELECT "+envCols+" FROM env_vars WHERE org_id = $1 ORDER BY name, id", org)
+func (s *Store) EnvVars(ctx context.Context, account uuid.UUID) ([]EnvVar, error) {
+	return s.envVars(ctx, "account_id", account)
+}
+
+// OrgEnvVars lists all of org's variables, for image recipes that still name them by old-model scope.
+func (s *Store) OrgEnvVars(ctx context.Context, org uuid.UUID) ([]EnvVar, error) {
+	return s.envVars(ctx, "org_id", org)
+}
+
+func (s *Store) envVars(ctx context.Context, col string, id uuid.UUID) ([]EnvVar, error) {
+	rows, err := s.q.Query(ctx, "SELECT "+envCols+" FROM env_vars WHERE "+col+" = $1 ORDER BY name, id", id)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (EnvVar, error) { return scanEnvVar(r) })
 }
 
-func (s *Store) EnvVar(ctx context.Context, org, id uuid.UUID) (EnvVar, error) {
-	return scanEnvVar(s.q.QueryRow(ctx, "SELECT "+envCols+" FROM env_vars WHERE org_id = $1 AND id = $2", org, id))
+func (s *Store) EnvVar(ctx context.Context, account, id uuid.UUID) (EnvVar, error) {
+	return scanEnvVar(s.q.QueryRow(ctx, "SELECT "+envCols+" FROM env_vars WHERE account_id = $1 AND id = $2", account, id))
+}
+
+// SetEnvTags replaces the tags of account's variable id.
+func (s *Store) SetEnvTags(ctx context.Context, account, id uuid.UUID, tags map[string]string) (EnvVar, error) {
+	return scanEnvVar(s.q.QueryRow(ctx, "UPDATE env_vars SET tags = $3 WHERE account_id = $1 AND id = $2 RETURNING "+envCols, account, id, tags))
 }
 
 func (s *Store) EnvValue(ctx context.Context, v EnvVar) (string, error) {
@@ -200,9 +211,15 @@ func (s *Store) EnvValue(ctx context.Context, v EnvVar) (string, error) {
 }
 
 func (s *Store) CreateEnvVar(ctx context.Context, v EnvVar, value string) (EnvVar, error) {
+	if v.Tags == nil {
+		v.Tags = map[string]string{}
+	}
 	err := s.InTx(ctx, func(tx *Store) error {
-		if err := tx.lockEnvOwner(ctx, v); err != nil {
-			return err
+		if v.AccountID == uuid.Nil {
+			var err error
+			if v.AccountID, err = tx.ownerAccount(ctx, v.OrgID, nil); err != nil {
+				return err
+			}
 		}
 		key, err := tx.orgKey(ctx, v.OrgID)
 		if err != nil {
@@ -217,11 +234,11 @@ func (s *Store) CreateEnvVar(ctx context.Context, v EnvVar, value string) (EnvVa
 		if err != nil {
 			return err
 		}
-		teamID, userID := envOwnerColumns(v)
+		v.Scope, v.OwnerID = EnvScopeOrg, nil
 		err = tx.q.QueryRow(ctx, `
-			INSERT INTO env_vars (id, org_id, kind, scope, team_id, user_id, name, nonce, ciphertext, created_by, updated_by, hosts, placeholder)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12) RETURNING created_at, updated_at`,
-			v.ID, v.OrgID, v.Kind, v.Scope, teamID, userID, v.Name, nonce, ct, v.CreatedBy, hosts, placeholder).Scan(&v.CreatedAt, &v.UpdatedAt)
+			INSERT INTO env_vars (id, org_id, account_id, tags, kind, scope, name, nonce, ciphertext, created_by, updated_by, hosts, placeholder)
+			VALUES ($1, $2, $3, $4, $5, 'org', $6, $7, $8, $9, $9, $10, $11) RETURNING created_at, updated_at`,
+			v.ID, v.OrgID, v.AccountID, v.Tags, v.Kind, v.Name, nonce, ct, v.CreatedBy, hosts, placeholder).Scan(&v.CreatedAt, &v.UpdatedAt)
 		if isUniqueViolation(err) {
 			return ErrConflict
 		}
@@ -237,12 +254,11 @@ func (s *Store) CreateEnvVar(ctx context.Context, v EnvVar, value string) (EnvVa
 // ErrStale means the variable changed since the caller loaded and authorized it.
 var ErrStale = errors.New("changed concurrently, reload")
 
-// envGuard matches a row only while it still has the scope, owner and kind of old, the state the caller checked.
-const envGuard = "org_id = $1 AND id = $2 AND scope = $3 AND team_id IS NOT DISTINCT FROM $4 AND user_id IS NOT DISTINCT FROM $5 AND kind = $6"
+// envGuard matches a row only while it still has the account and kind of old, the state the caller checked.
+const envGuard = "account_id = $1 AND id = $2 AND kind = $3"
 
 func envGuardArgs(old EnvVar, rest ...any) []any {
-	teamID, userID := envOwnerColumns(old)
-	return append([]any{old.OrgID, old.ID, old.Scope, teamID, userID, old.Kind}, rest...)
+	return append([]any{old.AccountID, old.ID, old.Kind}, rest...)
 }
 
 // UpdateEnvVar sets name, kind, hosts and updated_by from v if the row still matches old, hosts included so a stale write cannot unbind or rebind; a nil value keeps the stored value.
@@ -290,24 +306,10 @@ func (s *Store) UpdateEnvVar(ctx context.Context, old, v EnvVar, value *string) 
 			}
 		}
 		tag, err := tx.q.Exec(ctx, `
-			UPDATE env_vars SET name = $7, kind = $8, updated_by = $9, updated_at = now(),
-			  nonce = coalesce($10, nonce), ciphertext = coalesce($11, ciphertext),
-			  hosts = $12, placeholder = CASE WHEN $12::text[] IS NULL THEN placeholder ELSE coalesce(placeholder, $13) END
-			WHERE `+envGuard+" AND hosts IS NOT DISTINCT FROM $14", envGuardArgs(old, v.Name, v.Kind, v.UpdatedBy, nonce, ct, hosts, placeholder, old.Hosts)...)
-		return tx.envWriteResult(ctx, old, tag.RowsAffected(), err)
-	})
-}
-
-// MoveEnvVar sets scope and owner from v if the row still matches old; the value is not re-encrypted since the AAD has no scope.
-func (s *Store) MoveEnvVar(ctx context.Context, old, v EnvVar) error {
-	return s.InTx(ctx, func(tx *Store) error {
-		if err := tx.lockEnvOwner(ctx, v); err != nil {
-			return err
-		}
-		teamID, userID := envOwnerColumns(v)
-		tag, err := tx.q.Exec(ctx, `
-			UPDATE env_vars SET scope = $7, team_id = $8, user_id = $9, updated_by = $10, updated_at = now()
-			WHERE `+envGuard, envGuardArgs(old, v.Scope, teamID, userID, v.UpdatedBy)...)
+			UPDATE env_vars SET name = $4, kind = $5, updated_by = $6, updated_at = now(),
+			  nonce = coalesce($7, nonce), ciphertext = coalesce($8, ciphertext),
+			  hosts = $9, placeholder = CASE WHEN $9::text[] IS NULL THEN placeholder ELSE coalesce(placeholder, $10) END
+			WHERE `+envGuard+" AND hosts IS NOT DISTINCT FROM $11", envGuardArgs(old, v.Name, v.Kind, v.UpdatedBy, nonce, ct, hosts, placeholder, old.Hosts)...)
 		return tx.envWriteResult(ctx, old, tag.RowsAffected(), err)
 	})
 }
@@ -342,86 +344,44 @@ func (s *Store) guardedWriteResult(ctx context.Context, table string, org, id uu
 	return ErrNotFound
 }
 
-// ResolveEnv returns the decrypted variables owner may use, with host-bound secrets as placeholders.
-func (s *Store) ResolveEnv(ctx context.Context, e *authz.Enforcer, org uuid.UUID, owner string) (map[string]string, error) {
-	env, _, err := s.ResolveVMEnv(ctx, e, org, owner)
-	return env, err
-}
-
-// ResolveVMEnv is ResolveEnv plus the host-bound winners (sorted by name) with their real values.
-func (s *Store) ResolveVMEnv(ctx context.Context, e *authz.Enforcer, org uuid.UUID, owner string) (env map[string]string, bound []proto.HostBoundSecret, err error) {
-	// VMs created in an account have no old-model owner; their env comes with the account model.
-	if owner == "" {
-		return map[string]string{}, nil, nil
-	}
-	scope, idStr, ok := strings.Cut(owner, ":")
-	id, idErr := uuid.Parse(idStr)
-	if !ok || idErr != nil || (scope != "user" && scope != "team") {
-		return nil, nil, fmt.Errorf("unsupported env owner %q", owner)
-	}
-	ownScope, ownObj := EnvScopeUser, authz.UserEnvObject(id)
-	if scope == "team" {
-		ownScope, ownObj = EnvScopeTeam, authz.TeamEnvObject(id)
-	}
-	orgOK := e.Allowed(owner, org, authz.ObjEnv, "env:use")
-	ownOK := e.Allowed(owner, org, ownObj, "env:use")
-	if !orgOK && !ownOK {
-		return map[string]string{}, nil, nil
-	}
-	rows, err := s.q.Query(ctx, `
-		SELECT id, kind, scope, name, nonce, ciphertext, hosts, coalesce(placeholder, '') FROM env_vars
-		WHERE org_id = $1 AND (scope = 'org' OR (scope = $2 AND coalesce(team_id, user_id) = $3))`, org, ownScope, id)
+// ResolveVMEnv returns the decrypted variables of v's account, host-bound secrets as placeholders, plus those secrets (sorted by name) with their real values.
+func (s *Store) ResolveVMEnv(ctx context.Context, v VM) (env map[string]string, bound []proto.HostBoundSecret, err error) {
+	env = map[string]string{}
+	rows, err := s.q.Query(ctx, `SELECT id, kind, name, nonce, ciphertext, hosts, coalesce(placeholder, '') FROM env_vars
+		WHERE account_id = $1 AND org_id = $2 ORDER BY name`, v.AccountID, v.OrgID)
 	if err != nil {
 		return nil, nil, err
 	}
 	type row struct {
 		id          uuid.UUID
 		kind        EnvKind
-		scope       EnvScope
 		name        string
 		nonce, ct   []byte
 		hosts       []string
 		placeholder string
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x row, err error) {
-		err = r.Scan(&x.id, &x.kind, &x.scope, &x.name, &x.nonce, &x.ct, &x.hosts, &x.placeholder)
+		err = r.Scan(&x.id, &x.kind, &x.name, &x.nonce, &x.ct, &x.hosts, &x.placeholder)
 		return
 	})
+	if err != nil || len(list) == 0 {
+		return env, nil, err
+	}
+	key, err := s.orgKey(ctx, v.OrgID)
 	if err != nil {
 		return nil, nil, err
 	}
-	env = map[string]string{}
-	if len(list) == 0 {
-		return env, nil, nil
-	}
-	key, err := s.orgKey(ctx, org)
-	if err != nil {
-		return nil, nil, err
-	}
-	winners := map[string]proto.HostBoundSecret{}
-	for _, pass := range []EnvScope{EnvScopeOrg, ownScope} {
-		if (pass == EnvScopeOrg && !orgOK) || (pass == ownScope && !ownOK) {
+	for _, r := range list {
+		plain, err := seal.Open(key, r.nonce, r.ct, envAAD(v.OrgID, r.id, r.kind))
+		if err != nil {
+			return nil, nil, fmt.Errorf("decrypt env var %s: %w", r.id, err)
+		}
+		if len(r.hosts) == 0 {
+			env[r.name] = string(plain)
 			continue
 		}
-		for _, r := range list {
-			if r.scope != pass {
-				continue
-			}
-			plain, err := seal.Open(key, r.nonce, r.ct, envAAD(org, r.id, r.kind))
-			if err != nil {
-				return nil, nil, fmt.Errorf("decrypt env var %s: %w", r.id, err)
-			}
-			if len(r.hosts) == 0 {
-				env[r.name] = string(plain)
-				delete(winners, r.name)
-				continue
-			}
-			env[r.name] = r.placeholder
-			winners[r.name] = proto.HostBoundSecret{ID: r.id.String(), Name: r.name, Placeholder: r.placeholder, Value: string(plain), Hosts: r.hosts}
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(winners)) {
-		bound = append(bound, winners[name])
+		env[r.name] = r.placeholder
+		bound = append(bound, proto.HostBoundSecret{ID: r.id.String(), Name: r.name, Placeholder: r.placeholder, Value: string(plain), Hosts: r.hosts})
 	}
 	return env, bound, nil
 }

@@ -20,6 +20,7 @@ import (
 
 	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/builds"
+	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/telemetry"
@@ -186,7 +187,7 @@ func TestBootEnvSkipsGcloud(t *testing.T) {
 	e := newEnv(t).withBuilds()
 	alice, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
-	e.connect(aliceTok, org, gcloudBody("user", adcJSON("authorized_user", dummyGRefres, "my-project"), ""))
+	e.connect(aliceTok, org, gcloudBody(adcJSON("authorized_user", dummyGRefres, "my-project"), ""))
 	img := e.recipeImage(aliceTok, org, "tools", "")
 	b, _ := e.running(aliceTok, org, img)
 	// The API refuses such a recipe; a revision stored before that rule must still not hand out the token.
@@ -217,8 +218,8 @@ func TestBuildCreatesHiddenBuilderVM(t *testing.T) {
 	e.addMember(org, bob, store.RoleMember)
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"real-value-123","kind":"secret","scope":"org","hosts":["api.example.com"]}`)
 	e.createEnv(aliceTok, org, `{"name":"UNUSED","value":"x","kind":"secret","scope":"org"}`)
-	e.createEnv(aliceTok, org, `{"name":"MINE","value":"y","kind":"secret","scope":"user"}`)
-	e.connect(aliceTok, org, githubBody("org", ""))
+	e.legacyEnv(org, alice.ID, store.EnvScopeUser, alice.ID, "MINE")
+	e.connect(aliceTok, org, githubBody(""))
 	img := e.recipeImage(aliceTok, org, "tools", `[{"kind":"secret","scope":"org","name":"ORG_TOKEN"},{"kind":"integration","scope":"org","name":"github"}]`)
 	b, secret := e.running(aliceTok, org, img)
 	ctx := context.Background()
@@ -832,7 +833,7 @@ func TestBuildSourceFailures(t *testing.T) {
 
 func TestBuildUsesNarrowestGitHubIntegration(t *testing.T) {
 	e := newEnv(t).withBuilds()
-	_, tok := e.user("alice")
+	alice, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	gh := e.withGitHub()
 	img := e.sourcedImage(tok, org, `{"name":"base","scope":"user"}`)
@@ -841,8 +842,14 @@ func TestBuildUsesNarrowestGitHubIntegration(t *testing.T) {
 	if slices.ContainsFunc(gh.auth, func(a string) bool { return a != "" }) {
 		t.Fatalf("anonymous fetch sent %q", gh.auth)
 	}
-	e.connect(tok, org, `{"kind":"github","source":"pat","scope":"org","token":"ghp_org000000000000000"}`)
-	e.connect(tok, org, `{"kind":"github","source":"pat","scope":"user","token":"ghp_private0000000000"}`)
+	e.connect(tok, org, `{"kind":"github","source":"pat","token":"ghp_org000000000000000"}`)
+	// An old-model private integration, which image sources still prefer until images move to accounts.
+	priv, err := e.store.CreateIntegration(context.Background(), store.Integration{OrgID: org, Kind: integrations.GitHub, Source: integrations.SourcePAT, CreatedBy: alice.ID},
+		store.IntegrationSecret{Token: "ghp_private0000000000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.exec("UPDATE integrations SET scope = 'user', user_id = $1 WHERE id = $2", alice.ID, priv.ID)
 	gh.auth = nil
 	e.startBuild(tok, org, img)
 	if len(gh.auth) == 0 || slices.ContainsFunc(gh.auth, func(a string) bool { return a != "Bearer ghp_private0000000000" }) {

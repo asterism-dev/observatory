@@ -83,7 +83,7 @@ func fetchSource(ctx context.Context, st *store.Store, gh gitHubSource, allowed 
 
 // sourceToken returns the token of the narrowest GitHub integration the runner may use for img, empty for none.
 func sourceToken(ctx context.Context, st *store.Store, allowed func(obj, act string) bool, img store.Image) (string, error) {
-	igs, err := st.Integrations(ctx, img.OrgID)
+	igs, err := st.OrgIntegrations(ctx, img.OrgID)
 	if err != nil {
 		return "", err
 	}

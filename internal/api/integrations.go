@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,7 +14,9 @@ import (
 
 	"github.com/asterism-dev/observatory/internal/auth"
 	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/fleet"
 	"github.com/asterism-dev/observatory/internal/integrations"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -25,8 +28,7 @@ type Integrations struct {
 }
 
 type signIn struct {
-	Scope            store.EnvScope
-	OwnerID          *uuid.UUID
+	Tags             map[string]string
 	Mode             integrations.Mode
 	ReplaceID        *uuid.UUID
 	AddToID          *uuid.UUID // integration that gains the signed-in account
@@ -47,9 +49,30 @@ func integrationObject(scope store.EnvScope, owner *uuid.UUID) string {
 	return authz.ObjIntegrations
 }
 
+func integrationID(v store.Integration) policy.ID {
+	return policy.NewID("integrations", v.AccountID, "integration", v.ID.String())
+}
+
+// ownedKind reports whether kind is a personal subscription, which is tagged with its creator so only they may use it.
+func ownedKind(kind integrations.Kind) bool {
+	return kind == integrations.Claude || kind == integrations.GCloud
+}
+
+// ownTags is tags with the owner tag set for a subscription kind.
+func ownTags(kind integrations.Kind, tags map[string]string, user uuid.UUID) map[string]string {
+	tags = maps.Clone(tags)
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	if ownedKind(kind) {
+		tags[store.OwnerTag] = user.String()
+	}
+	return tags
+}
+
 func integrationAudit(r *http.Request, action string, v store.Integration) store.AuditEntry {
-	e := auditEntry(r, &v.OrgID, action, integrationObject(v.Scope, v.OwnerID), store.ResultAllowed)
-	e.Details = map[string]any{"kind": v.Kind, "source": v.Source, "scope": v.Scope, "ownerId": v.OwnerID, "mode": v.Mode, "account": v.Account}
+	e := auditEntry(r, &v.OrgID, action, integrationID(v).String(), store.ResultAllowed)
+	e.Details = map[string]any{"kind": v.Kind, "source": v.Source, "mode": v.Mode, "account": v.Account}
 	return e
 }
 
@@ -65,7 +88,7 @@ func multiAccountAllowed(w http.ResponseWriter, v store.Integration) bool {
 		writeError(w, http.StatusBadRequest, "not a claude integration")
 		return false
 	}
-	if v.Scope != store.EnvScopeUser || v.Mode != integrations.ModeProxy {
+	if v.Tags[store.OwnerTag] == "" || v.Mode != integrations.ModeProxy {
 		writeError(w, http.StatusConflict, store.ErrMultiAccountNotAllowed.Error())
 		return false
 	}
@@ -139,11 +162,10 @@ func (h *api) verifyADC(w http.ResponseWriter, r *http.Request, raw string, quot
 	return store.IntegrationSecret{Token: t.Access, Refresh: blob, AccessExpiresAt: &t.ExpiresAt}, email, project, true
 }
 
-// loadIntegration returns 404 for another member's private integration so its existence doesn't leak.
-func (h *api) loadIntegration(w http.ResponseWriter, r *http.Request, org, id uuid.UUID) (store.Integration, bool) {
-	v, err := h.store.Integration(r.Context(), org, id)
-	p, _ := auth.PrincipalFrom(r.Context())
-	if errors.Is(err, store.ErrNotFound) || (err == nil && v.Scope == store.EnvScopeUser && *v.OwnerID != p.User.ID) {
+// loadIntegration loads id within account; an integration of another account is not found.
+func (h *api) loadIntegration(w http.ResponseWriter, r *http.Request, account, id uuid.UUID) (store.Integration, bool) {
+	v, err := h.store.Integration(r.Context(), account, id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
 		return store.Integration{}, false
 	} else if err != nil {
@@ -153,8 +175,13 @@ func (h *api) loadIntegration(w http.ResponseWriter, r *http.Request, org, id uu
 	return v, true
 }
 
-func (h *api) integrationFromPath(w http.ResponseWriter, r *http.Request) (store.Integration, bool) {
-	m, ok := h.orgFromPath(w, r)
+func (h *api) authorizeIntegration(w http.ResponseWriter, r *http.Request, action string, v store.Integration) bool {
+	return h.authorize(w, r, v.AccountID, action, integrationID(v), resourceContext(v.Tags, v.CreatedBy))
+}
+
+// integrationFromPath loads {id} within {account} and authorizes action on it.
+func (h *api) integrationFromPath(w http.ResponseWriter, r *http.Request, action string) (store.Integration, bool) {
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return store.Integration{}, false
 	}
@@ -162,12 +189,30 @@ func (h *api) integrationFromPath(w http.ResponseWriter, r *http.Request) (store
 	if !ok {
 		return store.Integration{}, false
 	}
-	return h.loadIntegration(w, r, m.Org.ID, id)
+	v, ok := h.loadIntegration(w, r, acc.ID, id)
+	return v, ok && h.authorizeIntegration(w, r, action, v)
+}
+
+// integrationConflict refuses a second integration of kind with the same owner, or both without one, in account.
+func (h *api) integrationConflict(w http.ResponseWriter, r *http.Request, account uuid.UUID, kind integrations.Kind, tags map[string]string) bool {
+	list, err := h.store.Integrations(r.Context(), account)
+	if err != nil {
+		serverError(w, "integrations", err)
+		return true
+	}
+	// ponytail: checked here, not by an index, so two concurrent creates can both pass; a partial unique index if that matters.
+	if slices.ContainsFunc(list, func(v store.Integration) bool {
+		return v.Kind == kind && v.Tags[store.OwnerTag] == tags[store.OwnerTag]
+	}) {
+		writeError(w, http.StatusConflict, store.ErrConflict.Error())
+		return true
+	}
+	return false
 }
 
 // findAccount returns v's account id, or writes 404 when v has no such account.
 func (h *api) findAccount(w http.ResponseWriter, r *http.Request, v store.Integration, id uuid.UUID) (store.IntegrationAccount, bool) {
-	list, err := h.store.IntegrationAccounts(r.Context(), v.OrgID, v.ID)
+	list, err := h.store.IntegrationAccounts(r.Context(), v.AccountID, v.ID)
 	if err != nil {
 		serverError(w, "integration accounts", err)
 		return store.IntegrationAccount{}, false
@@ -179,9 +224,9 @@ func (h *api) findAccount(w http.ResponseWriter, r *http.Request, v store.Integr
 	return store.IntegrationAccount{}, false
 }
 
-// accountByID loads an account and its integration from the account id alone, with loadIntegration's 404 rules.
-func (h *api) accountByID(w http.ResponseWriter, r *http.Request, org, id uuid.UUID) (store.Integration, store.IntegrationAccount, bool) {
-	all, err := h.store.OrgIntegrationAccounts(r.Context(), org)
+// accountByID loads an account and its integration within account from the account id alone.
+func (h *api) accountByID(w http.ResponseWriter, r *http.Request, account, id uuid.UUID) (store.Integration, store.IntegrationAccount, bool) {
+	all, err := h.store.AccountIntegrationAccounts(r.Context(), account)
 	if err != nil {
 		serverError(w, "integration accounts", err)
 		return store.Integration{}, store.IntegrationAccount{}, false
@@ -189,7 +234,7 @@ func (h *api) accountByID(w http.ResponseWriter, r *http.Request, org, id uuid.U
 	for integration, list := range all {
 		for _, a := range list {
 			if a.ID == id {
-				v, ok := h.loadIntegration(w, r, org, integration)
+				v, ok := h.loadIntegration(w, r, account, integration)
 				return v, a, ok
 			}
 		}
@@ -198,10 +243,8 @@ func (h *api) accountByID(w http.ResponseWriter, r *http.Request, org, id uuid.U
 	return store.Integration{}, store.IntegrationAccount{}, false
 }
 
-// writableIntegrationFromPath loads the path's integration and checks integration:set on its scope.
 func (h *api) writableIntegrationFromPath(w http.ResponseWriter, r *http.Request) (store.Integration, bool) {
-	v, ok := h.integrationFromPath(w, r)
-	return v, ok && h.authorizeOrg(w, r, v.OrgID, integrationObject(v.Scope, v.OwnerID), store.ActionIntegrationSet)
+	return h.integrationFromPath(w, r, "integrations:integration:set")
 }
 
 func (h *api) integrationAccountFromPath(w http.ResponseWriter, r *http.Request) (store.Integration, store.IntegrationAccount, bool) {
@@ -218,29 +261,20 @@ func (h *api) integrationAccountFromPath(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *api) listIntegrations(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
 	ctx := r.Context()
-	list, err := h.store.Integrations(ctx, m.Org.ID)
+	list, err := h.store.Integrations(ctx, acc.ID)
 	if err != nil {
 		serverError(w, "integrations", err)
 		return
 	}
-	teams, err := h.store.Teams(ctx, m.Org.ID)
-	if err != nil {
-		serverError(w, "teams", err)
-		return
-	}
-	accounts, err := h.store.OrgIntegrationAccounts(ctx, m.Org.ID)
+	accounts, err := h.store.AccountIntegrationAccounts(ctx, acc.ID)
 	if err != nil {
 		serverError(w, "integration accounts", err)
 		return
-	}
-	teamNames := make(map[uuid.UUID]string, len(teams))
-	for _, t := range teams {
-		teamNames[t.ID] = t.Name
 	}
 	type usageJSON struct {
 		FiveHourPct      *float64   `json:"fiveHourPct"`
@@ -272,9 +306,8 @@ func (h *api) listIntegrations(w http.ResponseWriter, r *http.Request) {
 		ID                uuid.UUID           `json:"id"`
 		Kind              integrations.Kind   `json:"kind"`
 		Source            integrations.Source `json:"source"`
-		Scope             store.EnvScope      `json:"scope"`
-		TeamID            *uuid.UUID          `json:"teamId,omitempty"`
-		TeamName          string              `json:"teamName,omitempty"`
+		AccountID         uuid.UUID           `json:"accountId"`
+		Tags              map[string]string   `json:"tags"`
 		Mode              integrations.Mode   `json:"mode"`
 		Account           string              `json:"account"`
 		Scopes            string              `json:"scopes"`
@@ -285,38 +318,23 @@ func (h *api) listIntegrations(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt         time.Time           `json:"updatedAt"`
 		CanEdit           bool                `json:"canEdit"`
 		CanDelete         bool                `json:"canDelete"`
+		CanUse            bool                `json:"canUse"`
 		Accounts          []accountJSON       `json:"accounts,omitempty"`
 		LastSwitch        *switchJSON         `json:"lastSwitch"`
 		AutoSwitch        bool                `json:"autoSwitch"`
 		QuotaProject      *string             `json:"quotaProject,omitempty"`
 	}
-	type scopeJSON struct {
-		Scope     store.EnvScope      `json:"scope"`
-		TeamID    *uuid.UUID          `json:"teamId,omitempty"`
-		TeamName  string              `json:"teamName,omitempty"`
-		Connected []integrations.Kind `json:"connected"`
-	}
-	p, _ := auth.PrincipalFrom(ctx)
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
-	connected := map[string][]integrations.Kind{}
 	out := []integrationJSON{}
 	for _, v := range list {
-		obj := integrationObject(v.Scope, v.OwnerID)
-		connected[obj] = append(connected[obj], v.Kind)
-		// Another member's private scope is never listed, whatever rules a custom role grants.
-		if v.Scope == store.EnvScopeUser && *v.OwnerID != p.User.ID {
+		id, rc := integrationID(v), resourceContext(v.Tags, v.CreatedBy)
+		if !h.can(r, acc.ID, "integrations:integration:read", id, rc) {
 			continue
 		}
-		if !e.Allowed(sub, m.Org.ID, obj, "integration:list") {
-			continue
-		}
-		j := integrationJSON{ID: v.ID, Kind: v.Kind, Source: v.Source, Scope: v.Scope, Mode: v.Mode, Account: v.Account, Scopes: v.ScopesInfo,
+		j := integrationJSON{ID: v.ID, Kind: v.Kind, Source: v.Source, AccountID: v.AccountID, Tags: v.Tags, Mode: v.Mode, Account: v.Account, Scopes: v.ScopesInfo,
 			ProviderExpiresAt: v.ProviderExpiresAt, Status: v.Status, LastError: v.LastError, WasInVM: v.WasInVM, UpdatedAt: v.UpdatedAt, AutoSwitch: v.AutoSwitch,
-			CanEdit:   e.Allowed(sub, m.Org.ID, obj, store.ActionIntegrationSet),
-			CanDelete: e.Allowed(sub, m.Org.ID, obj, store.ActionIntegrationDelete)}
-		if v.Scope == store.EnvScopeTeam {
-			j.TeamID, j.TeamName = v.OwnerID, teamNames[*v.OwnerID]
-		}
+			CanEdit:   h.can(r, acc.ID, "integrations:integration:set", id, rc),
+			CanDelete: h.can(r, acc.ID, "integrations:integration:delete", id, rc),
+			CanUse:    h.can(r, acc.ID, "integrations:integration:use", id, rc)}
 		if v.Kind == integrations.GCloud {
 			j.QuotaProject = &v.QuotaProject
 		}
@@ -341,32 +359,18 @@ func (h *api) listIntegrations(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, j)
 	}
-	scopes := []scopeJSON{}
-	add := func(s scopeJSON, obj string) {
-		if e.Allowed(sub, m.Org.ID, obj, store.ActionIntegrationSet) {
-			s.Connected = append([]integrations.Kind{}, connected[obj]...)
-			slices.Sort(s.Connected)
-			scopes = append(scopes, s)
-		}
-	}
-	add(scopeJSON{Scope: store.EnvScopeOrg}, authz.ObjIntegrations)
-	for _, t := range teams {
-		add(scopeJSON{Scope: store.EnvScopeTeam, TeamID: &t.ID, TeamName: t.Name}, authz.TeamIntegrationsObject(t.ID))
-	}
-	add(scopeJSON{Scope: store.EnvScopeUser}, authz.UserIntegrationsObject(p.User.ID))
-	writeJSON(w, http.StatusOK, map[string]any{"integrations": out, "writableScopes": scopes})
+	writeJSON(w, http.StatusOK, map[string]any{"integrations": out})
 }
 
 func (h *api) connectIntegration(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
 	var body struct {
 		Kind         integrations.Kind
 		Source       integrations.Source
-		Scope        store.EnvScope
-		TeamID       *uuid.UUID
+		Tags         map[string]string
 		Mode         integrations.Mode
 		Token        string
 		DryRun       bool
@@ -385,53 +389,64 @@ func (h *api) connectIntegration(w http.ResponseWriter, r *http.Request) {
 	case !validMode(body.Mode):
 		writeError(w, http.StatusBadRequest, "invalid mode")
 		return
-	case body.Kind == integrations.GCloud && body.Scope != store.EnvScopeUser:
-		writeError(w, http.StatusBadRequest, "gcloud integrations are private only")
-		return
 	case body.Kind == integrations.GCloud && body.Mode != integrations.ModeProxy:
 		writeError(w, http.StatusBadRequest, gcloudProxyOnly)
 		return
 	}
-	owner, ok := h.envTarget(w, r, m.Org.ID, body.Scope, body.TeamID)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, integrationObject(body.Scope, owner), store.ActionIntegrationSet) {
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !h.authorize(w, r, acc.ID, "integrations:integration:set", policy.NewID("integrations", acc.ID, "integration", "-"), requestTagContext(nil, body.Tags)) {
+		return
+	}
+	p, _ := auth.PrincipalFrom(r.Context())
+	tags := ownTags(body.Kind, body.Tags, p.User.ID)
+	if h.integrationConflict(w, r, acc.ID, body.Kind, tags) {
 		return
 	}
 	var sec store.IntegrationSecret
-	var acc integrations.Account
+	var pacc integrations.Account
 	var project string
 	if body.Kind == integrations.GCloud {
-		sec, acc.Name, project, ok = h.verifyADC(w, r, body.Token, body.QuotaProject)
+		sec, pacc.Name, project, ok = h.verifyADC(w, r, body.Token, body.QuotaProject)
 	} else {
-		sec.Token, acc, ok = h.verify(w, r, body.Kind, body.Source, body.Token)
+		sec.Token, pacc, ok = h.verify(w, r, body.Kind, body.Source, body.Token)
 	}
 	if !ok {
 		return
 	}
 	if body.DryRun {
-		writeJSON(w, http.StatusOK, map[string]any{"account": acc.Name})
+		writeJSON(w, http.StatusOK, map[string]any{"account": pacc.Name})
 		return
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	v := store.Integration{OrgID: m.Org.ID, Kind: body.Kind, Source: body.Source, Scope: body.Scope, OwnerID: owner, Mode: body.Mode,
-		Account: acc.Name, ScopesInfo: acc.Scopes, ProviderExpiresAt: acc.ExpiresAt, CreatedBy: p.User.ID, QuotaProject: project}
+	v := store.Integration{OrgID: acc.OrgID, AccountID: acc.ID, Tags: tags, Kind: body.Kind, Source: body.Source, Mode: body.Mode,
+		Account: pacc.Name, ScopesInfo: pacc.Scopes, ProviderExpiresAt: pacc.ExpiresAt, CreatedBy: p.User.ID, QuotaProject: project}
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
 		if v, err = tx.CreateIntegration(r.Context(), v, sec); err != nil {
 			return err
 		}
-		e := integrationAudit(r, store.ActionIntegrationSet, v)
-		e.Details["created"] = true
-		return tx.Audit(r.Context(), e)
+		return tx.Audit(r.Context(), createdAudit(r, v))
 	}) {
 		return
 	}
-	h.fleet.NotifyOrg(m.Org.ID)
+	h.fleet.NotifyOrg(acc.OrgID)
 	writeJSON(w, http.StatusCreated, map[string]any{"id": v.ID, "account": v.Account})
 }
 
+func createdAudit(r *http.Request, v store.Integration) store.AuditEntry {
+	e := integrationAudit(r, store.ActionIntegrationSet, v)
+	e.Details["created"] = true
+	if len(v.Tags) > 0 {
+		e.Details["tags"] = v.Tags
+	}
+	return e
+}
+
 func (h *api) replaceIntegrationToken(w http.ResponseWriter, r *http.Request) {
-	old, ok := h.integrationFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, old.OrgID, integrationObject(old.Scope, old.OwnerID), store.ActionIntegrationSet) {
+	old, ok := h.writableIntegrationFromPath(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -494,8 +509,8 @@ func (h *api) commitReplace(w http.ResponseWriter, r *http.Request, old, v store
 }
 
 func (h *api) setIntegrationMode(w http.ResponseWriter, r *http.Request) {
-	old, ok := h.integrationFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, old.OrgID, integrationObject(old.Scope, old.OwnerID), store.ActionIntegrationSet) {
+	old, ok := h.writableIntegrationFromPath(w, r)
+	if !ok {
 		return
 	}
 	var body struct {
@@ -566,8 +581,8 @@ func (h *api) setIntegrationMode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) deleteIntegration(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.integrationFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, v.OrgID, integrationObject(v.Scope, v.OwnerID), store.ActionIntegrationDelete) {
+	v, ok := h.integrationFromPath(w, r, "integrations:integration:delete")
+	if !ok {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
@@ -582,15 +597,60 @@ func (h *api) deleteIntegration(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h *api) setIntegrationTags(w http.ResponseWriter, r *http.Request) {
+	acc, ok := h.accountFromPath(w, r)
+	if !ok {
+		return
+	}
+	var body struct{ Tags map[string]string }
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	v, ok := h.loadIntegration(w, r, acc.ID, id)
+	if !ok || !h.authorize(w, r, acc.ID, "integrations:integration:tag", integrationID(v), requestTagContext(resourceContext(v.Tags, v.CreatedBy), body.Tags)) {
+		return
+	}
+	tags := maps.Clone(body.Tags)
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	// Reserved tags, the owner above all, are the hub's; a client can neither set nor drop them.
+	for k, val := range v.Tags {
+		if strings.HasPrefix(k, "obs:") {
+			tags[k] = val
+		}
+	}
+	if !h.commit(w, r, func(tx *store.Store) error {
+		var err error
+		if v, err = tx.SetIntegrationTags(r.Context(), acc.ID, v.ID, tags); err != nil {
+			return err
+		}
+		e := integrationAudit(r, "integration:tag", v)
+		e.Details["tags"] = tags
+		return tx.Audit(r.Context(), e)
+	}) {
+		return
+	}
+	h.fleet.NotifyOrg(acc.OrgID)
+	writeJSON(w, http.StatusOK, map[string]any{"id": v.ID, "tags": v.Tags})
+}
+
 func (h *api) startClaudeSignIn(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
 	var body struct {
-		Scope            store.EnvScope
-		TeamID           *uuid.UUID
 		Mode             integrations.Mode
+		Tags             map[string]string
 		ReplaceID        *uuid.UUID
 		AddToID          *uuid.UUID
 		ReplaceAccountID *uuid.UUID
@@ -606,64 +666,43 @@ func (h *api) startClaudeSignIn(w http.ResponseWriter, r *http.Request) {
 	if si.Mode == "" {
 		si.Mode = integrations.ModeProxy
 	}
-	var replaceKind integrations.Kind
-	var addTo store.Integration
+	p, _ := auth.PrincipalFrom(r.Context())
+	var target store.Integration
 	switch {
 	case body.ReplaceID != nil:
-		old, ok := h.loadIntegration(w, r, m.Org.ID, *body.ReplaceID)
-		if !ok {
-			return
-		}
-		replaceKind, si.Scope, si.OwnerID, si.ReplaceID = old.Kind, old.Scope, old.OwnerID, &old.ID
+		target, ok = h.loadIntegration(w, r, acc.ID, *body.ReplaceID)
+		si.ReplaceID = &target.ID
 	case body.ReplaceAccountID != nil:
-		v, a, ok := h.accountByID(w, r, m.Org.ID, *body.ReplaceAccountID)
-		if !ok {
-			return
-		}
-		si.Scope, si.OwnerID, si.ReplaceAccountID = v.Scope, v.OwnerID, &a.ID
+		var a store.IntegrationAccount
+		target, a, ok = h.accountByID(w, r, acc.ID, *body.ReplaceAccountID)
+		si.ReplaceAccountID = &a.ID
 	case body.AddToID != nil:
-		v, ok := h.loadIntegration(w, r, m.Org.ID, *body.AddToID)
-		if !ok {
-			return
-		}
-		addTo, si.Scope, si.OwnerID, si.AddToID = v, v.Scope, v.OwnerID, &v.ID
+		target, ok = h.loadIntegration(w, r, acc.ID, *body.AddToID)
+		si.AddToID = &target.ID
 	default:
 		if !validMode(si.Mode) {
 			writeError(w, http.StatusBadRequest, "invalid mode")
 			return
 		}
-		owner, ok := h.envTarget(w, r, m.Org.ID, body.Scope, body.TeamID)
-		if !ok {
+		if err := validateTags(body.Tags); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		si.Scope, si.OwnerID = body.Scope, owner
+		si.Tags = body.Tags
+		// Refuse before the user signs in rather than with a conflict at finish.
+		ok = h.authorizeNewSignIn(w, r, acc.ID, si.Tags) && !h.integrationConflict(w, r, acc.ID, integrations.Claude, ownTags(integrations.Claude, si.Tags, p.User.ID))
 	}
-	if !h.authorizeOrg(w, r, m.Org.ID, integrationObject(si.Scope, si.OwnerID), store.ActionIntegrationSet) {
+	if !ok || (target.ID != uuid.Nil && !h.authorizeIntegration(w, r, "integrations:integration:set", target)) {
 		return
 	}
-	if si.ReplaceID != nil && replaceKind != integrations.Claude {
+	if si.ReplaceID != nil && target.Kind != integrations.Claude {
 		writeError(w, http.StatusBadRequest, "not a claude integration")
 		return
 	}
-	if si.AddToID != nil && !multiAccountAllowed(w, addTo) {
+	if si.AddToID != nil && !multiAccountAllowed(w, target) {
 		return
 	}
-	if si.ReplaceID == nil && si.AddToID == nil && si.ReplaceAccountID == nil {
-		list, err := h.store.Integrations(r.Context(), m.Org.ID)
-		if err != nil {
-			serverError(w, "integrations", err)
-			return
-		}
-		// Refuse before the user signs in rather than with a conflict at finish.
-		if slices.ContainsFunc(list, func(v store.Integration) bool {
-			return v.Kind == integrations.Claude && integrationObject(v.Scope, v.OwnerID) == integrationObject(si.Scope, si.OwnerID)
-		}) {
-			writeError(w, http.StatusConflict, store.ErrConflict.Error())
-			return
-		}
-	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	state, challenge, err := h.signIns.Start(p.User.ID, m.Org.ID, si)
+	state, challenge, err := h.signIns.Start(p.User.ID, acc.ID, si)
 	if errors.Is(err, integrations.ErrTooManySignIns) {
 		writeError(w, http.StatusTooManyRequests, "too many pending sign-ins")
 		return
@@ -674,8 +713,12 @@ func (h *api) startClaudeSignIn(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"url": h.ig.OAuth.AuthorizeURL(state, challenge), "state": state})
 }
 
+func (h *api) authorizeNewSignIn(w http.ResponseWriter, r *http.Request, account uuid.UUID, tags map[string]string) bool {
+	return h.authorize(w, r, account, "integrations:integration:set", policy.NewID("integrations", account, "integration", "-"), requestTagContext(nil, tags))
+}
+
 func (h *api) finishClaudeSignIn(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -694,26 +737,25 @@ func (h *api) finishClaudeSignIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	verifier, si, ok := h.signIns.Take(body.State, p.User.ID, m.Org.ID)
+	verifier, si, ok := h.signIns.Take(body.State, p.User.ID, acc.ID)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "sign-in expired, start again")
-		return
-	}
-	// The caller's rights may have changed since the sign-in started.
-	if !h.authorizeOrg(w, r, m.Org.ID, integrationObject(si.Scope, si.OwnerID), store.ActionIntegrationSet) {
 		return
 	}
 	var old store.Integration
 	var replaceAccount store.IntegrationAccount
 	switch {
 	case si.ReplaceID != nil:
-		old, ok = h.loadIntegration(w, r, m.Org.ID, *si.ReplaceID)
+		old, ok = h.loadIntegration(w, r, acc.ID, *si.ReplaceID)
 	case si.AddToID != nil:
-		old, ok = h.loadIntegration(w, r, m.Org.ID, *si.AddToID)
+		old, ok = h.loadIntegration(w, r, acc.ID, *si.AddToID)
 	case si.ReplaceAccountID != nil:
-		old, replaceAccount, ok = h.accountByID(w, r, m.Org.ID, *si.ReplaceAccountID)
+		old, replaceAccount, ok = h.accountByID(w, r, acc.ID, *si.ReplaceAccountID)
+	default:
+		ok = h.authorizeNewSignIn(w, r, acc.ID, si.Tags)
 	}
-	if !ok {
+	// The caller's rights may have changed since the sign-in started.
+	if !ok || (old.ID != uuid.Nil && !h.authorizeIntegration(w, r, "integrations:integration:set", old)) {
 		return
 	}
 	t, err := h.ig.OAuth.Exchange(r.Context(), code, body.State, verifier)
@@ -748,20 +790,18 @@ func (h *api) finishClaudeSignIn(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"id": v.ID, "account": v.Account})
 		return
 	}
-	v := store.Integration{OrgID: m.Org.ID, Kind: integrations.Claude, Source: integrations.SourceOAuth, Scope: si.Scope, OwnerID: si.OwnerID,
-		Mode: si.Mode, Account: t.Email, CreatedBy: p.User.ID}
+	v := store.Integration{OrgID: acc.OrgID, AccountID: acc.ID, Tags: ownTags(integrations.Claude, si.Tags, p.User.ID), Kind: integrations.Claude,
+		Source: integrations.SourceOAuth, Mode: si.Mode, Account: t.Email, CreatedBy: p.User.ID}
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
 		if v, err = tx.CreateIntegration(r.Context(), v, sec); err != nil {
 			return err
 		}
-		e := integrationAudit(r, store.ActionIntegrationSet, v)
-		e.Details["created"] = true
-		return tx.Audit(r.Context(), e)
+		return tx.Audit(r.Context(), createdAudit(r, v))
 	}) {
 		return
 	}
-	h.fleet.NotifyOrg(m.Org.ID)
+	h.fleet.NotifyOrg(acc.OrgID)
 	writeJSON(w, http.StatusCreated, map[string]any{"id": v.ID, "account": v.Account})
 }
 
@@ -891,7 +931,7 @@ func (h *api) deleteIntegrationAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
 	// Removing the last account deletes the integration, so it needs the delete right too.
-	mayDelete := h.z.Enforcer().Allowed(authz.UserSubject(p.User.ID), v.OrgID, integrationObject(v.Scope, v.OwnerID), store.ActionIntegrationDelete)
+	mayDelete := h.can(r, v.AccountID, "integrations:integration:delete", integrationID(v), resourceContext(v.Tags, v.CreatedBy))
 	if !h.commit(w, r, func(tx *store.Store) error {
 		a.UpdatedBy = p.User.ID
 		last, err := tx.DeleteIntegrationAccount(r.Context(), a)
@@ -919,34 +959,21 @@ func (h *api) vmIntegrations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	res, err := h.store.ResolveVMIntegrations(ctx, h.z.Enforcer(), v.OrgID, vmOwnerSubject(v))
+	res, err := h.store.ResolveVMIntegrations(ctx, v, fleet.MayUse(h.iam, v))
 	if err != nil {
 		serverError(w, "vm integrations", err)
 		return
 	}
 	type lineJSON struct {
-		Kind     integrations.Kind `json:"kind"`
-		Scope    store.EnvScope    `json:"scope,omitempty"`
-		TeamName string            `json:"teamName,omitempty"`
-		Mode     integrations.Mode `json:"mode,omitempty"`
+		Kind integrations.Kind `json:"kind"`
+		ID   *uuid.UUID        `json:"id,omitempty"`
+		Mode integrations.Mode `json:"mode,omitempty"`
 	}
-	p, _ := auth.PrincipalFrom(ctx)
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
 	out := []lineJSON{}
 	for _, ri := range res {
 		j := lineJSON{Kind: ri.Kind}
-		private := ri.Scope == store.EnvScopeUser && *ri.OwnerID != p.User.ID
-		if !private && e.Allowed(sub, v.OrgID, integrationObject(ri.Scope, ri.OwnerID), "integration:list") {
-			j.Scope, j.Mode = ri.Scope, ri.Mode
-			if ri.Scope == store.EnvScopeTeam {
-				// A team deleted since the resolve just loses its name.
-				t, err := h.store.Team(ctx, v.OrgID, *ri.OwnerID)
-				if err != nil && !errors.Is(err, store.ErrNotFound) {
-					serverError(w, "team", err)
-					return
-				}
-				j.TeamName = t.Name
-			}
+		if h.can(r, ri.AccountID, "integrations:integration:read", integrationID(ri.Integration), resourceContext(ri.Tags, ri.CreatedBy)) {
+			j.ID, j.Mode = &ri.ID, ri.Mode
 		}
 		out = append(out, j)
 	}

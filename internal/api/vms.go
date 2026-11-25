@@ -13,7 +13,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/images"
 	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
@@ -187,17 +186,6 @@ func (h *api) writeVM(w http.ResponseWriter, r *http.Request, status int, v stor
 	}
 	names.usage = h.vmLatest(r, v.OrgID, []store.VM{v}, vmLatestTimeout)
 	writeJSON(w, status, h.vmJSON(r, v, names))
-}
-
-// vmOwnerSubject is empty for VMs created in an account.
-func vmOwnerSubject(v store.VM) string {
-	switch {
-	case v.UserID != nil:
-		return authz.UserSubject(*v.UserID)
-	case v.TeamID != nil:
-		return authz.TeamSubject(*v.TeamID)
-	}
-	return ""
 }
 
 func vmAudit(r *http.Request, action string, v store.VM) store.AuditEntry {

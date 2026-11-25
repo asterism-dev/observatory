@@ -58,7 +58,6 @@ const (
 	ActionAdminRead           = "admin:read"
 	ActionRegistryGC          = "registry:gc"
 	ActionEnvSet              = "env:set"
-	ActionEnvMove             = "env:move"
 	ActionEnvDelete           = "env:delete"
 	ActionIntegrationSet      = "integration:set"
 	ActionIntegrationDelete   = "integration:delete"

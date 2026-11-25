@@ -59,7 +59,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := fleet.New(context.Background(), s, z, nh)
+	f, err := fleet.New(context.Background(), s, z, ia, nh)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func newEnv(t *testing.T) *env {
 
 func (e *env) newFleet() *fleet.Fleet {
 	e.t.Helper()
-	f, err := fleet.New(context.Background(), e.store, e.z, e.net)
+	f, err := fleet.New(context.Background(), e.store, e.z, e.api.iam, e.net)
 	if err != nil {
 		e.t.Fatal(err)
 	}

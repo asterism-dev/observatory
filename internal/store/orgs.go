@@ -133,7 +133,7 @@ func (s *Store) SetMemberRole(ctx context.Context, orgID, userID uuid.UUID, role
 	})
 }
 
-// RemoveMember also drops the user's team memberships, role bindings, limits, private variables and private integrations in the org; devices go by cascade.
+// RemoveMember also drops the user's team memberships, role bindings, limits, private variables and their own integrations in the org; devices go by cascade.
 func (s *Store) RemoveMember(ctx context.Context, orgID, userID uuid.UUID) error {
 	return s.InTx(ctx, func(tx *Store) error {
 		current, err := tx.LockMember(ctx, orgID, userID)
@@ -165,7 +165,7 @@ func (s *Store) RemoveMember(ctx context.Context, orgID, userID uuid.UUID) error
 		if _, err := tx.q.Exec(ctx, "DELETE FROM env_vars WHERE org_id = $1 AND scope = 'user' AND user_id = $2", orgID, userID); err != nil {
 			return err
 		}
-		if _, err := tx.q.Exec(ctx, "DELETE FROM integrations WHERE org_id = $1 AND scope = 'user' AND user_id = $2", orgID, userID); err != nil {
+		if _, err := tx.q.Exec(ctx, "DELETE FROM integrations WHERE org_id = $1 AND ((scope = 'user' AND user_id = $2) OR tags->>$3 = $2::text)", orgID, userID, OwnerTag); err != nil {
 			return err
 		}
 		if _, err := tx.q.Exec(ctx, "DELETE FROM images WHERE org_id = $1 AND scope = 'user' AND user_id = $2", orgID, userID); err != nil {

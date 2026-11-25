@@ -143,11 +143,11 @@ func (h *api) checkRefUse(w http.ResponseWriter, r *http.Request, img store.Imag
 
 // refsUsable returns why refs cannot be used in a build: a use right allowed denies or a reference that no longer exists.
 func refsUsable(ctx context.Context, s *store.Store, org uuid.UUID, refs []store.RecipeRef, allowed func(obj, act string) bool) (string, error) {
-	envs, err := s.EnvVars(ctx, org)
+	envs, err := s.OrgEnvVars(ctx, org)
 	if err != nil {
 		return "", err
 	}
-	igs, err := s.Integrations(ctx, org)
+	igs, err := s.OrgIntegrations(ctx, org)
 	if err != nil {
 		return "", err
 	}

@@ -13,7 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/fleet"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/store"
 )
@@ -73,26 +73,25 @@ func (*fakeOAuth) Refresh(context.Context, string) (integrations.OAuthTokens, er
 	return integrations.OAuthTokens{}, integrations.ErrUnreachable
 }
 
-func integrationsPath(org uuid.UUID) string { return "/api/orgs/" + org.String() + "/integrations" }
+func accIntegrationsPath(acc uuid.UUID) string {
+	return "/api/accounts/" + acc.String() + "/integrations"
+}
+
+// integrationsPath is the integrations collection of org's default account.
+func (e *env) integrationsPath(org uuid.UUID) string { return accIntegrationsPath(e.orgAccount(org)) }
 
 type integrationListJSON struct {
 	Integrations []struct {
-		ID, Kind, Source, Scope, Mode, Account, Status string
-		TeamID                                         *uuid.UUID
-		TeamName                                       string
-		WasInVM                                        bool `json:"wasInVm"`
-		CanEdit, CanDelete                             bool
-	}
-	WritableScopes []struct {
-		Scope     string
-		TeamID    *uuid.UUID
-		Connected []string
+		ID, Kind, Source, AccountID, Mode, Account, Status string
+		Tags                                               map[string]string
+		WasInVM                                            bool `json:"wasInVm"`
+		CanEdit, CanDelete, CanUse                         bool
 	}
 }
 
 func (e *env) listIntegrations(tok string, org uuid.UUID) integrationListJSON {
 	e.t.Helper()
-	rec := e.do("GET", integrationsPath(org), tok)
+	rec := e.do("GET", e.integrationsPath(org), tok)
 	if rec.Code != 200 {
 		e.t.Fatalf("list integrations: %d %s", rec.Code, rec.Body.String())
 	}
@@ -103,7 +102,7 @@ func (e *env) listIntegrations(tok string, org uuid.UUID) integrationListJSON {
 
 func (e *env) connect(tok string, org uuid.UUID, body string) string {
 	e.t.Helper()
-	rec := e.send("POST", integrationsPath(org), tok, body)
+	rec := e.send("POST", e.integrationsPath(org), tok, body)
 	if rec.Code != 201 {
 		e.t.Fatalf("connect %s: %d %s", body, rec.Code, rec.Body.String())
 	}
@@ -112,8 +111,8 @@ func (e *env) connect(tok string, org uuid.UUID, body string) string {
 	return got.ID
 }
 
-func githubBody(scope, extra string) string {
-	return `{"kind":"github","source":"pat","scope":"` + scope + `","token":"` + dummyGitHub + `"` + extra + `}`
+func githubBody(extra string) string {
+	return `{"kind":"github","source":"pat","token":"` + dummyGitHub + `"` + extra + `}`
 }
 
 func captureLogs(t *testing.T) *bytes.Buffer {
@@ -156,8 +155,9 @@ func TestIntegrationsConnectAndList(t *testing.T) {
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(ownerTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
+	e.bindAccount(e.orgAccount(org), bob, "member")
 
-	rec := e.send("POST", integrationsPath(org), bobTok, githubBody("user", ""))
+	rec := e.send("POST", e.integrationsPath(org), bobTok, githubBody(""))
 	noSecrets(t, "connect", rec.Body.String())
 	if rec.Code != 201 {
 		t.Fatalf("connect: %d %s", rec.Code, rec.Body.String())
@@ -167,28 +167,22 @@ func TestIntegrationsConnectAndList(t *testing.T) {
 	if created.Account != "octocat" {
 		t.Fatalf("account: %+v", created)
 	}
-	rec = e.do("GET", integrationsPath(org), bobTok)
+	rec = e.do("GET", e.integrationsPath(org), bobTok)
 	noSecrets(t, "list", rec.Body.String())
 	var list integrationListJSON
 	decode(t, rec, &list)
-	if len(list.Integrations) != 1 || list.Integrations[0].ID != created.ID || list.Integrations[0].Kind != "github" || list.Integrations[0].Scope != "user" ||
-		list.Integrations[0].Mode != "proxy" || list.Integrations[0].Account != "octocat" || !list.Integrations[0].CanEdit || !list.Integrations[0].CanDelete {
+	acc := e.orgAccount(org)
+	if len(list.Integrations) != 1 || list.Integrations[0].ID != created.ID || list.Integrations[0].Kind != "github" || list.Integrations[0].AccountID != acc.String() ||
+		len(list.Integrations[0].Tags) != 0 || list.Integrations[0].Mode != "proxy" || list.Integrations[0].Account != "octocat" ||
+		!list.Integrations[0].CanEdit || !list.Integrations[0].CanDelete || !list.Integrations[0].CanUse {
 		t.Fatalf("list: %s", rec.Body.String())
 	}
-	var private []string
-	for _, s := range list.WritableScopes {
-		if s.Scope == "user" {
-			private = s.Connected
-		}
-	}
-	if strings.Join(private, ",") != "github" {
-		t.Fatalf("writable scopes: %s", rec.Body.String())
-	}
-	if got := e.listIntegrations(ownerTok, org); len(got.Integrations) != 0 {
-		t.Fatalf("owner sees bob's private integration: %+v", got)
+	// Nothing is private inside an account.
+	if got := e.listIntegrations(ownerTok, org); len(got.Integrations) != 1 {
+		t.Fatalf("owner does not see bob's integration: %+v", got)
 	}
 	es := e.audit(store.ActionIntegrationSet)
-	if len(es) != 1 || es[0].Resource != authz.UserIntegrationsObject(bob.ID) || es[0].Details["account"] != "octocat" || es[0].Details["created"] != true ||
+	if len(es) != 1 || es[0].Resource != "obs:integrations:"+acc.String()+":integration/"+created.ID || es[0].Details["account"] != "octocat" || es[0].Details["created"] != true ||
 		es[0].Details["kind"] != "github" || es[0].Details["mode"] != "proxy" {
 		t.Fatalf("audit: %+v", es)
 	}
@@ -200,22 +194,22 @@ func TestConnectTrimsToken(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	org := e.createOrg(ownerTok, "Acme")
-	rec := e.send("POST", integrationsPath(org), ownerTok, `{"kind":"github","source":"pat","scope":"user","token":" `+dummyGitHub+`\n"}`)
+	rec := e.send("POST", e.integrationsPath(org), ownerTok, `{"kind":"github","source":"pat","token":" `+dummyGitHub+`\n"}`)
 	if rec.Code != 201 || len(e.verifier.got) != 1 || e.verifier.got[0] != dummyGitHub {
 		t.Fatalf("trim: %d %s %q", rec.Code, rec.Body.String(), e.verifier.got)
 	}
-	rec = e.send("POST", integrationsPath(org), ownerTok, `{"kind":"linear","source":"api-key","scope":"user","token":"ghp_dummy 000000000000"}`)
+	rec = e.send("POST", e.integrationsPath(org), ownerTok, `{"kind":"linear","source":"api-key","token":"ghp_dummy 000000000000"}`)
 	if rec.Code != 400 || len(e.verifier.got) != 1 {
 		t.Fatalf("inner space: %d %s %q", rec.Code, rec.Body.String(), e.verifier.got)
 	}
 	noSecrets(t, "error", rec.Body.String())
 	for _, body := range []string{
-		`{"kind":"nope","source":"pat","scope":"user","token":"` + dummyGitHub + `"}`,
-		`{"kind":"github","source":"api-key","scope":"user","token":"` + dummyGitHub + `"}`,
-		`{"kind":"claude","source":"oauth","scope":"user","token":"` + dummyAccess + `"}`,
-		`{"kind":"linear","source":"api-key","scope":"user","mode":"both","token":"` + dummyGitHub + `"}`,
+		`{"kind":"nope","source":"pat","token":"` + dummyGitHub + `"}`,
+		`{"kind":"github","source":"api-key","token":"` + dummyGitHub + `"}`,
+		`{"kind":"claude","source":"oauth","token":"` + dummyAccess + `"}`,
+		`{"kind":"linear","source":"api-key","mode":"both","token":"` + dummyGitHub + `"}`,
 	} {
-		if rec := e.send("POST", integrationsPath(org), ownerTok, body); rec.Code != 400 {
+		if rec := e.send("POST", e.integrationsPath(org), ownerTok, body); rec.Code != 400 {
 			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
 		}
 	}
@@ -234,7 +228,7 @@ func TestIntegrationsVerifyFailures(t *testing.T) {
 		{integrations.ErrUnreachable, 502, "provider unreachable"},
 	} {
 		e.verifier.err = c.err
-		rec := e.send("POST", integrationsPath(org), ownerTok, githubBody("user", ""))
+		rec := e.send("POST", e.integrationsPath(org), ownerTok, githubBody(""))
 		var got struct{ Error string }
 		decode(t, rec, &got)
 		if rec.Code != c.code || got.Error != c.msg {
@@ -242,7 +236,7 @@ func TestIntegrationsVerifyFailures(t *testing.T) {
 		}
 	}
 	e.verifier.err = nil
-	rec := e.send("POST", integrationsPath(org), ownerTok, githubBody("user", `,"dryRun":true`))
+	rec := e.send("POST", e.integrationsPath(org), ownerTok, githubBody(`,"dryRun":true`))
 	var got struct{ Account, ID string }
 	decode(t, rec, &got)
 	if rec.Code != 200 || got.Account != "octocat" || got.ID != "" {
@@ -260,47 +254,47 @@ func TestIntegrationsPermissions(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
-	admin, adminTok := e.user("adam")
 	carol, carolTok := e.user("carol")
+	_, daveTok := e.user("dave")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
-	e.addMember(org, admin, store.RoleAdmin)
 	e.addMember(org, carol, store.RoleMember)
-	team := e.createTeam(ownerTok, org, "core")
-	if rec := e.send("PUT", teamMemberPath(org, team, bob), ownerTok, `{"admin":false}`); rec.Code != 204 {
-		t.Fatalf("team member: %d %s", rec.Code, rec.Body.String())
-	}
+	e.bindAccount(acc, bob, "member")
+	e.bindAccount(acc, carol, "viewer")
 
-	if rec := e.send("POST", integrationsPath(org), bobTok, githubBody("org", "")); rec.Code != 403 {
-		t.Fatalf("member org: %d", rec.Code)
-	}
-	e.connect(adminTok, org, githubBody("org", ""))
-	if rec := e.send("POST", integrationsPath(org), bobTok, githubBody("team", `,"teamId":"`+team.String()+`"`)); rec.Code != 403 {
-		t.Fatalf("team member team: %d", rec.Code)
-	}
-	if rec := e.send("POST", integrationsPath(org), adminTok, githubBody("org", "")); rec.Code != 409 {
+	id := e.connect(bobTok, org, githubBody(""))
+	if rec := e.send("POST", e.integrationsPath(org), bobTok, githubBody("")); rec.Code != 409 {
 		t.Fatalf("second github: %d %s", rec.Code, rec.Body.String())
 	}
-	carolID := e.connect(carolTok, org, githubBody("user", ""))
-
-	role := e.createRole(ownerTok, org, `{"name":"no private","rules":[{"effect":"deny","object":"org/user-integrations/*","action":"integration:set"}]}`)
-	e.bind(ownerTok, org, authz.UserSubject(bob.ID), role)
-	if rec := e.send("POST", integrationsPath(org), bobTok, githubBody("user", "")); rec.Code != 403 {
-		t.Fatalf("deny private: %d", rec.Code)
+	if rec := e.send("POST", e.integrationsPath(org), carolTok, githubBody("")); rec.Code != 403 {
+		t.Fatalf("viewer connects: %d", rec.Code)
+	}
+	if es := e.audit("integrations:integration:set"); len(es) != 1 || es[0].Result != store.ResultDenied || es[0].Resource != "obs:integrations:"+acc.String()+":integration/-" {
+		t.Fatalf("denied audit: %+v", es[0])
+	}
+	if l := e.listIntegrations(carolTok, org); len(l.Integrations) != 1 || l.Integrations[0].CanEdit || l.Integrations[0].CanDelete || l.Integrations[0].CanUse {
+		t.Fatalf("viewer list: %+v", l)
 	}
 	for _, c := range []struct{ method, path, body string }{
-		{"PATCH", integrationsPath(org) + "/" + carolID, `{"mode":"vm"}`},
-		{"PUT", integrationsPath(org) + "/" + carolID + "/token", `{"token":"` + dummyGitHub + `"}`},
-		{"DELETE", integrationsPath(org) + "/" + carolID, ""},
+		{"PATCH", e.integrationsPath(org) + "/" + id, `{"mode":"vm"}`},
+		{"PUT", e.integrationsPath(org) + "/" + id + "/token", `{"token":"` + dummyGitHub + `"}`},
+		{"PUT", e.integrationsPath(org) + "/" + id + "/tags", `{"tags":{"a":"b"}}`},
+		{"DELETE", e.integrationsPath(org) + "/" + id, ""},
 	} {
-		for _, tok := range []string{bobTok, ownerTok} {
-			if rec := e.send(c.method, c.path, tok, c.body); rec.Code != 404 {
-				t.Fatalf("%s other's private: %d", c.method, rec.Code)
-			}
+		if rec := e.send(c.method, c.path, carolTok, c.body); rec.Code != 403 {
+			t.Fatalf("viewer %s: %d", c.method, rec.Code)
+		}
+		if rec := e.send(c.method, c.path, daveTok, c.body); rec.Code != 404 {
+			t.Fatalf("outsider %s: %d", c.method, rec.Code)
 		}
 	}
-	if rec := e.do("DELETE", integrationsPath(org)+"/"+carolID, carolTok); rec.Code != 204 {
-		t.Fatalf("delete own: %d", rec.Code)
+	e.bindRule(org, acc, bob, "deny", "integrations:integration:delete")
+	if rec := e.do("DELETE", e.integrationsPath(org)+"/"+id, bobTok); rec.Code != 403 {
+		t.Fatalf("denied delete: %d", rec.Code)
+	}
+	if rec := e.do("DELETE", e.integrationsPath(org)+"/"+id, ownerTok); rec.Code != 204 {
+		t.Fatalf("delete: %d", rec.Code)
 	}
 	if es := e.audit(store.ActionIntegrationDelete); len(es) != 1 || es[0].Result != store.ResultAllowed || es[0].Details["kind"] != "github" {
 		t.Fatalf("delete audit: %+v", es)
@@ -311,8 +305,8 @@ func TestIntegrationReplaceAndMode(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	org := e.createOrg(ownerTok, "Acme")
-	id := e.connect(ownerTok, org, githubBody("user", ""))
-	path := integrationsPath(org) + "/" + id
+	id := e.connect(ownerTok, org, githubBody(""))
+	path := e.integrationsPath(org) + "/" + id
 
 	e.verifier.name = "hubot"
 	rec := e.send("PUT", path+"/token", ownerTok, `{"token":"ghp_dummy1111111111111111"}`)
@@ -347,11 +341,12 @@ func TestOAuthStateBoundToUser(t *testing.T) {
 	org := e.createOrg(aliceTok, "Acme")
 	other := e.createOrg(aliceTok, "Other")
 	e.addMember(org, bob, store.RoleMember)
+	e.bindAccount(e.orgAccount(org), bob, "member")
 	now := time.Now()
 	e.api.signIns = integrations.NewSignIns[signIn](10*time.Minute, func() time.Time { return now })
 
-	start := func(scope string) string {
-		rec := e.send("POST", integrationsPath(org)+"/claude/sign-in", aliceTok, `{"scope":"`+scope+`"}`)
+	start := func(body string) string {
+		rec := e.send("POST", e.integrationsPath(org)+"/claude/sign-in", aliceTok, body)
 		var got struct{ URL, State string }
 		decode(t, rec, &got)
 		if rec.Code != 200 || got.State == "" || !strings.Contains(got.URL, got.State) {
@@ -360,11 +355,11 @@ func TestOAuthStateBoundToUser(t *testing.T) {
 		return got.State
 	}
 	finish := func(o uuid.UUID, tok, state, code string) int {
-		rec := e.send("POST", integrationsPath(o)+"/claude/sign-in/finish", tok, `{"state":"`+state+`","code":"`+code+`"}`)
+		rec := e.send("POST", e.integrationsPath(o)+"/claude/sign-in/finish", tok, `{"state":"`+state+`","code":"`+code+`"}`)
 		noSecrets(t, "finish", rec.Body.String())
 		return rec.Code
 	}
-	state := start("user")
+	state := start(`{}`)
 	if c := finish(org, bobTok, state, "code1"); c != 400 {
 		t.Fatalf("other user: %d", c)
 	}
@@ -374,7 +369,7 @@ func TestOAuthStateBoundToUser(t *testing.T) {
 	if c := finish(org, aliceTok, state, "code1#wrongstate"); c != 400 {
 		t.Fatalf("state mismatch: %d", c)
 	}
-	rec := e.send("POST", integrationsPath(org)+"/claude/sign-in/finish", aliceTok, `{"state":"`+state+`","code":"code1#`+state+`"}`)
+	rec := e.send("POST", e.integrationsPath(org)+"/claude/sign-in/finish", aliceTok, `{"state":"`+state+`","code":"code1#`+state+`"}`)
 	var got struct{ ID, Account string }
 	decode(t, rec, &got)
 	if rec.Code != 201 || got.Account != "me@example.com" {
@@ -391,13 +386,13 @@ func TestOAuthStateBoundToUser(t *testing.T) {
 		t.Fatalf("list: %+v", l)
 	}
 
-	state = start("org")
+	state = start(`{"replaceId":"` + got.ID + `"}`)
 	now = now.Add(11 * time.Minute)
 	if c := finish(org, aliceTok, state, "code2"); c != 400 {
 		t.Fatalf("expired: %d", c)
 	}
 
-	rec = e.send("POST", integrationsPath(org)+"/claude/sign-in", aliceTok, `{"scope":"user","replaceId":"`+got.ID+`"}`)
+	rec = e.send("POST", e.integrationsPath(org)+"/claude/sign-in", aliceTok, `{"replaceId":"`+got.ID+`"}`)
 	var st struct{ State string }
 	decode(t, rec, &st)
 	if c := finish(org, aliceTok, st.State, "code3"); c != 200 {
@@ -412,15 +407,17 @@ func TestOAuthStateBoundToUser(t *testing.T) {
 func TestVMIntegrationsLine(t *testing.T) {
 	e := newEnv(t)
 	alice, ownerTok := e.user("alice")
-	admin, adminTok := e.user("adam")
 	bob, bobTok := e.user("bob")
+	carol, carolTok := e.user("carol")
 	org := e.createOrg(ownerTok, "Acme")
-	e.addMember(org, admin, store.RoleAdmin)
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
+	e.addMember(org, carol, store.RoleMember)
+	e.bindRule(org, acc, bob, "allow", "compute:vm:read")
 	node := e.enrolledNode(ownerTok, org, "n1")
 	vm := struct{ ID string }{e.legacyVM(org, alice.ID, node, "v")}
-	e.connect(ownerTok, org, githubBody("user", ""))
-	path := vmsPath(e.orgAccount(org)) + "/" + vm.ID + "/integrations"
+	id := e.connect(ownerTok, org, githubBody(""))
+	path := vmsPath(acc) + "/" + vm.ID + "/integrations"
 
 	get := func(tok string) string {
 		rec := e.do("GET", path, tok)
@@ -430,13 +427,13 @@ func TestVMIntegrationsLine(t *testing.T) {
 		}
 		return strings.TrimSpace(rec.Body.String())
 	}
-	if got := get(ownerTok); got != `{"integrations":[{"kind":"github","scope":"user","mode":"proxy"}]}` {
+	if got := get(ownerTok); got != `{"integrations":[{"kind":"github","id":"`+id+`","mode":"proxy"}]}` {
 		t.Fatalf("owner: %s", got)
 	}
-	if got := get(adminTok); got != `{"integrations":[{"kind":"github"}]}` {
-		t.Fatalf("admin: %s", got)
+	if got := get(bobTok); got != `{"integrations":[{"kind":"github"}]}` {
+		t.Fatalf("without integration read: %s", got)
 	}
-	if rec := e.do("GET", path, bobTok); rec.Code != 404 {
+	if rec := e.do("GET", path, carolTok); rec.Code != 404 {
 		t.Fatalf("not in the account: %d", rec.Code)
 	}
 }
@@ -447,7 +444,7 @@ func TestVMEgressInfoCountsIntegrations(t *testing.T) {
 	org := e.createOrg(ownerTok, "Acme")
 	node := e.enrolledNode(ownerTok, org, "n1")
 	vm := struct{ ID string }{e.legacyVM(org, alice.ID, node, "v")}
-	id := e.connect(ownerTok, org, githubBody("user", ""))
+	id := e.connect(ownerTok, org, githubBody(""))
 	type info struct {
 		Secrets int
 		Hosts   []string
@@ -462,7 +459,7 @@ func TestVMEgressInfoCountsIntegrations(t *testing.T) {
 	if got := get(); got.Secrets != 1 || strings.Join(got.Hosts, ",") != "api.github.com,github.com,uploads.github.com" {
 		t.Fatalf("proxy: %+v", got)
 	}
-	if rec := e.send("PATCH", integrationsPath(org)+"/"+id, ownerTok, `{"mode":"vm"}`); rec.Code != 204 {
+	if rec := e.send("PATCH", e.integrationsPath(org)+"/"+id, ownerTok, `{"mode":"vm"}`); rec.Code != 204 {
 		t.Fatalf("mode: %d", rec.Code)
 	}
 	if got := get(); got.Secrets != 0 {
@@ -476,7 +473,8 @@ func TestSignInStartAndFinishGuards(t *testing.T) {
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(aliceTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
-	path := integrationsPath(org) + "/claude/sign-in"
+	e.bindAccount(e.orgAccount(org), bob, "viewer")
+	path := e.integrationsPath(org) + "/claude/sign-in"
 	start := func(tok, body string) (int, string) {
 		rec := e.send("POST", path, tok, body)
 		var got struct{ State string }
@@ -485,7 +483,7 @@ func TestSignInStartAndFinishGuards(t *testing.T) {
 	}
 
 	e.oauth.noRefresh = true
-	_, state := start(aliceTok, `{"scope":"user"}`)
+	_, state := start(aliceTok, `{}`)
 	rec := e.send("POST", path+"/finish", aliceTok, `{"state":"`+state+`","code":"c"}`)
 	if rec.Code != 502 || len(e.listIntegrations(aliceTok, org).Integrations) != 0 || len(e.audit(store.ActionIntegrationSet)) != 0 {
 		t.Fatalf("no refresh: %d %s", rec.Code, rec.Body.String())
@@ -493,15 +491,18 @@ func TestSignInStartAndFinishGuards(t *testing.T) {
 	noSecrets(t, "no refresh", rec.Body.String())
 	e.oauth.noRefresh = false
 
-	e.connect(aliceTok, org, `{"kind":"claude","source":"setup-token","scope":"user","token":"`+dummyAccess+`"}`)
-	if c, _ := start(aliceTok, `{"scope":"user"}`); c != 409 {
+	e.connect(aliceTok, org, `{"kind":"claude","source":"setup-token","token":"`+dummyAccess+`"}`)
+	if c, _ := start(aliceTok, `{}`); c != 409 {
 		t.Fatalf("already connected: %d", c)
 	}
-	if c, _ := start(aliceTok, `{"scope":"org"}`); c != 200 {
-		t.Fatalf("org scope free: %d", c)
+	if c, _ := start(bobTok, `{}`); c != 403 {
+		t.Fatalf("viewer starts: %d", c)
+	}
+	if c, _ := start(aliceTok, `{"tags":{"obs:owner":"x"}}`); c != 400 {
+		t.Fatalf("reserved tag: %d", c)
 	}
 
-	orgGitHub := e.connect(aliceTok, org, githubBody("org", ""))
+	orgGitHub := e.connect(aliceTok, org, githubBody(""))
 	if c, _ := start(aliceTok, `{"replaceId":"`+orgGitHub+`"}`); c != 400 {
 		t.Fatalf("replace non-claude: %d", c)
 	}
@@ -510,8 +511,8 @@ func TestSignInStartAndFinishGuards(t *testing.T) {
 	}
 }
 
-func claudeSetupBody(scope string) string {
-	return `{"kind":"claude","source":"setup-token","scope":"` + scope + `","token":"` + dummyAccess + `"}`
+func claudeSetupBody() string {
+	return `{"kind":"claude","source":"setup-token","token":"` + dummyAccess + `"}`
 }
 
 type accountJSON struct {
@@ -532,7 +533,7 @@ type claudeListJSON struct {
 
 func (e *env) claudeAccounts(tok string, org uuid.UUID) ([]accountJSON, string) {
 	e.t.Helper()
-	rec := e.do("GET", integrationsPath(org), tok)
+	rec := e.do("GET", e.integrationsPath(org), tok)
 	if rec.Code != 200 {
 		e.t.Fatalf("list: %d %s", rec.Code, rec.Body.String())
 	}
@@ -547,7 +548,7 @@ func (e *env) claudeAccounts(tok string, org uuid.UUID) ([]accountJSON, string) 
 func (e *env) addAccount(tok string, org uuid.UUID, id, name string) string {
 	e.t.Helper()
 	e.verifier.name = name
-	rec := e.send("POST", integrationsPath(org)+"/"+id+"/accounts", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`)
+	rec := e.send("POST", e.integrationsPath(org)+"/"+id+"/accounts", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`)
 	noSecrets(e.t, "add account", rec.Body.String())
 	if rec.Code != 201 {
 		e.t.Fatalf("add account: %d %s", rec.Code, rec.Body.String())
@@ -557,19 +558,19 @@ func (e *env) addAccount(tok string, org uuid.UUID, id, name string) string {
 	return got.ID
 }
 
-func TestAddAccountOrgScopeRefused(t *testing.T) {
+func TestAddAccountRefusedOutsideOwnedProxy(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	id := e.connect(tok, org, claudeSetupBody("org"))
-	rec := e.send("POST", integrationsPath(org)+"/"+id+"/accounts", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`)
+	id := e.connect(tok, org, `{"kind":"claude","source":"setup-token","mode":"vm","token":"`+dummyAccess+`"}`)
+	rec := e.send("POST", e.integrationsPath(org)+"/"+id+"/accounts", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`)
 	var got struct{ Error string }
 	decode(t, rec, &got)
 	if rec.Code != 409 || got.Error != store.ErrMultiAccountNotAllowed.Error() {
-		t.Fatalf("org scope: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("vm mode: %d %s", rec.Code, rec.Body.String())
 	}
-	gh := e.connect(tok, org, githubBody("user", ""))
-	if rec := e.send("POST", integrationsPath(org)+"/"+gh+"/accounts", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`); rec.Code != 400 {
+	gh := e.connect(tok, org, githubBody(""))
+	if rec := e.send("POST", e.integrationsPath(org)+"/"+gh+"/accounts", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`); rec.Code != 400 {
 		t.Fatalf("github: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -580,8 +581,8 @@ func TestAddAccountAuditsNoToken(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	e.verifier.name = "first"
-	id := e.connect(tok, org, claudeSetupBody("user"))
-	if rec := e.send("POST", integrationsPath(org)+"/"+id+"/accounts", tok, `{"source":"oauth","token":"`+dummyAccess+`"}`); rec.Code != 400 {
+	id := e.connect(tok, org, claudeSetupBody())
+	if rec := e.send("POST", e.integrationsPath(org)+"/"+id+"/accounts", tok, `{"source":"oauth","token":"`+dummyAccess+`"}`); rec.Code != 400 {
 		t.Fatalf("oauth paste: %d", rec.Code)
 	}
 	acc := e.addAccount(tok, org, id, "second")
@@ -590,11 +591,11 @@ func TestAddAccountAuditsNoToken(t *testing.T) {
 		t.Fatalf("audit: %+v", es)
 	}
 	e.verifier.name = "second"
-	if rec := e.send("POST", integrationsPath(org)+"/"+id+"/accounts", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`); rec.Code != 409 {
+	if rec := e.send("POST", e.integrationsPath(org)+"/"+id+"/accounts", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`); rec.Code != 409 {
 		t.Fatalf("same email: %d", rec.Code)
 	}
 	e.verifier.name = "renamed"
-	rec := e.send("PUT", integrationsPath(org)+"/"+id+"/accounts/"+acc+"/token", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`)
+	rec := e.send("PUT", e.integrationsPath(org)+"/"+id+"/accounts/"+acc+"/token", tok, `{"source":"setup-token","token":"`+dummyAccess+`"}`)
 	if rec.Code != 200 {
 		t.Fatalf("replace: %d %s", rec.Code, rec.Body.String())
 	}
@@ -610,7 +611,7 @@ func TestListShowsAccountsWithoutSecrets(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	e.verifier.name = "first"
-	id := e.connect(tok, org, claudeSetupBody("user"))
+	id := e.connect(tok, org, claudeSetupBody())
 	acc := e.addAccount(tok, org, id, "second")
 	list, body := e.claudeAccounts(tok, org)
 	noSecrets(t, "list", body)
@@ -621,7 +622,7 @@ func TestListShowsAccountsWithoutSecrets(t *testing.T) {
 	if !strings.Contains(body, `"lastSwitch":null`) || !strings.Contains(body, `"usage":{"fiveHourPct":null`) {
 		t.Fatalf("shape: %s", body)
 	}
-	if rec := e.send("PATCH", integrationsPath(org)+"/"+id, tok, `{"autoSwitch":true}`); rec.Code != 204 {
+	if rec := e.send("PATCH", e.integrationsPath(org)+"/"+id, tok, `{"autoSwitch":true}`); rec.Code != 204 {
 		t.Fatalf("auto switch: %d", rec.Code)
 	}
 	until := time.Now().Add(time.Hour)
@@ -629,7 +630,7 @@ func TestListShowsAccountsWithoutSecrets(t *testing.T) {
 		Source: "proxy", ObservedAt: time.Now()}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	rec := e.do("GET", integrationsPath(org), tok)
+	rec := e.do("GET", e.integrationsPath(org), tok)
 	var got claudeListJSON
 	decode(t, rec, &got)
 	ls := got.Integrations[0].LastSwitch
@@ -643,9 +644,9 @@ func TestActivateAndOrder(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	e.verifier.name = "first"
-	id := e.connect(tok, org, claudeSetupBody("user"))
+	id := e.connect(tok, org, claudeSetupBody())
 	acc := e.addAccount(tok, org, id, "second")
-	path := integrationsPath(org) + "/" + id + "/accounts"
+	path := e.integrationsPath(org) + "/" + id + "/accounts"
 	if rec := e.do("POST", path+"/"+acc+"/activate", tok); rec.Code != 204 {
 		t.Fatalf("activate: %d %s", rec.Code, rec.Body.String())
 	}
@@ -687,17 +688,24 @@ func TestActivateAndOrder(t *testing.T) {
 	}
 }
 
-func TestOtherMemberCannotTouchAccounts(t *testing.T) {
+func TestOtherAccountCannotTouchAccounts(t *testing.T) {
 	e := newEnv(t)
 	_, aliceTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(aliceTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
+	ml := e.newAccount(org, "ml")
+	e.bindAccount(ml, bob, "member")
 	e.verifier.name = "first"
-	id := e.connect(aliceTok, org, claudeSetupBody("user"))
+	id := e.connect(aliceTok, org, claudeSetupBody())
 	acc := e.addAccount(aliceTok, org, id, "second")
-	bobID := e.connect(bobTok, org, claudeSetupBody("user"))
-	path := integrationsPath(org) + "/" + id + "/accounts"
+	rec := e.send("POST", accIntegrationsPath(ml), bobTok, claudeSetupBody())
+	if rec.Code != 201 {
+		t.Fatalf("bob connects: %d %s", rec.Code, rec.Body.String())
+	}
+	var bobs struct{ ID string }
+	decode(t, rec, &bobs)
+	path := accIntegrationsPath(ml) + "/" + id + "/accounts"
 	for _, c := range []struct{ method, path, body string }{
 		{"POST", path, `{"source":"setup-token","token":"` + dummyAccess + `"}`},
 		{"PUT", path + "/" + acc + "/token", `{"source":"setup-token","token":"` + dummyAccess + `"}`},
@@ -705,15 +713,16 @@ func TestOtherMemberCannotTouchAccounts(t *testing.T) {
 		{"PUT", path + "/order", `{"ids":["` + acc + `","` + id + `"]}`},
 		{"DELETE", path + "/" + acc, ""},
 		// An account of alice's integration addressed through bob's own one.
-		{"POST", integrationsPath(org) + "/" + bobID + "/accounts/" + acc + "/activate", ""},
-		{"DELETE", integrationsPath(org) + "/" + bobID + "/accounts/" + acc, ""},
+		{"POST", accIntegrationsPath(ml) + "/" + bobs.ID + "/accounts/" + acc + "/activate", ""},
+		{"DELETE", accIntegrationsPath(ml) + "/" + bobs.ID + "/accounts/" + acc, ""},
+		{"POST", e.integrationsPath(org) + "/" + id + "/accounts/" + acc + "/activate", ""},
 	} {
 		if rec := e.send(c.method, c.path, bobTok, c.body); rec.Code != 404 {
 			t.Fatalf("%s %s: %d", c.method, c.path, rec.Code)
 		}
 	}
-	for _, body := range []string{`{"addToId":"` + id + `"}`, `{"replaceAccountId":"` + acc + `"}`} {
-		if rec := e.send("POST", integrationsPath(org)+"/claude/sign-in", bobTok, body); rec.Code != 404 {
+	for _, body := range []string{`{"addToId":"` + id + `"}`, `{"replaceAccountId":"` + acc + `"}`, `{"replaceId":"` + id + `"}`} {
+		if rec := e.send("POST", accIntegrationsPath(ml)+"/claude/sign-in", bobTok, body); rec.Code != 404 {
 			t.Fatalf("sign-in %s: %d", body, rec.Code)
 		}
 	}
@@ -727,9 +736,9 @@ func TestModePatchRefusedWithTwoAccounts(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	e.verifier.name = "first"
-	id := e.connect(tok, org, claudeSetupBody("user"))
+	id := e.connect(tok, org, claudeSetupBody())
 	e.addAccount(tok, org, id, "second")
-	rec := e.send("PATCH", integrationsPath(org)+"/"+id, tok, `{"mode":"vm"}`)
+	rec := e.send("PATCH", e.integrationsPath(org)+"/"+id, tok, `{"mode":"vm"}`)
 	var got struct{ Error string }
 	decode(t, rec, &got)
 	if rec.Code != 409 || got.Error != store.ErrMultiAccountNotAllowed.Error() {
@@ -744,10 +753,10 @@ func TestAutoSwitchPatch(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
 	e.verifier.name = "first"
-	id := e.connect(tok, org, claudeSetupBody("user"))
-	path := integrationsPath(org) + "/" + id
+	id := e.connect(tok, org, claudeSetupBody())
+	path := e.integrationsPath(org) + "/" + id
 	list := func() claudeListJSON {
-		rec := e.do("GET", integrationsPath(org), tok)
+		rec := e.do("GET", e.integrationsPath(org), tok)
 		var got claudeListJSON
 		decode(t, rec, &got)
 		return got
@@ -777,8 +786,8 @@ func TestAutoSwitchPatch(t *testing.T) {
 	if rec := e.send("PATCH", path, bobTok, `{"autoSwitch":true}`); rec.Code != 404 {
 		t.Fatalf("other member: %d", rec.Code)
 	}
-	gh := e.connect(tok, org, githubBody("user", ""))
-	if rec := e.send("PATCH", integrationsPath(org)+"/"+gh, tok, `{"autoSwitch":true}`); rec.Code != 400 {
+	gh := e.connect(tok, org, githubBody(""))
+	if rec := e.send("PATCH", e.integrationsPath(org)+"/"+gh, tok, `{"autoSwitch":true}`); rec.Code != 400 {
 		t.Fatalf("github: %d", rec.Code)
 	}
 	e.noSecretsInAudit()
@@ -789,8 +798,8 @@ func TestAccountSignIn(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	e.verifier.name = "first"
-	id := e.connect(tok, org, claudeSetupBody("user"))
-	path := integrationsPath(org) + "/claude/sign-in"
+	id := e.connect(tok, org, claudeSetupBody())
+	path := e.integrationsPath(org) + "/claude/sign-in"
 	start := func(body string) (int, string) {
 		rec := e.send("POST", path, tok, body)
 		var got struct{ State string }
@@ -830,7 +839,7 @@ func TestAccountSignIn(t *testing.T) {
 	if c, _ := finish(state); c != 409 {
 		t.Fatalf("replace duplicate email: %d", c)
 	}
-	if rec := e.do("DELETE", integrationsPath(org)+"/"+id+"/accounts/"+acc, tok); rec.Code != 204 {
+	if rec := e.do("DELETE", e.integrationsPath(org)+"/"+id+"/accounts/"+acc, tok); rec.Code != 204 {
 		t.Fatalf("remove: %d", rec.Code)
 	}
 	_, state = start(`{"replaceAccountId":"` + id + `"}`)
@@ -843,9 +852,9 @@ func TestAccountSignIn(t *testing.T) {
 	if es := e.audit(store.ActionIntegrationSet); es[0].Details["action"] != "account-replace" {
 		t.Fatalf("replace audit: %+v", es[0])
 	}
-	orgID := e.connect(tok, org, claudeSetupBody("org"))
-	if c, _ := start(`{"addToId":"` + orgID + `"}`); c != 409 {
-		t.Fatalf("add to org: %d", c)
+	gh := e.connect(tok, org, githubBody(""))
+	if c, _ := start(`{"addToId":"` + gh + `"}`); c != 400 {
+		t.Fatalf("add to github: %d", c)
 	}
 	e.noSecretsInAudit()
 }
@@ -900,9 +909,9 @@ func adcJSON(typ, refresh, project string) string {
 		`","quota_project_id":"` + project + `"}`
 }
 
-func gcloudBody(scope, adc, extra string) string {
+func gcloudBody(adc, extra string) string {
 	tok, _ := json.Marshal(adc)
-	return `{"kind":"gcloud","source":"adc","scope":"` + scope + `","token":` + string(tok) + extra + `}`
+	return `{"kind":"gcloud","source":"adc","token":` + string(tok) + extra + `}`
 }
 
 func noGcloudSecrets(t *testing.T, what, s string) {
@@ -916,14 +925,14 @@ func noGcloudSecrets(t *testing.T, what, s string) {
 
 type gcloudListJSON struct {
 	Integrations []struct {
-		ID, Kind, Source, Scope, Mode, Account, Status string
-		QuotaProject                                   *string
+		ID, Kind, Source, Mode, Account, Status string
+		QuotaProject                            *string
 	}
 }
 
 func (e *env) gcloudList(tok string, org uuid.UUID) gcloudListJSON {
 	e.t.Helper()
-	rec := e.do("GET", integrationsPath(org), tok)
+	rec := e.do("GET", e.integrationsPath(org), tok)
 	noGcloudSecrets(e.t, "list", rec.Body.String())
 	var got gcloudListJSON
 	decode(e.t, rec, &got)
@@ -932,7 +941,8 @@ func (e *env) gcloudList(tok string, org uuid.UUID) gcloudListJSON {
 
 func (e *env) resolvedFor(u store.User, org uuid.UUID) []store.ResolvedIntegration {
 	e.t.Helper()
-	res, err := e.store.ResolveVMIntegrations(context.Background(), e.z.Enforcer(), org, authz.UserSubject(u.ID))
+	vm := store.VM{OrgID: org, AccountID: e.orgAccount(org), CreatedBy: u.ID}
+	res, err := e.store.ResolveVMIntegrations(context.Background(), vm, fleet.MayUse(e.api.iam, vm))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -946,7 +956,7 @@ func TestConnectGcloud(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	adc := adcJSON("authorized_user", dummyGRefres, "bna-trader-tf-state")
 
-	rec := e.send("POST", integrationsPath(org), tok, gcloudBody("user", adc, `,"dryRun":true`))
+	rec := e.send("POST", e.integrationsPath(org), tok, gcloudBody(adc, `,"dryRun":true`))
 	noGcloudSecrets(t, "dry run", rec.Body.String())
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "me@example.com") {
 		t.Fatalf("dry run: %d %s", rec.Code, rec.Body.String())
@@ -955,7 +965,7 @@ func TestConnectGcloud(t *testing.T) {
 		t.Fatalf("dry run stored: %+v", l)
 	}
 
-	rec = e.send("POST", integrationsPath(org), tok, gcloudBody("user", adc, ""))
+	rec = e.send("POST", e.integrationsPath(org), tok, gcloudBody(adc, ""))
 	noGcloudSecrets(t, "connect", rec.Body.String())
 	var created struct{ ID, Account string }
 	decode(t, rec, &created)
@@ -992,13 +1002,12 @@ func TestConnectGcloudRejects(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	adc := adcJSON("authorized_user", dummyGRefres, "")
 	for _, c := range []struct{ name, body, msg string }{
-		{"service account", gcloudBody("user", adcJSON("service_account", dummyGRefres, ""), ""), "invalid token"},
-		{"org scope", gcloudBody("org", adc, ""), "gcloud integrations are private only"},
-		{"vm mode", gcloudBody("user", adc, `,"mode":"vm"`), "gcloud integrations use proxy mode only"},
-		{"bad quota project", gcloudBody("user", adc, `,"quotaProject":"Bad"`), "invalid quota project"},
-		{"bad quota project in file", gcloudBody("user", adcJSON("authorized_user", dummyGRefres, "x"), ""), "invalid quota project"},
+		{"service account", gcloudBody(adcJSON("service_account", dummyGRefres, ""), ""), "invalid token"},
+		{"vm mode", gcloudBody(adc, `,"mode":"vm"`), "gcloud integrations use proxy mode only"},
+		{"bad quota project", gcloudBody(adc, `,"quotaProject":"Bad"`), "invalid quota project"},
+		{"bad quota project in file", gcloudBody(adcJSON("authorized_user", dummyGRefres, "x"), ""), "invalid quota project"},
 	} {
-		rec := e.send("POST", integrationsPath(org), tok, c.body)
+		rec := e.send("POST", e.integrationsPath(org), tok, c.body)
 		var got struct{ Error string }
 		decode(t, rec, &got)
 		if rec.Code != 400 || got.Error != c.msg {
@@ -1009,7 +1018,7 @@ func TestConnectGcloudRejects(t *testing.T) {
 		t.Fatalf("google called %d times", n)
 	}
 	e.google.err = fmt.Errorf("%w: gcloud: invalid_grant", integrations.ErrInvalidGrant)
-	rec := e.send("POST", integrationsPath(org), tok, gcloudBody("user", adc, ""))
+	rec := e.send("POST", e.integrationsPath(org), tok, gcloudBody(adc, ""))
 	var got struct{ Error string }
 	decode(t, rec, &got)
 	if rec.Code != 400 || got.Error != "verification failed: provider rejected the token" {
@@ -1025,12 +1034,12 @@ func TestReplaceGcloud(t *testing.T) {
 	e := newEnv(t)
 	alice, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	id := e.connect(tok, org, gcloudBody("user", adcJSON("authorized_user", dummyGRefres, "bna-trader-tf-state"), ""))
+	id := e.connect(tok, org, gcloudBody(adcJSON("authorized_user", dummyGRefres, "bna-trader-tf-state"), ""))
 	before := e.resolvedFor(alice, org)
 
 	e.google.email, e.google.access = "other@example.com", "ya29.dummyaccess1111"
 	newADC, _ := json.Marshal(adcJSON("authorized_user", "1//dummygrefresh1111", "ignored-project"))
-	rec := e.send("PUT", integrationsPath(org)+"/"+id+"/token", tok, `{"token":`+string(newADC)+`}`)
+	rec := e.send("PUT", e.integrationsPath(org)+"/"+id+"/token", tok, `{"token":`+string(newADC)+`}`)
 	noGcloudSecrets(t, "replace", rec.Body.String())
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "other@example.com") {
 		t.Fatalf("replace: %d %s", rec.Code, rec.Body.String())
@@ -1041,7 +1050,7 @@ func TestReplaceGcloud(t *testing.T) {
 		t.Fatalf("after replace: %v %s %s", after, after[0].Account, after[0].QuotaProject)
 	}
 
-	rec = e.send("PUT", integrationsPath(org)+"/"+id+"/token", tok, `{"token":`+string(newADC)+`,"quotaProject":"other-project"}`)
+	rec = e.send("PUT", e.integrationsPath(org)+"/"+id+"/token", tok, `{"token":`+string(newADC)+`,"quotaProject":"other-project"}`)
 	if rec.Code != 200 {
 		t.Fatalf("replace with project: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1049,7 +1058,7 @@ func TestReplaceGcloud(t *testing.T) {
 		t.Fatalf("quota project: %v", p)
 	}
 	n := e.google.calls()
-	if rec := e.send("PUT", integrationsPath(org)+"/"+id+"/token", tok, `{"token":`+string(newADC)+`,"quotaProject":"Bad"}`); rec.Code != 400 || e.google.calls() != n {
+	if rec := e.send("PUT", e.integrationsPath(org)+"/"+id+"/token", tok, `{"token":`+string(newADC)+`,"quotaProject":"Bad"}`); rec.Code != 400 || e.google.calls() != n {
 		t.Fatalf("bad project: %d", rec.Code)
 	}
 }
@@ -1058,8 +1067,8 @@ func TestPatchQuotaProject(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	id := e.connect(tok, org, gcloudBody("user", adcJSON("authorized_user", dummyGRefres, ""), ""))
-	path := integrationsPath(org) + "/" + id
+	id := e.connect(tok, org, gcloudBody(adcJSON("authorized_user", dummyGRefres, ""), ""))
+	path := e.integrationsPath(org) + "/" + id
 	if p := e.gcloudList(tok, org).Integrations[0].QuotaProject; p == nil || *p != "" {
 		t.Fatalf("initial: %v", p)
 	}
@@ -1076,8 +1085,8 @@ func TestPatchQuotaProject(t *testing.T) {
 	if rec := e.send("PATCH", path, tok, `{"quotaProject":"Bad"}`); rec.Code != 400 {
 		t.Fatalf("invalid: %d", rec.Code)
 	}
-	gh := e.connect(tok, org, githubBody("user", ""))
-	if rec := e.send("PATCH", integrationsPath(org)+"/"+gh, tok, `{"quotaProject":"bna-trader-tf-state"}`); rec.Code != 400 {
+	gh := e.connect(tok, org, githubBody(""))
+	if rec := e.send("PATCH", e.integrationsPath(org)+"/"+gh, tok, `{"quotaProject":"bna-trader-tf-state"}`); rec.Code != 400 {
 		t.Fatalf("github: %d", rec.Code)
 	}
 	for _, v := range e.gcloudList(tok, org).Integrations {
@@ -1091,9 +1100,9 @@ func TestGcloudModeChangeRefused(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	id := e.connect(tok, org, gcloudBody("user", adcJSON("authorized_user", dummyGRefres, ""), ""))
+	id := e.connect(tok, org, gcloudBody(adcJSON("authorized_user", dummyGRefres, ""), ""))
 	for _, body := range []string{`{"mode":"vm"}`, `{"mode":"proxy"}`, `{"autoSwitch":true}`, `{"mode":"vm","quotaProject":"bna-trader-tf-state"}`} {
-		if rec := e.send("PATCH", integrationsPath(org)+"/"+id, tok, body); rec.Code != 400 {
+		if rec := e.send("PATCH", e.integrationsPath(org)+"/"+id, tok, body); rec.Code != 400 {
 			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
 		}
 	}
