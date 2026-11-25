@@ -186,10 +186,16 @@ func collect(ctx context.Context, tx pgx.Tx, report map[string][]entry, key, sql
 
 var envNameUnsafe = regexp.MustCompile(`[^A-Z0-9_]`)
 
-// renameClashes gives every name used twice in one account to the org item, else the oldest; the others get the owner's handle appended.
+// renameClashes keeps a name used twice in one account on the org item, else the oldest, except env one user shadows (their VMs see it today); others get a handle.
 func renameClashes(ctx context.Context, tx pgx.Tx, table string, report map[string][]entry) error {
-	rows, err := tx.Query(ctx, `SELECT t.id, t.account_id, t.name, lower(split_part(coalesce(u.email, ''), '@', 1)) FROM (
-			SELECT t.*, row_number() OVER (PARTITION BY account_id, name ORDER BY scope <> 'org', created_at, id) AS rn FROM `+table+` t WHERE account_id IS NOT NULL
+	own := "false"
+	if table == "env_vars" {
+		own = "bool_or(scope = 'org') OVER w AND min(user_id::text) OVER w = max(user_id::text) OVER w"
+	}
+	rows, err := tx.Query(ctx, `SELECT t.id, t.account_id, t.name, CASE WHEN t.scope = 'org' THEN 'org' ELSE lower(split_part(coalesce(u.email, ''), '@', 1)) END FROM (
+			SELECT t.*, row_number() OVER (PARTITION BY account_id, name ORDER BY (scope = 'org') = own, created_at, id) AS rn FROM (
+				SELECT t.*, `+own+` AS own FROM `+table+` t WHERE account_id IS NOT NULL WINDOW w AS (PARTITION BY account_id, name)
+			) t
 		) t LEFT JOIN users u ON u.id = coalesce(t.user_id, t.created_by) WHERE rn > 1 ORDER BY t.created_at, t.id`)
 	if err != nil {
 		return err

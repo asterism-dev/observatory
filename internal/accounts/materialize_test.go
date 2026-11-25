@@ -50,11 +50,15 @@ func TestMaterialize(t *testing.T) {
 	claude := uuid.New()
 	exec(`INSERT INTO integrations (id, org_id, kind, scope, user_id, placeholder, created_by, updated_by)
 		VALUES ($1, $2, 'claude', 'user', $3, 'p1', $3, $3)`, claude, org, bob)
-	env := func(owner uuid.UUID) uuid.UUID {
+	env := func(name string, owner *uuid.UUID) uuid.UUID {
 		return id(`INSERT INTO env_vars (org_id, kind, scope, user_id, name, nonce, ciphertext, created_by, updated_by)
-			VALUES ($1, 'secret', 'user', $2, 'GITHUB_TOKEN', '\x00', '\x00', $2, $2) RETURNING id`, org, owner)
+			VALUES ($1, 'secret', CASE WHEN $2::uuid IS NULL THEN 'org' ELSE 'user' END, $2, $3, '\x00', '\x00', coalesce($2, $4), coalesce($2, $4)) RETURNING id`,
+			org, owner, name, alice)
 	}
-	firstEnv, secondEnv := env(bob), env(dave)
+	firstEnv, secondEnv := env("GITHUB_TOKEN", &bob), env("GITHUB_TOKEN", &dave)
+	// Only bob shadows the org item, so his own item keeps the name as his VMs see it today.
+	orgAPIKey, bobAPIKey := env("API_KEY", nil), env("API_KEY", &bob)
+	orgPort, bobPort, davePort := env("PORT", nil), env("PORT", &bob), env("PORT", &dave)
 	exec(`INSERT INTO limits (org_id, scope, vcpu) VALUES ($1, 'team:' || $2::text, 4), ($1, 'user:' || $3::text, 2)`, org, team, bob)
 
 	if err := accounts.Materialize(ctx, pool); err != nil {
@@ -118,7 +122,9 @@ func TestMaterialize(t *testing.T) {
 	if _, err := pgx.ForEachRow(rows, []any{&envID, &name}, func() error { names[envID] = name; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if names[firstEnv] != "GITHUB_TOKEN" || names[secondEnv] != "GITHUB_TOKEN_DAVE" {
+	if names[firstEnv] != "GITHUB_TOKEN" || names[secondEnv] != "GITHUB_TOKEN_DAVE" ||
+		names[bobAPIKey] != "API_KEY" || names[orgAPIKey] != "API_KEY_ORG" ||
+		names[orgPort] != "PORT" || names[bobPort] != "PORT_BOB" || names[davePort] != "PORT_DAVE" {
 		t.Errorf("env names = %v", names)
 	}
 
@@ -135,7 +141,7 @@ func TestMaterialize(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT report FROM accounts_migration`).Scan(&report); err != nil {
 		t.Fatal(err)
 	}
-	for key, n := range map[string]int{"renamed": 1, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 0, "dropped_image_defaults": 0} {
+	for key, n := range map[string]int{"renamed": 4, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 0, "dropped_image_defaults": 0} {
 		if len(report[key]) != n {
 			t.Errorf("report %s = %s, want %d entries", key, report[key], n)
 		}
