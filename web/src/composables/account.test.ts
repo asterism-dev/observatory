@@ -37,3 +37,12 @@ test('can reads permissions', () => {
   assert.equal(can(a, 'compute:vm:delete'), false)
   assert.equal(can(null, 'compute:vm:create'), false)
 })
+
+test('pickAccount stays within the given org', () => {
+  assert.equal(pickAccount(me, 'a1', 'o2')?.id, 'a2')
+  assert.equal(pickAccount(me, 'a3', 'o2')?.id, 'a3')
+  assert.equal(pickAccount(me, 'a1', 'o1')?.id, 'a1')
+  const noDefault = { orgs: me.orgs, accounts: [acc('x1', 'o1', 'other'), acc('x2', 'o1', 'more')] }
+  assert.equal(pickAccount(noDefault, null, 'o1')?.id, 'x1')
+  assert.equal(pickAccount(me, 'a1', 'empty-org'), null)
+})

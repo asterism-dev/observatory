@@ -50,7 +50,7 @@ declare module 'vue-router' {
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/', component: ProfileView },
+    { path: '/', component: { render: () => null } },
     { path: '/login', component: LoginView, meta: { public: true } },
     { path: '/profile', component: ProfileView },
     { path: '/accounts/:accountId/dashboard', component: DashboardView, meta: { title: 'nav.dashboard' } },

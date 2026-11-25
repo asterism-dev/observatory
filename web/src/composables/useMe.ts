@@ -47,7 +47,7 @@ const activeOrg = computed<Org | null>(() => {
   return orgs.find((o) => o.id === selectedId.value) ?? orgs.find((o) => o.personal) ?? orgs[0] ?? null
 })
 
-const activeAccount = computed<Account | null>(() => (me.value ? pickAccount(me.value, selectedAccountId.value) : null))
+const activeAccount = computed<Account | null>(() => (me.value ? pickAccount(me.value, selectedAccountId.value, activeOrg.value?.id) : null))
 const orgAccounts = computed(() => (me.value?.accounts ?? []).filter((a) => a.orgId === activeOrg.value?.id))
 
 async function load() {
