@@ -39,6 +39,23 @@ func TestVMShowGolden(t *testing.T) {
 	golden(t, "vm-show.golden", out())
 }
 
+func TestVMCreatedByUnknownUser(t *testing.T) {
+	h, _, _, _ := vmHub(t, oneNode)
+	gone := strings.Replace(vmWeb, `{"id":"u2","name":"Grace Hopper"}`, `{"id":"u9","name":""}`, 1)
+	h.on("GET /api/accounts/a1/vms", 200, `{"vms":[`+gone+`],"nodes":`+oneNode+`}`)
+	h.on("GET /api/accounts/a1/vms/v2", 200, gone)
+	h.on("GET /api/orgs/o1/members", 200, `[{"id":"u1","name":"Ada Lovelace"}]`)
+	for _, args := range [][]string{{"vm", "list"}, {"vm", "show", "web"}} {
+		c, out, _ := newTestCLI(t, h)
+		if code := run(c, args); code != 0 {
+			t.Fatal(args, code)
+		}
+		if !strings.Contains(out.String(), "u9") {
+			t.Errorf("%v: no creator fallback in %q", args, out.String())
+		}
+	}
+}
+
 func TestVMCreateBody(t *testing.T) {
 	h, c, _, _ := vmHub(t, oneNode)
 	h.on("POST /api/accounts/a1/vms", 201, vmDev)

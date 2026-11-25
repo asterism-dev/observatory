@@ -155,8 +155,10 @@ act on yours.
 
 ### Images
 
-See [images.md](images.md). `<ref>` is `<image>` (in the current account), `platform/<image>` or `<account>/<image>`,
-each with an optional `:tag` or `@sha256:…`. Lists and `image show` print the qualified `<account>/<image>`.
+See [images.md](images.md). `<ref>` is `<image>` (in the current account) or `platform/<image>`,
+each with an optional `:tag` or `@sha256:…`. `vm create --image` and `image default set` also take `<account>/<image>`
+for an image another account shares with yours. For the other image commands, pass `--account` to reach another account's image.
+Lists and `image show` print the qualified `<account>/<image>`.
 
 | Command | Does |
 |---|---|

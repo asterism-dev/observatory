@@ -271,8 +271,14 @@ func TestAccountSelectionPrecedence(t *testing.T) {
 		})
 	}
 
-	h.on("GET /api/accounts/a3/vms", 200, `{"vms":[],"nodes":[]}`)
 	c, _, _ := newTestCLI(t, h)
+	c.cfg.Account = "gone"
+	if _, err := c.accountPath("/vms"); exitCode(err) != 5 || !strings.Contains(err.Error(), `run "observatory account use <account>" or "observatory org use <org>"`) {
+		t.Fatalf("stale config account: %v", err)
+	}
+
+	h.on("GET /api/accounts/a3/vms", 200, `{"vms":[],"nodes":[]}`)
+	c, _, _ = newTestCLI(t, h)
 	if code := run(c, []string{"vm", "list", "--account", "infra", "--org", "acme"}); code != 0 || len(h.calls("GET /api/accounts/a3/vms")) != 1 {
 		t.Fatalf("--account flag: exit %d", code)
 	}

@@ -143,6 +143,13 @@ func (c *cli) findMember(key string) (memberJSON, error) {
 }
 
 // userName names a user by ID for output, falling back to the ID when they are no member of the org.
+func (c *cli) refName(r ref) string {
+	if r.Name != "" {
+		return r.Name
+	}
+	return c.userName(r.ID)
+}
+
 func (c *cli) userName(id string) string {
 	if id == "" {
 		return "–"

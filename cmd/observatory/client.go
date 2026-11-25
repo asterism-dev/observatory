@@ -262,7 +262,8 @@ func (c *cli) pickOrg(me meJSON) (orgJSON, error) {
 // pickAccount applies --account > OBSERVATORY_ACCOUNT > config > the org's default; an org set above any account means its default.
 func (c *cli) pickAccount(me meJSON) (accountJSON, error) {
 	org, orgErr := c.pickOrg(me)
-	for _, l := range c.selection() {
+	levels := c.selection()
+	for i, l := range levels {
 		if l[1] == "" {
 			if l[0] != "" {
 				break
@@ -282,6 +283,9 @@ func (c *cli) pickAccount(me meJSON) (accountJSON, error) {
 			if a.OrgID == org.ID && a.Name == l[1] {
 				return a, nil
 			}
+		}
+		if i == len(levels)-1 {
+			return accountJSON{}, notFoundf(`account %q not found in org %s; run "observatory account use <account>" or "observatory org use <org>"`, l[1], org.Name)
 		}
 		return accountJSON{}, notFoundf("account %q not found in org %s", l[1], org.Name)
 	}

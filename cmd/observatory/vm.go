@@ -176,7 +176,7 @@ func cmdVMListCmd(c *cli, args []string) error {
 		if v.LegacyRuntime {
 			state += " (recreate)"
 		}
-		rows[i] = []string{v.Name, state, v.CreatedBy.Name, v.Node.Name, v.size(), orDash(v.IP)}
+		rows[i] = []string{v.Name, state, c.refName(v.CreatedBy), v.Node.Name, v.size(), orDash(v.IP)}
 		if withDeleteAt {
 			rows[i] = append(rows[i], c.deleteAtLabel(v.DeleteAt))
 		}
@@ -247,7 +247,7 @@ func cmdVMShow(c *cli, args []string) error {
 		state += " - old guest runtime, recreate this VM"
 	}
 	return c.emitKV(raw, [][2]string{
-		{"name", v.Name}, {"state", state}, {"created by", v.CreatedBy.Name}, {"tags", tagsLabel(v.Tags)}, {"node", v.Node.Name},
+		{"name", v.Name}, {"state", state}, {"created by", c.refName(v.CreatedBy)}, {"tags", tagsLabel(v.Tags)}, {"node", v.Node.Name},
 		{"size", v.size()}, {"dns", v.DNSName}, {"ip", orDash(v.IP)},
 		{"networks", orDash(strings.Join(nets, ", "))}, {"disks", orDash(strings.Join(disks, ", "))},
 		{"auto-suspend", suspend}, {"delete at", c.deleteAtLabel(v.DeleteAt)}, {"image", image}, {"digest", digest}, {"created", ago(c.now(), v.CreatedAt)},
