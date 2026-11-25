@@ -42,7 +42,7 @@ func (e *env) withBuildLogs(logs *telemetry.LogWriter) *buildEnv {
 	m := e.withManifests()
 	m.manifests = map[string]registry.Manifest{}
 	be := &buildEnv{env: e, manifests: m}
-	sched := builds.New(e.store, "http://hub.internal:8090/", builderRef, nil, e.api.fleet.NotifyOrg, func(uuid.UUID) bool { return true })
+	sched := builds.New(e.store, e.api.iam, "http://hub.internal:8090/", builderRef, nil, e.api.fleet.NotifyOrg, func(uuid.UUID) bool { return true })
 	e.api.builds = sched
 	iss, err := registry.LoadIssuer(e.t.TempDir())
 	if err != nil {

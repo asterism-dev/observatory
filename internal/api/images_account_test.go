@@ -188,7 +188,7 @@ func TestImagesOfAnotherAccount404(t *testing.T) {
 	for _, req := range []struct{ method, path, body string }{
 		{"GET", p, ""},
 		{"PATCH", p, `{"description":"x"}`},
-		{"PUT", p + "/tags", `{"tags":{}}`},
+		{"PUT", p + "/tags", `{"tags":{"obs:x":"y"}}`},
 		{"GET", p + "/recipe", ""},
 		{"POST", p + "/recipe/edits", `{"base":0}`},
 		{"GET", p + "/versions", ""},
@@ -212,5 +212,52 @@ func TestImagesOfAnotherAccount404(t *testing.T) {
 	}
 	if rec := e.do("GET", "/api/orgs/"+org.String()+"/images", tok); rec.Code != 404 && rec.Code != 405 {
 		t.Fatalf("old route: %d", rec.Code)
+	}
+}
+
+// Builder VMs run user Dockerfiles, so they only go on nodes the starter may use in the image's account.
+func TestBuilderNeedsNodeUse(t *testing.T) {
+	e := newEnv(t).withBuilds()
+	_, tok := e.user("alice")
+	org := e.createOrg(tok, "Acme")
+	infra, ml := e.newAccount(org, "infra"), e.newAccount(org, "ml")
+	e.moveNode(e.node(org).String(), infra)
+	img := e.createImageIn(tok, ml, "app")
+	if rec := e.putRecipe(tok, org, img, recipeTar(t, dockerfile), ""); rec.Code != 200 {
+		t.Fatalf("recipe: %d %s", rec.Code, rec.Body)
+	}
+	id := e.startBuild(tok, org, img)
+	e.tick()
+	if b := e.build(id); b.State != store.BuildQueued || b.VMID != nil {
+		t.Fatalf("builder on a node of another account without share: %+v", b)
+	}
+	e.exec(`INSERT INTO account_shares (owner_account_id, grantees, effect, actions, resources) VALUES ($1, $2, 'allow', '{compute:node:use}', $3)`,
+		infra, []uuid.UUID{ml}, []string{"obs:compute:" + infra.String() + ":node/*"})
+	e.reloadIAM()
+	e.tick()
+	if b := e.build(id); b.State != store.BuildRunning || b.VMID == nil {
+		t.Fatalf("builder with a shared node: %+v", b)
+	}
+}
+
+// An account default stops working once the image it names is no longer usable from the account.
+func TestImageDefaultRecheckedOnUse(t *testing.T) {
+	e := newEnv(t)
+	_, tok := e.user("alice")
+	org := e.createOrg(tok, "Acme")
+	acc, infra := e.orgAccount(org), e.newAccount(org, "infra")
+	d := e.addVersion(e.createImageIn(tok, infra, "base"), 1, "latest")
+	node := e.enrolledNode(tok, org, "n1")
+	e.shareImages(infra, acc)
+	if rec := e.send("PUT", "/api/accounts/"+acc.String()+"/image-default", tok, `{"ref":"infra/base"}`); rec.Code != 204 {
+		t.Fatalf("default: %d %s", rec.Code, rec.Body)
+	}
+	if got := e.createVM(tok, acc, vmBody("a", node)); e.vmImage(org, got.ID).ImageDigest != d {
+		t.Fatalf("shared default: %+v", got)
+	}
+	e.exec(`DELETE FROM account_shares WHERE owner_account_id = $1`, infra)
+	e.reloadIAM()
+	if got := e.createVM(tok, acc, vmBody("b", node)); got.ImageSource != "platform" {
+		t.Fatalf("revoked share still used: %+v", got)
 	}
 }

@@ -164,10 +164,13 @@ func TestResolveAccountDefault(t *testing.T) {
 		t.Fatalf("no default: %+v %v", got, err)
 	}
 	f.setDefault(t, f.def, mine, "latest")
-	f.denied[mine.ID] = true
 	got, err := f.r.Resolve(ctx, f.def, "")
 	if err != nil || got.Source != images.SourceAccountDefault || got.Image.ID != mine.ID || got.Digest != digest {
-		t.Fatalf("default skips the use check: %+v %v", got, err)
+		t.Fatalf("default: %+v %v", got, err)
+	}
+	f.denied[mine.ID] = true
+	if got, err := f.r.Resolve(ctx, f.def, ""); err != nil || got.Source != images.SourcePlatform || got.Image != nil {
+		t.Fatalf("default without the use right: %+v %v", got, err)
 	}
 	if got, err := f.r.Resolve(ctx, f.ml, ""); err != nil || got.Image.ID != theirs.ID {
 		t.Fatalf("ml default: %+v %v", got, err)

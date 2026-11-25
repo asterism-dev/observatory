@@ -81,3 +81,38 @@ func TestMigrateResumesAfterFailedHook(t *testing.T) {
 		t.Fatalf("version %d, hook calls %d; want 37, 2", v, calls)
 	}
 }
+
+// Materialisation leaves one default per account, so an org default and team defaults share (org, scope) once 00037 normalises them.
+func TestImageDefaultsPerAccountMigration(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.NewAt(t, 36)
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var user, org, img string
+	if err := pool.QueryRow(ctx, `INSERT INTO users (subject, email, name) VALUES ('u', 'u@x.io', 'u') RETURNING id`).Scan(&user); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO orgs (name) VALUES ('O') RETURNING id`).Scan(&org); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO images (org_id, scope, name, created_by) VALUES ($1, 'org', 'i', $2) RETURNING id`, org, user).Scan(&img); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO image_defaults (org_id, scope, image_id, account_id) SELECT $1, 'org', $2, id FROM accounts WHERE org_id = $1 AND name = 'default'`, org, img)
+	for _, name := range []string{"a", "b"} {
+		exec(`INSERT INTO teams (org_id, name) VALUES ($1, $2)`, org, name)
+		exec(`INSERT INTO image_defaults (org_id, scope, team_id, image_id, account_id) SELECT $1, 'team', t.id, $2, a.id
+			FROM teams t JOIN accounts a ON a.team_id = t.id WHERE t.org_id = $1 AND t.name = $3`, org, img, name)
+	}
+	if err := db.Migrate(ctx, pool.Config().ConnString()); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(DISTINCT account_id) FROM image_defaults WHERE scope = 'org' AND team_id IS NULL`).Scan(&n); err != nil || n != 3 {
+		t.Fatalf("defaults kept: %d %v", n, err)
+	}
+}

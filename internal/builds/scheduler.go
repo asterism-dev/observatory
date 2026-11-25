@@ -14,7 +14,9 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/uuid"
 
+	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/integrations"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -37,6 +39,7 @@ var errNameTaken = errors.New("a VM with the builder's name exists")
 
 type Scheduler struct {
 	store      *store.Store
+	iam        *iam.Service
 	hubURL     string
 	builder    string
 	builderErr error
@@ -52,8 +55,8 @@ type Scheduler struct {
 }
 
 // New takes the builder image as repo@digest; builderErr says why it is empty, and every build then fails with it.
-func New(s *store.Store, hubURL, builder string, builderErr error, notify func(org uuid.UUID), online func(node uuid.UUID) bool) *Scheduler {
-	return &Scheduler{store: s, hubURL: strings.TrimRight(hubURL, "/"), builder: builder, builderErr: builderErr,
+func New(s *store.Store, rights *iam.Service, hubURL, builder string, builderErr error, notify func(org uuid.UUID), online func(node uuid.UUID) bool) *Scheduler {
+	return &Scheduler{store: s, iam: rights, hubURL: strings.TrimRight(hubURL, "/"), builder: builder, builderErr: builderErr,
 		notify: notify, online: online, kick: make(chan struct{}, 1), Size: DefaultSize, Now: time.Now}
 }
 
@@ -163,7 +166,7 @@ func (s *Scheduler) start(ctx context.Context, b store.ImageBuild) error {
 	if err != nil {
 		return err
 	}
-	node, ok, err := s.pickNode(ctx, img.OrgID)
+	node, ok, err := s.pickNode(ctx, img, b.StartedBy)
 	if err != nil || !ok {
 		return err
 	}
@@ -208,16 +211,17 @@ func (s *Scheduler) start(ctx context.Context, b store.ImageBuild) error {
 	return nil
 }
 
-// pickNode returns the online node of org with the most memory left for the builder VM.
-func (s *Scheduler) pickNode(ctx context.Context, org uuid.UUID) (uuid.UUID, bool, error) {
-	nodes, err := s.store.Nodes(ctx, org)
+// pickNode returns the online node with the most memory left for the builder VM among those starter may use in img's account.
+func (s *Scheduler) pickNode(ctx context.Context, img store.Image, starter uuid.UUID) (uuid.UUID, bool, error) {
+	nodes, err := s.store.Nodes(ctx, img.OrgID)
 	if err != nil {
 		return uuid.Nil, false, err
 	}
 	// ponytail: memory-only fit against the node's reported RAM; add CPU and disk once nodes report usable capacity.
 	best, bestFree := uuid.Nil, s.Size.MemoryMB-1
 	for _, n := range nodes {
-		if !n.Enrolled || n.Quarantined || !s.online(n.ID) {
+		if !n.Enrolled || n.Quarantined || !s.online(n.ID) ||
+			!s.iam.Can(starter, img.AccountID, "compute:node:use", policy.NewID("compute", n.AccountID, "node", n.ID.String()), policy.ResourceContext(n.Tags, n.CreatedBy)).Allowed {
 			continue
 		}
 		vms, err := s.store.VMsOnNode(ctx, n.ID)

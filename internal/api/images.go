@@ -309,16 +309,16 @@ func (h *api) getImage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) setImageTags(w http.ResponseWriter, r *http.Request) {
+	acc, img, ok := h.loadImage(w, r)
+	if !ok {
+		return
+	}
 	var body struct{ Tags map[string]string }
 	if !readJSON(w, r, &body) {
 		return
 	}
 	if err := validateTags(body.Tags); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	acc, img, ok := h.loadImage(w, r)
-	if !ok {
 		return
 	}
 	if img.Platform {

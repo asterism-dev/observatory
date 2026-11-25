@@ -119,7 +119,7 @@ func (r Resolver) pin(ctx context.Context, res Resolved) (Resolved, error) {
 	return res, err
 }
 
-// accountDefault skips the use check, as whoever set the default was allowed to; one whose version is gone falls back to the platform image.
+// accountDefault falls back to the platform image when the default's version is gone or its image is no longer usable from the account.
 func (r Resolver) accountDefault(ctx context.Context, acc store.Account) (Resolved, error) {
 	d, err := r.Store.ImageDefault(ctx, acc.ID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -130,6 +130,9 @@ func (r Resolver) accountDefault(ctx context.Context, acc store.Account) (Resolv
 	img, err := r.Store.AnyImage(ctx, d.ImageID)
 	if err != nil {
 		return Resolved{}, err
+	}
+	if !r.Use(img) {
+		return Resolved{Source: SourcePlatform}, nil
 	}
 	if img.Platform {
 		return Resolved{Source: SourceAccountDefault}, nil

@@ -176,7 +176,7 @@ func run() error {
 		}
 		client := registry.Client{URL: cfg.RegistryURL, Issuer: iss}
 		tags = api.NewTagSync(s, client)
-		sched = newScheduler(ctx, s, f, cfg)
+		sched = newScheduler(ctx, s, rights, f, cfg)
 		if cfg.RegistryConfig != "" {
 			gc = registry.NewGC([]string{"registry", "garbage-collect", cfg.RegistryConfig}, cfg.RegistryGCTime, func(ctx context.Context) (int, error) {
 				active, err := s.ActiveBuilds(ctx)
@@ -225,7 +225,7 @@ func run() error {
 }
 
 // newScheduler resolves the builder image once; if that fails, every build fails with the reason until the hub restarts.
-func newScheduler(ctx context.Context, s *store.Store, f *fleet.Fleet, cfg config) *builds.Scheduler {
+func newScheduler(ctx context.Context, s *store.Store, rights *iam.Service, f *fleet.Fleet, cfg config) *builds.Scheduler {
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	builder, err := builds.ResolveBuilder(rctx, cfg.BuilderImage)
@@ -234,7 +234,7 @@ func newScheduler(ctx context.Context, s *store.Store, f *fleet.Fleet, cfg confi
 	} else {
 		slog.Info("builder image", "ref", builder)
 	}
-	sched := builds.New(s, cfg.BuilderHubURL, builder, err, f.NotifyOrg, f.Online)
+	sched := builds.New(s, rights, cfg.BuilderHubURL, builder, err, f.NotifyOrg, f.Online)
 	sched.Size = cfg.BuilderSize
 	return sched
 }
