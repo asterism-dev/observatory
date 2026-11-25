@@ -32,6 +32,17 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM accounts_migration)`).Scan(&done); err != nil || done {
 		return err
 	}
+	// A database migrated past 00039 without this hook has no old model left to materialize.
+	var dropped bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('teams') IS NULL`).Scan(&dropped); err != nil {
+		return err
+	}
+	if dropped {
+		if _, err := tx.Exec(ctx, `INSERT INTO accounts_migration (report) VALUES ('{}')`); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
 	m, err := readOldModel(ctx, tx)
 	if err != nil {
 		return err

@@ -79,7 +79,7 @@ func (h *api) commitLimits(w http.ResponseWriter, r *http.Request, org uuid.UUID
 		if err := tx.SetLimits(r.Context(), org, scope, l); err != nil {
 			return err
 		}
-		e := auditEntry(r, &org, store.ActionLimitSet, "org/limits"+"/"+scope, store.ResultAllowed)
+		e := auditEntry(r, &org, store.ActionLimitSet, "org/limits/"+scope, store.ResultAllowed)
 		e.Details = limitDetails(l)
 		return tx.Audit(r.Context(), e)
 	}) {

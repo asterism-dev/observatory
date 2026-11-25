@@ -155,6 +155,7 @@ func TestMigrateFromOldModel(t *testing.T) {
 			VALUES ($1, 'secret', $2, $3, 'TOKEN', '\x00', '\x00', $4, $4) RETURNING id`, org, scope, user, owner)
 	}
 	orgEnv, memberEnv := env("org", nil), env("user", &member)
+	exec(`INSERT INTO limits (org_id, scope, vcpu) VALUES ($1, 'org', 8), ($1, 'team:' || $2::text, 4), ($1, 'user:' || $3::text, 2)`, org, team, member)
 
 	if err := db.Migrate(ctx, pool.Config().ConnString(), db.Hook{After: 34, Run: accounts.Materialize}); err != nil {
 		t.Fatal(err)
@@ -192,8 +193,33 @@ func TestMigrateFromOldModel(t *testing.T) {
 	if memberName != "TOKEN" || orgName != "TOKEN_ORG" {
 		t.Errorf("env names: org %q, member %q", orgName, memberName)
 	}
+	type limit struct {
+		acc  *uuid.UUID
+		vcpu int
+	}
+	rows, _ = pool.Query(ctx, `SELECT account_id, vcpu FROM limits ORDER BY vcpu`)
+	limits, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (l limit, err error) {
+		err = r.Scan(&l.acc, &l.vcpu)
+		return
+	})
+	if err != nil || len(limits) != 2 || limits[0].acc == nil || *limits[0].acc != ml || limits[0].vcpu != 4 || limits[1].acc != nil || limits[1].vcpu != 8 {
+		t.Errorf("limits = %+v %v, want team row on %v and the org row", limits, err, ml)
+	}
 	var gone bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('teams') IS NULL AND to_regclass('role_bindings') IS NULL`).Scan(&gone); err != nil || !gone {
 		t.Errorf("old tables still there: %v", err)
+	}
+}
+
+// A database migrated without the hook has no old tables left to read, so the hook only marks the migration done.
+func TestMaterializeAfterDropIsNoop(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.New(t)
+	if err := db.Migrate(ctx, pool.Config().ConnString(), db.Hook{After: 34, Run: accounts.Materialize}); err != nil {
+		t.Fatal(err)
+	}
+	var report string
+	if err := pool.QueryRow(ctx, `SELECT report::text FROM accounts_migration`).Scan(&report); err != nil || report != "{}" {
+		t.Fatalf("marker report = %q, %v", report, err)
 	}
 }
