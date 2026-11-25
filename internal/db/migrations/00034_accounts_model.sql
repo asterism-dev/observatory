@@ -9,6 +9,7 @@ CREATE TABLE account_bindings (
     CHECK ((builtin IS NULL) <> (role_id IS NULL)),
     UNIQUE NULLS NOT DISTINCT (account_id, user_id, builtin, role_id)
 );
+CREATE INDEX account_bindings_user ON account_bindings (user_id);
 
 CREATE TABLE policy_rules (
     role_id uuid NOT NULL REFERENCES roles (id) ON DELETE CASCADE,
@@ -28,9 +29,10 @@ CREATE TABLE account_shares (
     actions text[] NOT NULL,
     resources text[] NOT NULL,
     conditions jsonb NOT NULL DEFAULT '[]',
-    created_by uuid REFERENCES users (id),
+    created_by uuid REFERENCES users (id) ON DELETE SET NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX account_shares_grantees ON account_shares USING gin (grantees);
 
 CREATE TABLE accounts_migration (
     done boolean PRIMARY KEY DEFAULT true,

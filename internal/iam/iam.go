@@ -1,0 +1,155 @@
+// Package iam holds every user's account-model rights in memory.
+package iam
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/google/uuid"
+
+	"github.com/asterism-dev/observatory/internal/policy"
+	"github.com/asterism-dev/observatory/internal/store"
+)
+
+type state struct {
+	snap     store.IAMSnapshot
+	accounts map[uuid.UUID]store.Account
+	roles    map[uuid.UUID]store.PolicyRole
+	rights   map[uuid.UUID]policy.Rights
+}
+
+// Service swaps an immutable snapshot atomically on Reload.
+type Service struct {
+	load func(context.Context) (store.IAMSnapshot, error)
+	mu   sync.Mutex
+	cur  atomic.Pointer[state]
+}
+
+func New(ctx context.Context, load func(context.Context) (store.IAMSnapshot, error)) (*Service, error) {
+	s := &Service{load: load}
+	if err := s.Reload(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Reload rebuilds from a fresh load; on error the old state stays.
+func (s *Service) Reload(ctx context.Context) error {
+	// The lock spans load and swap so swaps happen in load order.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap, err := s.load(ctx)
+	if err != nil {
+		return err
+	}
+	s.cur.Store(build(snap))
+	return nil
+}
+
+func build(snap store.IAMSnapshot) *state {
+	st := &state{
+		snap:     snap,
+		accounts: make(map[uuid.UUID]store.Account, len(snap.Accounts)),
+		roles:    make(map[uuid.UUID]store.PolicyRole, len(snap.Roles)),
+		rights:   map[uuid.UUID]policy.Rights{},
+	}
+	for _, a := range snap.Accounts {
+		st.accounts[a.ID] = a
+	}
+	for _, r := range snap.Roles {
+		st.roles[r.ID] = r
+	}
+	rights := func(user uuid.UUID) *policy.Rights {
+		r, ok := st.rights[user]
+		if !ok {
+			r = policy.Rights{UserID: user.String(), UserEmail: snap.Emails[user], Accounts: map[uuid.UUID][]policy.Rule{}}
+		}
+		st.rights[user] = r
+		return &r
+	}
+	add := func(user, account uuid.UUID, rules []policy.Rule) {
+		r := rights(user)
+		r.Accounts[account] = append(r.Accounts[account], rules...)
+	}
+	for _, m := range snap.Members {
+		if m.Role != "owner" && m.Role != "admin" {
+			continue
+		}
+		for _, a := range snap.Accounts {
+			if a.OrgID == m.OrgID && !a.Platform {
+				add(m.UserID, a.ID, policy.BuiltinRole("admin"))
+			}
+		}
+	}
+	for _, b := range snap.Bindings {
+		if b.RoleID != nil {
+			add(b.UserID, b.AccountID, st.flatten(*b.RoleID, map[uuid.UUID]bool{}))
+		} else {
+			add(b.UserID, b.AccountID, policy.BuiltinRole(b.Builtin))
+		}
+	}
+	for user, r := range st.rights {
+		for _, sh := range snap.Shares {
+			if slices.ContainsFunc(sh.Grantees, func(g uuid.UUID) bool { _, ok := r.Accounts[g]; return ok }) {
+				r.Shares = append(r.Shares, sh)
+			}
+		}
+		st.rights[user] = r
+	}
+	return st
+}
+
+func (st *state) flatten(id uuid.UUID, seen map[uuid.UUID]bool) []policy.Rule {
+	role, ok := st.roles[id]
+	if !ok || seen[id] {
+		return nil
+	}
+	seen[id] = true
+	rules := slices.Clone(role.Rules)
+	for _, p := range role.Parents {
+		if pid, err := uuid.Parse(p); err == nil {
+			rules = append(rules, st.flatten(pid, seen)...)
+		} else {
+			rules = append(rules, policy.BuiltinRole(p)...)
+		}
+	}
+	return rules
+}
+
+// Rights returns the user's rights; the empty value for an unknown user.
+func (s *Service) Rights(user uuid.UUID) policy.Rights {
+	st := s.cur.Load()
+	if r, ok := st.rights[user]; ok {
+		return r
+	}
+	return policy.Rights{UserID: user.String(), UserEmail: st.snap.Emails[user], Accounts: map[uuid.UUID][]policy.Rule{}}
+}
+
+func (s *Service) Member(org, user uuid.UUID) (string, bool) {
+	for _, m := range s.cur.Load().snap.Members {
+		if m.OrgID == org && m.UserID == user {
+			return m.Role, true
+		}
+	}
+	return "", false
+}
+
+func (s *Service) AccountsOf(user uuid.UUID) []store.Account {
+	st := s.cur.Load()
+	var out []store.Account
+	for _, a := range st.snap.Accounts {
+		if _, ok := st.rights[user].Accounts[a.ID]; ok {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// OrgOf returns the zero uuid for the platform account or an unknown one.
+func (s *Service) OrgOf(account uuid.UUID) uuid.UUID { return s.cur.Load().accounts[account].OrgID }
+
+func (s *Service) Can(user, acting uuid.UUID, action string, id policy.ID, ctx policy.Context) policy.Decision {
+	return policy.Decide(s.Rights(user), policy.Request{Acting: acting, Action: action, Resource: id, Context: ctx})
+}
