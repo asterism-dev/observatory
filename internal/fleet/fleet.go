@@ -475,7 +475,7 @@ func (f *Fleet) boot(ctx context.Context, org uuid.UUID, v store.VM) (_ *proto.B
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
-	env, bound, err := f.store.ResolveVMEnv(ctx, v)
+	env, bound, err := f.store.ResolveVMEnv(ctx, v, MayUseEnv(f.iam, v))
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
@@ -511,6 +511,14 @@ func (f *Fleet) bootBuilder(ctx context.Context, v store.VM) (*proto.Boot, []pro
 	}
 	boot.Env = env
 	return boot, nil, tokens, false, nil
+}
+
+// MayUseEnv is MayUse for variables.
+func MayUseEnv(rights *iam.Service, v store.VM) func(store.EnvVar) bool {
+	return func(e store.EnvVar) bool {
+		id := policy.NewID("secrets", e.AccountID, "env", e.ID.String())
+		return rights.Can(v.CreatedBy, v.AccountID, "secrets:env:use", id, policy.ResourceContext(e.Tags, e.CreatedBy)).Allowed
+	}
 }
 
 // MayUse reports whether v's creator, acting in v's account, may use an integration there; a VM is not a caller itself.

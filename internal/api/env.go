@@ -305,7 +305,7 @@ func (h *api) vmEgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	_, bound, err := h.store.ResolveVMEnv(ctx, v)
+	_, bound, err := h.store.ResolveVMEnv(ctx, v, fleet.MayUseEnv(h.iam, v))
 	if err != nil {
 		serverError(w, "vm egress env", err)
 		return

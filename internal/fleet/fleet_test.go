@@ -40,6 +40,7 @@ import (
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/netaddr"
 	"github.com/asterism-dev/observatory/internal/network"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/seal"
@@ -594,31 +595,102 @@ func TestNoSecretsInLogs(t *testing.T) {
 	}
 }
 
-func TestBootEnvOfVMAccountOnly(t *testing.T) {
+// A team account VM gets default's env and integrations through the share from default, its own account winning a clash, and loses them with the share.
+func TestBootFollowsSharesFromDefault(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
+	def := e.defaultAccount(e.org.ID)
 	team := e.account("core")
-	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Kind: store.EnvSecret, Name: "DEFAULT", CreatedBy: e.owner, UpdatedBy: e.owner}, "default-only"); err != nil {
-		t.Fatal(err)
+	for _, v := range []struct {
+		acc         uuid.UUID
+		name, value string
+	}{{def, "DEFAULT", "default-only"}, {def, "BOTH", "from-default"}, {team, "TEAM", "shared"}, {team, "BOTH", "from-team"}} {
+		if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: v.acc, Kind: store.EnvSecret, Name: v.name, CreatedBy: e.owner, UpdatedBy: e.owner}, v.value); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: team, Kind: store.EnvSecret, Name: "TEAM", CreatedBy: e.owner, UpdatedBy: e.owner}, "shared"); err != nil {
-		t.Fatal(err)
-	}
+	github := e.integrationIn(def, integrations.GitHub, integrations.SourcePAT, integrations.ModeProxy, store.IntegrationSecret{Token: intToken})
 	teamVM := e.vm(e.org.ID, n.ID, "team-vm", &team)
 	userVM := e.vm(e.org.ID, n.ID, "user-vm", nil)
+	node := e.connect(cred)
+	hasGitHub := func(d *proto.DesiredVM) bool {
+		return d.Egress != nil && slices.ContainsFunc(d.Egress.Secrets, func(s proto.HostBoundSecret) bool { return s.ID == "integration:"+github.ID.String() })
+	}
 
-	for _, d := range e.connect(cred).desired().Desired {
-		switch d.Spec.ID {
-		case teamVM.ID.String():
-			if _, ok := d.Boot.Env["DEFAULT"]; ok || d.Boot.Env["TEAM"] != "shared" {
-				t.Errorf("team VM env = %v", d.Boot.Env)
-			}
-		case userVM.ID.String():
-			if _, ok := d.Boot.Env["TEAM"]; ok || d.Boot.Env["DEFAULT"] != "default-only" {
-				t.Errorf("user VM env = %v", d.Boot.Env)
-			}
-		}
+	m := node.desired()
+	tv := desiredVM(t, m, teamVM.ID)
+	if tv.Boot.Env["DEFAULT"] != "default-only" || tv.Boot.Env["TEAM"] != "shared" || tv.Boot.Env["BOTH"] != "from-team" {
+		t.Errorf("team VM env = %v", tv.Boot.Env)
+	}
+	if !hasGitHub(tv) {
+		t.Errorf("team VM lacks default's github integration: %+v", tv.Egress)
+	}
+	if uv := desiredVM(t, m, userVM.ID); uv.Boot.Env["TEAM"] != "" || uv.Boot.Env["BOTH"] != "from-default" {
+		t.Errorf("user VM env = %v", uv.Boot.Env)
+	}
+
+	var share uuid.UUID
+	if err := e.pool.QueryRow(ctx, "SELECT id FROM account_shares WHERE owner_account_id = $1 AND $2 = ANY(grantees)", def, team).Scan(&share); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.DeleteAccountShare(ctx, def, share); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.iam.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tv = desiredVM(t, node.desired(), teamVM.ID)
+	if _, ok := tv.Boot.Env["DEFAULT"]; ok || tv.Boot.Env["TEAM"] != "shared" {
+		t.Errorf("team VM env without the share = %v", tv.Boot.Env)
+	}
+	if hasGitHub(tv) {
+		t.Errorf("team VM keeps default's github integration without the share")
+	}
+}
+
+// A creator denied secrets:env:use by a custom role boots their VM without any env, even of its own account.
+func TestBootEnvNeedsCreatorEnvUse(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	n, cred := e.node(e.org.ID, "n")
+	def := e.defaultAccount(e.org.ID)
+	bob, err := e.s.Login(ctx, store.Identity{Subject: "bob", Email: "bob@x.io", Name: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := e.s.CreateInvite(ctx, e.org.ID, store.RoleMember, e.owner, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.s.AcceptInvite(ctx, tok, bob.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	role, err := e.s.CreateRole(ctx, store.PolicyRole{OrgID: e.org.ID, Name: "no-env", Rules: []policy.Rule{
+		{Effect: policy.Deny, Actions: []string{"secrets:env:use"}, Resources: []string{"obs:secrets:*:*"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.CreateAccountBinding(ctx, store.AccountBinding{AccountID: def, UserID: bob.User.ID, RoleID: &role.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.iam.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: def, Kind: store.EnvSecret, Name: "SECRET", CreatedBy: e.owner, UpdatedBy: e.owner}, "s3cr3t-value"); err != nil {
+		t.Fatal(err)
+	}
+	bobVM, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org.ID, AccountID: def, NodeID: n.ID, Name: "bob-vm", CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: bob.User.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerVM := e.vm(e.org.ID, n.ID, "owner-vm", nil)
+	m := e.connect(cred).desired()
+	if env := desiredVM(t, m, bobVM.ID).Boot.Env; len(env) != 0 {
+		t.Errorf("bob's VM env = %v", env)
+	}
+	if env := desiredVM(t, m, ownerVM.ID).Boot.Env; env["SECRET"] != "s3cr3t-value" {
+		t.Errorf("owner's VM env = %v", env)
 	}
 }
 
@@ -1338,7 +1410,7 @@ func TestDesiredNoEgressWithoutBound(t *testing.T) {
 func TestDesiredTeamVMNoPrivateBound(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	team := e.account("core", e.owner)
+	team := e.unsharedAccount("core", e.owner)
 	e.privateVar(e.org.ID, e.owner, "GH_TOKEN", ghValue, "api.github.com")
 	e.vm(e.org.ID, n.ID, "team-vm", &team)
 
@@ -1551,8 +1623,19 @@ func (e *env) defaultAccount(org uuid.UUID) uuid.UUID {
 // account creates an account of e.org that uses the default account's shared resources, with admins bound.
 func (e *env) account(name string, admins ...uuid.UUID) uuid.UUID {
 	e.t.Helper()
+	return e.accountSharing(name, accounts.SharedFromDefault, admins...)
+}
+
+// unsharedAccount is account without any share from default.
+func (e *env) unsharedAccount(name string, admins ...uuid.UUID) uuid.UUID {
+	e.t.Helper()
+	return e.accountSharing(name, nil, admins...)
+}
+
+func (e *env) accountSharing(name string, shared []string, admins ...uuid.UUID) uuid.UUID {
+	e.t.Helper()
 	ctx := context.Background()
-	acc, err := e.s.CreateAccount(ctx, e.org.ID, name, accounts.SharedFromDefault)
+	acc, err := e.s.CreateAccount(ctx, e.org.ID, name, shared)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -1616,7 +1699,7 @@ func TestDesiredIntegrationVMMode(t *testing.T) {
 func TestDesiredTeamVMNoPrivateIntegration(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	team := e.account("core", e.owner)
+	team := e.unsharedAccount("core", e.owner)
 	e.integration(integrations.GitHub, integrations.SourcePAT, integrations.ModeProxy, store.IntegrationSecret{Token: intToken})
 	e.vm(e.org.ID, n.ID, "team-vm", &team)
 
@@ -1922,7 +2005,7 @@ func TestDesiredIntegrationsUnresolvedKeepsOtherVMs(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	team := e.account("core", e.owner)
+	team := e.unsharedAccount("core", e.owner)
 	broken := e.vm(e.org.ID, n.ID, "broken", nil)
 	ok := e.vm(e.org.ID, n.ID, "ok", &team)
 	e.integrationIn(team, integrations.GitHub, integrations.SourcePAT, integrations.ModeVM, store.IntegrationSecret{Token: intToken})
@@ -2328,7 +2411,7 @@ func TestUsageReportForeignAccountIgnored(t *testing.T) {
 	nA, _ := e.node(e.org.ID, "a")
 	e.vm(e.org.ID, nA.ID, "vm", nil)
 	nB, credB := e.node(e.org.ID, "b")
-	team := e.account("core")
+	team := e.unsharedAccount("core")
 	e.vm(e.org.ID, nB.ID, "team-vm", &team)
 	cl, first, _ := e.claudeAccounts()
 	e.connect(credB).desired()

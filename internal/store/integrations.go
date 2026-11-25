@@ -437,16 +437,20 @@ func (s *Store) DeleteIntegration(ctx context.Context, old Integration) error {
 	return s.integrationWriteResult(ctx, old, tag.RowsAffected(), err)
 }
 
-// ResolveVMIntegrations returns per kind, sorted, with its decrypted token, the integration of v's account that may allows and v's creator owns, else the oldest unowned one.
+// ResolveVMIntegrations returns per kind, sorted, with its decrypted token, the integration of v's org that may allows: v's own account
+// before other accounts, then v's creator's own before unowned ones. Without a known creator only v's own account counts.
 func (s *Store) ResolveVMIntegrations(ctx context.Context, v VM, may func(Integration) bool) ([]ResolvedIntegration, error) {
+	// Other accounts follow by account name, then the oldest integration first.
 	rows, err := s.q.Query(ctx, "SELECT "+integrationCols+", i.placeholder, i.nonce, i.ciphertext"+integrationFrom+
-		"WHERE i.account_id = $1 AND i.org_id = $2 ORDER BY i.created_at, i.id", v.AccountID, v.OrgID)
+		"JOIN accounts acc ON acc.id = i.account_id WHERE i.org_id = $2 AND (i.account_id = $1 OR $3 AND EXISTS (SELECT 1 FROM accounts WHERE id = $1 AND org_id = $2)) ORDER BY i.account_id <> $1, acc.name, i.created_at, i.id",
+		v.AccountID, v.OrgID, v.CreatedBy != uuid.Nil)
 	if err != nil {
 		return nil, err
 	}
 	type row struct {
 		ResolvedIntegration
 		nonce, ct []byte
+		rank      [2]bool // foreign account, not the creator's own
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x row, err error) {
 		x.Integration, err = scanIntegration(r, &x.Placeholder, &x.nonce, &x.ct)
@@ -455,6 +459,7 @@ func (s *Store) ResolveVMIntegrations(ctx context.Context, v VM, may func(Integr
 	if err != nil {
 		return nil, err
 	}
+	better := func(a, b [2]bool) bool { return !a[0] && b[0] || a[0] == b[0] && !a[1] && b[1] }
 	winners := map[integrations.Kind]row{}
 	for _, r := range list {
 		owner, owned := r.Tags[OwnerTag]
@@ -462,7 +467,8 @@ func (s *Store) ResolveVMIntegrations(ctx context.Context, v VM, may func(Integr
 		if (owned && !mine) || !may(r.Integration) {
 			continue
 		}
-		if w, ok := winners[r.Kind]; !ok || (mine && w.Tags[OwnerTag] == "") {
+		r.rank = [2]bool{r.AccountID != v.AccountID, !mine}
+		if w, ok := winners[r.Kind]; !ok || better(r.rank, w.rank) {
 			winners[r.Kind] = r
 		}
 	}

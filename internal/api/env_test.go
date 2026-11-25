@@ -64,7 +64,7 @@ func (e *env) accountEnv(org, acc, by uuid.UUID, name string) {
 // resolve is the env a VM of org's default account boots with.
 func (e *env) resolve(org uuid.UUID) map[string]string {
 	e.t.Helper()
-	got, _, err := e.store.ResolveVMEnv(context.Background(), store.VM{OrgID: org, AccountID: e.orgAccount(org)})
+	got, _, err := e.store.ResolveVMEnv(context.Background(), store.VM{OrgID: org, AccountID: e.orgAccount(org)}, nil)
 	if err != nil {
 		e.t.Fatal(err)
 	}

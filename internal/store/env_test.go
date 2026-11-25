@@ -350,12 +350,13 @@ func TestResolveVMEnvByAccount(t *testing.T) {
 		vm   store.VM
 		want map[string]string
 	}{
-		{store.VM{OrgID: org.ID, AccountID: def, CreatedBy: uid}, map[string]string{"ORG": "o", "SHARED": "default"}},
-		{store.VM{OrgID: org.ID, AccountID: def, CreatedBy: someoneElse}, map[string]string{"ORG": "o", "SHARED": "default"}},
-		{store.VM{OrgID: org.ID, AccountID: teamAcc, CreatedBy: uid}, map[string]string{"TEAM": "t", "SHARED": "team"}},
+		{store.VM{OrgID: org.ID, AccountID: def, CreatedBy: uid}, map[string]string{"ORG": "o", "SHARED": "default", "TEAM": "t"}},
+		{store.VM{OrgID: org.ID, AccountID: def, CreatedBy: someoneElse}, map[string]string{"ORG": "o", "SHARED": "default", "TEAM": "t"}},
+		{store.VM{OrgID: org.ID, AccountID: teamAcc, CreatedBy: uid}, map[string]string{"TEAM": "t", "SHARED": "team", "ORG": "o"}},
+		{store.VM{OrgID: org.ID, AccountID: teamAcc}, map[string]string{"TEAM": "t", "SHARED": "team"}},
 		{store.VM{OrgID: other.ID, AccountID: def, CreatedBy: uid}, map[string]string{}},
 	} {
-		env, bound, err := s.ResolveVMEnv(ctx, c.vm)
+		env, bound, err := s.ResolveVMEnv(ctx, c.vm, allowAllEnv)
 		if err != nil || bound != nil {
 			t.Fatalf("%+v: %v %v", c.vm, bound, err)
 		}
@@ -364,7 +365,7 @@ func TestResolveVMEnvByAccount(t *testing.T) {
 
 	empty := mustCreateOrg(t, s, "Empty", uid)
 	emptyAcc := defaultAccount(t, s, empty.ID)
-	env, _, err := s.ResolveVMEnv(ctx, store.VM{OrgID: empty.ID, AccountID: emptyAcc, CreatedBy: uid})
+	env, _, err := s.ResolveVMEnv(ctx, store.VM{OrgID: empty.ID, AccountID: emptyAcc, CreatedBy: uid}, allowAllEnv)
 	if err != nil || len(env) != 0 {
 		t.Fatalf("empty: %v %v", env, err)
 	}
@@ -502,7 +503,7 @@ func TestResolveVMEnvBound(t *testing.T) {
 	mustCreateEnv(t, s, envVar(org, uid, store.EnvSecret, uuid.Nil, "PLAIN"), "p")
 	p1 := placeholderOf(t, pool, gh.ID)
 
-	env, bound, err := s.ResolveVMEnv(ctx, store.VM{OrgID: org.ID, AccountID: gh.AccountID, CreatedBy: uid})
+	env, bound, err := s.ResolveVMEnv(ctx, store.VM{OrgID: org.ID, AccountID: gh.AccountID, CreatedBy: uid}, allowAllEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,3 +532,5 @@ func TestEnvHostsNormalized(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func allowAllEnv(store.EnvVar) bool { return true }

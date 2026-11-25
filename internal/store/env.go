@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -308,44 +310,58 @@ func (s *Store) guardedWriteResult(ctx context.Context, table string, org, id uu
 	return ErrNotFound
 }
 
-// ResolveVMEnv returns the decrypted variables of v's account, host-bound secrets as placeholders, plus those secrets (sorted by name) with their real values.
-func (s *Store) ResolveVMEnv(ctx context.Context, v VM) (env map[string]string, bound []proto.HostBoundSecret, err error) {
+// ResolveVMEnv returns the decrypted variables of v's org that may allows, host-bound secrets as placeholders, plus those secrets (sorted by name) with their real values.
+// Without a known creator v keeps its own account's variables unchecked and gets nothing else.
+func (s *Store) ResolveVMEnv(ctx context.Context, v VM, may func(EnvVar) bool) (env map[string]string, bound []proto.HostBoundSecret, err error) {
 	env = map[string]string{}
-	rows, err := s.q.Query(ctx, `SELECT id, kind, name, nonce, ciphertext, hosts, coalesce(placeholder, '') FROM env_vars
-		WHERE account_id = $1 AND org_id = $2 ORDER BY name`, v.AccountID, v.OrgID)
+	// The VM's own account wins a name clash; other accounts follow by account name.
+	rows, err := s.q.Query(ctx, `SELECT e.id, e.account_id, e.tags, e.created_by, e.kind, e.name, e.nonce, e.ciphertext, e.hosts, coalesce(e.placeholder, '')
+		FROM env_vars e JOIN accounts a ON a.id = e.account_id
+		WHERE e.org_id = $2 AND (e.account_id = $1 OR $3 AND EXISTS (SELECT 1 FROM accounts WHERE id = $1 AND org_id = $2)) ORDER BY e.account_id <> $1, a.name, e.name`, v.AccountID, v.OrgID, v.CreatedBy != uuid.Nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	type row struct {
-		id          uuid.UUID
-		kind        EnvKind
-		name        string
+		EnvVar
 		nonce, ct   []byte
-		hosts       []string
 		placeholder string
 	}
-	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x row, err error) {
-		err = r.Scan(&x.id, &x.kind, &x.name, &x.nonce, &x.ct, &x.hosts, &x.placeholder)
+	all, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x row, err error) {
+		err = r.Scan(&x.ID, &x.AccountID, &x.Tags, &x.CreatedBy, &x.Kind, &x.Name, &x.nonce, &x.ct, &x.Hosts, &x.placeholder)
+		x.OrgID = v.OrgID
 		return
 	})
-	if err != nil || len(list) == 0 {
-		return env, nil, err
+	if err != nil {
+		return nil, nil, err
+	}
+	var list []row
+	taken := map[string]bool{}
+	for _, r := range all {
+		if taken[r.Name] || (v.CreatedBy != uuid.Nil && !may(r.EnvVar)) {
+			continue
+		}
+		taken[r.Name] = true
+		list = append(list, r)
+	}
+	if len(list) == 0 {
+		return env, nil, nil
 	}
 	key, err := s.orgKey(ctx, v.OrgID)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, r := range list {
-		plain, err := seal.Open(key, r.nonce, r.ct, envAAD(v.OrgID, r.id, r.kind))
+		plain, err := seal.Open(key, r.nonce, r.ct, envAAD(v.OrgID, r.ID, r.Kind))
 		if err != nil {
-			return nil, nil, fmt.Errorf("decrypt env var %s: %w", r.id, err)
+			return nil, nil, fmt.Errorf("decrypt env var %s: %w", r.ID, err)
 		}
-		if len(r.hosts) == 0 {
-			env[r.name] = string(plain)
+		if len(r.Hosts) == 0 {
+			env[r.Name] = string(plain)
 			continue
 		}
-		env[r.name] = r.placeholder
-		bound = append(bound, proto.HostBoundSecret{ID: r.id.String(), Name: r.name, Placeholder: r.placeholder, Value: string(plain), Hosts: r.hosts})
+		env[r.Name] = r.placeholder
+		bound = append(bound, proto.HostBoundSecret{ID: r.ID.String(), Name: r.Name, Placeholder: r.placeholder, Value: string(plain), Hosts: r.Hosts})
 	}
+	slices.SortFunc(bound, func(a, b proto.HostBoundSecret) int { return strings.Compare(a.Name, b.Name) })
 	return env, bound, nil
 }

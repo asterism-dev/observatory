@@ -330,8 +330,22 @@ func TestResolveIntegrationsOwnerFirst(t *testing.T) {
 		t.Fatalf("all denied: %d", len(res))
 	}
 
-	if res := resolveIntegrations(t, s, store.VM{OrgID: org.ID, AccountID: team.ID, CreatedBy: uid}, allowAll); len(res) != 0 {
-		t.Fatalf("another account's VM resolved %d", len(res))
+	teamVM := store.VM{OrgID: org.ID, AccountID: team.ID, CreatedBy: uid}
+	ownOnly := func(v store.Integration) bool { return v.AccountID == team.ID }
+	if res := resolveIntegrations(t, s, teamVM, ownOnly); len(res) != 0 {
+		t.Fatalf("another account's VM resolved %d without a share", len(res))
+	}
+	if res := resolveIntegrations(t, s, teamVM, allowAll); res[integrations.Claude].Token != "sk-ant-mine" {
+		t.Fatal("an allowed foreign account's integrations were not resolved")
+	}
+	teamClaude := integ(org, uid, integrations.Claude, integrations.SourceSetupToken)
+	teamClaude.AccountID = team.ID
+	mustCreateIntegration(t, s, teamClaude, store.IntegrationSecret{Token: "sk-ant-team"})
+	if res := resolveIntegrations(t, s, teamVM, allowAll); res[integrations.Claude].Token != "sk-ant-team" {
+		t.Fatal("the VM's own account must win over the creator's subscription in another account")
+	}
+	if res := resolveIntegrations(t, s, store.VM{OrgID: org.ID, AccountID: team.ID}, allowAll); res[integrations.Linear].ID != uuid.Nil {
+		t.Fatal("a VM without a creator got another account's integration")
 	}
 }
 
