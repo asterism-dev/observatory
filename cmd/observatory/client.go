@@ -259,8 +259,7 @@ func (c *cli) pickOrg(me meJSON) (orgJSON, error) {
 	return orgJSON{}, usagef("several orgs; pass --org or run observatory org use <org>: %s", strings.Join(names, ", "))
 }
 
-// pickAccount applies --account > OBSERVATORY_ACCOUNT > config > the org's default account; an org chosen at a
-// higher level than any account means that org's default.
+// pickAccount applies --account > OBSERVATORY_ACCOUNT > config > the org's default; an org set above any account means its default.
 func (c *cli) pickAccount(me meJSON) (accountJSON, error) {
 	org, orgErr := c.pickOrg(me)
 	for _, l := range c.selection() {
