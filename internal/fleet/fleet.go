@@ -477,6 +477,8 @@ func (f *Fleet) boot(ctx context.Context, org uuid.UUID, v store.VM) (_ *proto.B
 	default:
 		users = []uuid.UUID{v.CreatedBy}
 	}
+	// Removing a member leaves their VMs with the account, but their keys must not stay on them.
+	users = slices.DeleteFunc(users, func(u uuid.UUID) bool { _, ok := f.iam.Member(org, u); return !ok })
 	keys, err := f.store.SSHKeysOf(ctx, users)
 	if err != nil {
 		return nil, nil, nil, false, err

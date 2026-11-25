@@ -377,6 +377,9 @@ func TestTeamMemberRemovalDropsKey(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := e.iam.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
 	ownerKey, bobKey := e.sshKey(e.owner), e.sshKey(bob.User.ID)
 	e.vm(e.org.ID, n.ID, "team-vm", nil, &team.ID)
 
@@ -395,6 +398,39 @@ func TestTeamMemberRemovalDropsKey(t *testing.T) {
 	}
 	if second.Seq <= first.Seq {
 		t.Errorf("seq did not increase: %d then %d", first.Seq, second.Seq)
+	}
+}
+
+// Removal no longer waits for a member's VMs to go, so their keys must leave those VMs with them.
+func TestRemovedMemberKeyDropped(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	n, cred := e.node(e.org.ID, "n")
+	bob, err := e.s.Login(ctx, store.Identity{Subject: "bob", Email: "bob@x.io", Name: "bob"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pool.Exec(ctx, "INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')", e.org.ID, bob.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.iam.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bobKey := e.sshKey(bob.User.ID)
+	e.vm(e.org.ID, n.ID, "bob-vm", &bob.User.ID, nil)
+	node := e.connect(cred)
+	if keys := node.desired().Desired[0].Boot.SSHPublicKeys; !slices.Equal(keys, []string{bobKey}) {
+		t.Fatalf("keys = %v", keys)
+	}
+	if err := e.s.RemoveMember(ctx, e.org.ID, bob.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.iam.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.f.NotifyOrg(e.org.ID)
+	if keys := node.desired().Desired[0].Boot.SSHPublicKeys; len(keys) != 0 {
+		t.Fatalf("keys after removal = %v", keys)
 	}
 }
 
@@ -595,7 +631,7 @@ func TestBootSkipsForeignSubscription(t *testing.T) {
 	if _, _, err := e.s.AcceptInvite(ctx, tok, bob.User.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.pool.Exec(ctx, "INSERT INTO account_bindings (account_id, user_id, builtin) VALUES ($1, $2, 'member')", n.AccountID, bob.User.ID); err != nil {
+	if _, err := e.pool.Exec(ctx, "INSERT INTO account_bindings (account_id, user_id, builtin) VALUES ($1, $2, 'member') ON CONFLICT DO NOTHING", n.AccountID, bob.User.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.iam.Reload(ctx); err != nil {

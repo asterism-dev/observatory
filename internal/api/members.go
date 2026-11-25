@@ -1,16 +1,19 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
 	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -44,7 +47,7 @@ func privileged(role store.Role) bool { return role == store.RoleOwner || role =
 
 func (h *api) listMembers(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, "member:read") {
+	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, "member:read") {
 		return
 	}
 	ms, err := h.store.Members(r.Context(), m.Org.ID)
@@ -68,7 +71,7 @@ func (h *api) listMembers(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) setMemberRole(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole) {
+	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberSetRole) {
 		return
 	}
 	target, ok := pathID(w, r, "user")
@@ -108,35 +111,24 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 	action := store.ActionMemberLeave
 	if !leaving {
 		action = store.ActionMemberRemove
-		if !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberRemove) {
+		if !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberRemove) {
 			return
 		}
 	}
-	var removeErr, denied error
+	var removeErr error
 	if !h.commit(w, r, func(tx *store.Store) error {
-		cur, e, err := lockedPolicy(r, tx, m.Org.ID)
-		if err != nil {
-			return err
-		}
-		// The target's role is only stable under the lock, so the extra check for admins/owners happens here.
+		// The target's and the caller's roles are only stable under the lock, so the extra check for admins/owners happens here.
 		current, err := tx.LockMember(r.Context(), m.Org.ID, target)
 		if err != nil {
 			return err
 		}
-		if !leaving && privileged(current) && !e.Allowed(authz.UserSubject(p.User.ID), m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole) {
+		cur, err := tx.Membership(r.Context(), m.Org.ID, p.User.ID)
+		if err != nil {
+			return err
+		}
+		if !leaving && privileged(current) && cur.Role != store.RoleOwner {
 			removeErr = errForbidden
 			return removeErr
-		}
-		// Removal drops the target's bindings and teams, lifting their denies, which only owners and admins may do.
-		if !leaving && !privileged(cur.Role) {
-			ds, err := e.DenyRulesFor(authz.UserSubject(target), m.Org.ID)
-			if err != nil {
-				return err
-			}
-			if len(ds) > 0 {
-				denied = denyRuleError{authz.ErrDenyNotAllowed, ds[0]}
-				return denied
-			}
 		}
 		if err := tx.RemoveMember(r.Context(), m.Org.ID, target); err != nil {
 			return err
@@ -156,7 +148,6 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 		if removeErr != nil {
 			h.auditDenied(r, m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole)
 		}
-		h.auditGuardDenial(r, m.Org.ID, action, "org/members/"+target.String(), denied)
 		return
 	}
 	h.fleet.NotifyOrg(m.Org.ID)
@@ -165,7 +156,7 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) listInvites(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberInvite) {
 		return
 	}
 	invs, err := h.store.Invites(r.Context(), m.Org.ID)
@@ -174,29 +165,54 @@ func (h *api) listInvites(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type inviteJSON struct {
-		ID        uuid.UUID  `json:"id"`
-		Role      store.Role `json:"role"`
-		CreatedBy uuid.UUID  `json:"createdBy"`
-		CreatedAt time.Time  `json:"createdAt"`
-		ExpiresAt time.Time  `json:"expiresAt"`
+		ID        uuid.UUID             `json:"id"`
+		Role      store.Role            `json:"role"`
+		Bindings  []store.InviteBinding `json:"bindings"`
+		CreatedBy uuid.UUID             `json:"createdBy"`
+		CreatedAt time.Time             `json:"createdAt"`
+		ExpiresAt time.Time             `json:"expiresAt"`
 	}
 	out := make([]inviteJSON, 0, len(invs))
 	for _, i := range invs {
-		out = append(out, inviteJSON{i.ID, i.Role, i.CreatedBy, i.CreatedAt, i.ExpiresAt})
+		out = append(out, inviteJSON{i.ID, i.Role, i.Bindings, i.CreatedBy, i.CreatedAt, i.ExpiresAt})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
+// readInvite reads {role, bindings}; each binding names an account and either a built-in role or a custom one.
+func readInvite(w http.ResponseWriter, r *http.Request) (store.Role, []store.InviteBinding, bool) {
+	var body struct {
+		Role     store.Role
+		Bindings []store.InviteBinding
+	}
+	if !readJSON(w, r, &body) {
+		return "", nil, false
+	}
+	switch body.Role {
+	case store.RoleOwner, store.RoleAdmin, store.RoleMember:
+	default:
+		writeError(w, http.StatusBadRequest, "invalid role")
+		return "", nil, false
+	}
+	for i, b := range body.Bindings {
+		if (b.RoleID == nil) == (b.Builtin == "") || b.Builtin != "" && policy.BuiltinRole(b.Builtin) == nil || slices.Contains(body.Bindings[:i], b) {
+			writeError(w, http.StatusBadRequest, "invalid bindings")
+			return "", nil, false
+		}
+	}
+	return body.Role, body.Bindings, true
+}
+
 func (h *api) createInvite(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberInvite) {
 		return
 	}
-	role, ok := readRole(w, r)
+	role, bindings, ok := readInvite(w, r)
 	if !ok {
 		return
 	}
-	if privileged(role) && !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole) {
+	if privileged(role) && !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberSetRole) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -205,12 +221,18 @@ func (h *api) createInvite(w http.ResponseWriter, r *http.Request) {
 		inv   store.Invite
 	)
 	if !h.commit(w, r, func(tx *store.Store) error {
+		if err := tx.LockOrg(r.Context(), m.Org.ID); err != nil {
+			return err
+		}
+		if err := checkInviteBindings(r.Context(), tx, m.Org.ID, p.User.ID, bindings); err != nil {
+			return err
+		}
 		var err error
-		if token, inv, err = tx.CreateInvite(r.Context(), m.Org.ID, role, p.User.ID, inviteTTL); err != nil {
+		if token, inv, err = tx.CreateInvite(r.Context(), m.Org.ID, role, p.User.ID, inviteTTL, bindings...); err != nil {
 			return err
 		}
 		e := auditEntry(r, &m.Org.ID, store.ActionMemberInvite, "org/invites/"+inv.ID.String(), store.ResultAllowed)
-		e.Details = map[string]any{"role": role}
+		e.Details = map[string]any{"role": role, "bindings": bindings}
 		return tx.Audit(r.Context(), e)
 	}) {
 		return
@@ -220,9 +242,30 @@ func (h *api) createInvite(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// checkInviteBindings fails unless every binding names an account of org that inviter may grant it in.
+func checkInviteBindings(ctx context.Context, tx *store.Store, org, inviter uuid.UUID, bindings []store.InviteBinding) error {
+	if len(bindings) == 0 {
+		return nil
+	}
+	z, err := txIAM(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, b := range bindings {
+		acc, ok := z.Account(b.Account)
+		if !ok || acc.Platform || acc.OrgID != org {
+			return fmt.Errorf("%w: unknown account", store.ErrInvalid)
+		}
+		if err := checkGrant(z, inviter, acc, b.Builtin, b.RoleID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *api) revokeInvite(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberInvite) {
 		return
 	}
 	id, ok := pathID(w, r, "id")
@@ -255,7 +298,7 @@ func (h *api) acceptInvite(w http.ResponseWriter, r *http.Request) {
 		if org, inv, acceptErr = tx.AcceptInvite(r.Context(), body.Token, p.User.ID); acceptErr != nil {
 			return acceptErr
 		}
-		if acceptErr = h.checkInviter(r, tx, inv); acceptErr != nil {
+		if acceptErr = checkInviter(r.Context(), tx, inv); acceptErr != nil {
 			return acceptErr
 		}
 		e := auditEntry(r, &org.ID, store.ActionInviteAccept, authz.ObjMembers, store.ResultAllowed)
@@ -272,26 +315,28 @@ func (h *api) acceptInvite(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	h.fleet.NotifyOrg(org.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"orgId": org.ID, "role": inv.Role})
 }
 
 // checkInviter rejects an invite whose creator could no longer issue it, so lost rights can't be regained through a kept link.
-func (h *api) checkInviter(r *http.Request, tx *store.Store, inv store.Invite) error {
+func checkInviter(ctx context.Context, tx *store.Store, inv store.Invite) error {
 	errInviter := fmt.Errorf("%w: inviter lacks permission", store.ErrInviteInvalid)
-	sub := authz.UserSubject(inv.CreatedBy)
 	// The share lock makes a concurrent removal or role change of the creator wait for this accept.
-	if err := tx.LockSubject(r.Context(), inv.OrgID, sub); errors.Is(err, store.ErrNotMember) {
+	role, err := tx.ShareLockMember(ctx, inv.OrgID, inv.CreatedBy)
+	if errors.Is(err, store.ErrNotMember) {
 		return errInviter
 	} else if err != nil {
 		return err
 	}
-	e, err := policyEnforcer(r.Context(), tx)
-	if err != nil {
-		return err
-	}
-	if !e.Allowed(sub, inv.OrgID, authz.ObjMembers, store.ActionMemberInvite) ||
-		privileged(inv.Role) && !e.Allowed(sub, inv.OrgID, authz.ObjMembers, store.ActionMemberSetRole) {
+	if !slices.Contains(orgActions(role), store.ActionMemberInvite) || privileged(inv.Role) && role != store.RoleOwner {
 		return errInviter
+	}
+	if err := checkInviteBindings(ctx, tx, inv.OrgID, inv.CreatedBy, inv.Bindings); err != nil {
+		if errors.Is(err, policy.ErrEscalation) || errors.Is(err, store.ErrInvalid) {
+			return errInviter
+		}
+		return err
 	}
 	return nil
 }

@@ -8,8 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-
-	"github.com/asterism-dev/observatory/internal/authz"
 )
 
 var ErrLimitExceedsOrg = errors.New("limit exceeds org limit")
@@ -87,7 +85,7 @@ func (s *Store) Limits(ctx context.Context, orgID uuid.UUID) (map[string]Limits,
 	return out, rows.Err()
 }
 
-// SetLimits takes the org lock so team/user ≤ org holds under concurrent org, team and member changes.
+// SetLimits takes the org lock so account ≤ org holds under concurrent org and account changes.
 func (s *Store) SetLimits(ctx context.Context, orgID uuid.UUID, scope string, l Limits) error {
 	return s.InTx(ctx, func(tx *Store) error {
 		if err := tx.LockOrg(ctx, orgID); err != nil {
@@ -130,26 +128,15 @@ func (s *Store) SetLimits(ctx context.Context, orgID uuid.UUID, scope string, l 
 	})
 }
 
-// checkScopeInOrg wants a canonical team:<uuid>, user:<uuid> or account:<uuid> naming a team, member or account of the org.
+// checkScopeInOrg wants a canonical account:<uuid> naming an account of the org.
 func (s *Store) checkScopeInOrg(ctx context.Context, orgID uuid.UUID, scope string) error {
-	kind, raw, _ := strings.Cut(scope, ":")
+	raw, _ := strings.CutPrefix(scope, "account:")
 	id, err := uuid.Parse(raw)
-	if err != nil || id.String() != raw {
-		return ErrNotFound
-	}
-	var q string
-	switch {
-	case kind == "team" && scope == authz.TeamSubject(id):
-		q = "SELECT 1 FROM teams WHERE org_id = $1 AND id = $2"
-	case kind == "user" && scope == authz.UserSubject(id):
-		q = "SELECT 1 FROM memberships WHERE org_id = $1 AND user_id = $2 FOR SHARE"
-	case kind == "account" && scope == AccountScope(id):
-		q = "SELECT 1 FROM accounts WHERE org_id = $1 AND id = $2"
-	default:
+	if err != nil || scope != AccountScope(id) {
 		return ErrNotFound
 	}
 	var one int
-	if err := s.q.QueryRow(ctx, q, orgID, id).Scan(&one); errors.Is(err, pgx.ErrNoRows) {
+	if err := s.q.QueryRow(ctx, "SELECT 1 FROM accounts WHERE org_id = $1 AND id = $2", orgID, id).Scan(&one); errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err

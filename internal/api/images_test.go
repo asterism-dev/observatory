@@ -624,32 +624,6 @@ func TestRemoveMemberKeepsPrivateImages(t *testing.T) {
 	}
 }
 
-// Deleting a team keeps the images of its account; legacy team-owned rows still cascade with their manifests.
-func TestDeleteTeamDeletesImageManifests(t *testing.T) {
-	e := newEnv(t)
-	m := e.withManifests()
-	_, aliceTok := e.user("alice")
-	org := e.createOrg(aliceTok, "Acme")
-	team := e.createTeam(aliceTok, org, "core")
-	legacy := e.createImage(aliceTok, org, `{"name":"tools","teamId":"`+team.String()+`"}`)
-	e.exec("UPDATE images SET scope = 'team', team_id = $2 WHERE id = $1", legacy, team)
-	d := e.addVersion(legacy, 1, "latest")
-	kept := e.createImage(aliceTok, org, `{"name":"kept","teamId":"`+team.String()+`"}`)
-	e.addVersion(kept, 2)
-	if rec := e.do("DELETE", teamPath(org, team), aliceTok); rec.Code != 204 {
-		t.Fatalf("delete team: %d %s", rec.Code, rec.Body.String())
-	}
-	if _, err := e.store.ImageByID(context.Background(), legacy); err != store.ErrNotFound {
-		t.Fatalf("legacy team image kept: %v", err)
-	}
-	if _, err := e.store.ImageByID(context.Background(), kept); err != nil {
-		t.Fatalf("account image deleted: %v", err)
-	}
-	if len(m.deleted) != 1 || m.deleted[0] != "i/"+legacy.String()+"@"+d {
-		t.Fatalf("manifests: %v", m.deleted)
-	}
-}
-
 func (e *env) imageByID(id uuid.UUID) store.Image {
 	e.t.Helper()
 	img, err := e.store.ImageByID(context.Background(), id)

@@ -223,6 +223,18 @@ func TestForkIntoAccount(t *testing.T) {
 	}
 }
 
+// createTeam makes an old-model team, whose account the triggers create, for legacy team-scoped fixtures.
+func (e *env) createTeam(_ string, org uuid.UUID, name string) uuid.UUID {
+	e.t.Helper()
+	var team uuid.UUID
+	if err := e.pool.QueryRow(context.Background(), `INSERT INTO teams (org_id, name) VALUES ($1, $2) RETURNING id`, org, name).Scan(&team); err != nil {
+		e.t.Fatal(err)
+	}
+	e.reload()
+	e.reloadIAM()
+	return team
+}
+
 func (e *env) teamAccount(team uuid.UUID) uuid.UUID {
 	e.t.Helper()
 	var acc uuid.UUID

@@ -15,6 +15,7 @@ var Actions = []string{
 	"images:image:read", "images:image:list", "images:image:create", "images:image:use", "images:image:build", "images:image:edit", "images:image:delete", "images:image:default", "images:image:tag",
 	"telemetry:dashboard:read", "telemetry:dashboard:list", "telemetry:dashboard:create", "telemetry:dashboard:edit", "telemetry:dashboard:delete", "telemetry:dashboard:tag",
 	"telemetry:logs:read", "telemetry:token:create", "telemetry:token:list", "telemetry:token:delete",
+	"iam:binding:list", "iam:binding:create", "iam:binding:delete", "iam:share:list", "iam:share:create", "iam:share:update", "iam:share:delete",
 }
 
 // Resources in other accounts are reachable only where their owner shares them, so the identity side may name any account.

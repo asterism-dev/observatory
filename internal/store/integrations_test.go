@@ -343,29 +343,6 @@ func TestResolveIntegrationsOwnerFirst(t *testing.T) {
 	}
 }
 
-// Former private items are account resources now; their former owner leaving must not delete them.
-func TestRemoveMemberKeepsAccountResources(t *testing.T) {
-	ctx := context.Background()
-	s, pool, uid, org, _ := newIntegrationStore(t)
-	member := login(t, s, "integ-member").User.ID
-	execSQL(t, pool, `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')`, org.ID, member)
-	acc := vmIn(t, s, org, uid).AccountID
-	env := mustCreateEnv(t, s, store.EnvVar{OrgID: org.ID, AccountID: acc, Kind: store.EnvSecret, Name: "MIGRATED", CreatedBy: member}, "v")
-	execSQL(t, pool, "UPDATE env_vars SET scope = 'user', user_id = $1 WHERE id = $2", member, env.ID)
-	owned := mustCreateIntegration(t, s, ownedBy(integ(org, member, integrations.Claude, integrations.SourceSetupToken), member), store.IntegrationSecret{Token: dummyAccess})
-	legacy := mustCreateIntegration(t, s, integ(org, member, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH})
-	execSQL(t, pool, "UPDATE integrations SET scope = 'user', user_id = $1 WHERE id = $2", member, legacy.ID)
-	if err := s.RemoveMember(ctx, org.ID, member); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.EnvVar(ctx, acc, env.ID); err != nil {
-		t.Fatalf("migrated env: %v", err)
-	}
-	for _, k := range []store.Integration{owned, legacy} {
-		mustIntegration(t, s, org.ID, k.ID)
-	}
-}
-
 func TestCreateNeedsAccount(t *testing.T) {
 	ctx := context.Background()
 	s, _, uid, org, _ := newIntegrationStore(t)

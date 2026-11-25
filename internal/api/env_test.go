@@ -53,13 +53,6 @@ func (e *env) listEnv(tok string, org uuid.UUID) envListJSON {
 	return got
 }
 
-func (e *env) makeTeamAdmin(ownerTok string, org, team uuid.UUID, u store.User) {
-	e.t.Helper()
-	if rec := e.send("PUT", teamMemberPath(org, team, u), ownerTok, `{"admin":true}`); rec.Code != 204 {
-		e.t.Fatalf("make team admin: %d %s", rec.Code, rec.Body.String())
-	}
-}
-
 // legacyEnv is a secret with an old-model team or user owner, which image recipes reference until images move to accounts.
 func (e *env) legacyEnv(org uuid.UUID, by uuid.UUID, scope store.EnvScope, owner uuid.UUID, name string) {
 	e.t.Helper()

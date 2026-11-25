@@ -336,7 +336,12 @@ func TestOrgImageUsageCountsSharedLayersOnce(t *testing.T) {
 func TestLimitsImageStorage(t *testing.T) {
 	ctx := context.Background()
 	s, org, user, team := newImageEnv(t)
-	teamScope := "team:" + team.ID.String()
+	snap, err := s.AccountSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamAcc, _ := snap.OfTeam(team.ID)
+	teamScope := store.AccountScope(teamAcc)
 	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{ImageStorageGB: ip(10)}); err != nil {
 		t.Fatal(err)
 	}

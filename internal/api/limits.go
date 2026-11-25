@@ -3,6 +3,7 @@ package api
 import (
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -28,19 +29,15 @@ func toLimitsJSON(l store.Limits) limitsJSON {
 }
 
 type orgLimitsJSON struct {
-	Org     limitsJSON            `json:"org"`
-	Teams   map[string]limitsJSON `json:"teams"`
-	Members map[string]limitsJSON `json:"members"`
+	Org      limitsJSON            `json:"org"`
+	Accounts map[string]limitsJSON `json:"accounts"`
 }
 
 func toOrgLimitsJSON(ls map[string]store.Limits) orgLimitsJSON {
-	out := orgLimitsJSON{Org: toLimitsJSON(ls[store.ScopeOrg]), Teams: map[string]limitsJSON{}, Members: map[string]limitsJSON{}}
+	out := orgLimitsJSON{Org: toLimitsJSON(ls[store.ScopeOrg]), Accounts: map[string]limitsJSON{}}
 	for scope, l := range ls {
-		switch {
-		case len(scope) > 5 && scope[:5] == "team:":
-			out.Teams[scope[5:]] = toLimitsJSON(l)
-		case len(scope) > 5 && scope[:5] == "user:":
-			out.Members[scope[5:]] = toLimitsJSON(l)
+		if acc, ok := strings.CutPrefix(scope, "account:"); ok {
+			out.Accounts[acc] = toLimitsJSON(l)
 		}
 	}
 	return out
@@ -67,7 +64,7 @@ func limitDetails(l store.Limits) map[string]any {
 
 func (h *api) getLimits(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjLimits, "limit:read") {
+	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjLimits, "limit:read") {
 		return
 	}
 	ls, err := h.store.Limits(r.Context(), m.Org.ID)
@@ -76,25 +73,6 @@ func (h *api) getLimits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, toOrgLimitsJSON(ls))
-}
-
-// setScopeLimits handles team and member scopes; the org scope belongs to platform admins only.
-func (h *api) setScopeLimits(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjLimits, store.ActionLimitSet) {
-		return
-	}
-	scope := r.PathValue("scope")
-	if scope == store.ScopeOrg {
-		h.auditDenied(r, m.Org.ID, authz.ObjLimits+"/"+scope, store.ActionLimitSet)
-		writeError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	l, ok := readLimits(w, r)
-	if !ok {
-		return
-	}
-	h.commitLimits(w, r, m.Org.ID, scope, l)
 }
 
 func (h *api) commitLimits(w http.ResponseWriter, r *http.Request, org uuid.UUID, scope string, l store.Limits) {

@@ -39,9 +39,9 @@ func TestAdminReadsAndGrant(t *testing.T) {
 	root, rootTok := e.user("root")
 	alice, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	team := e.createTeam(tok, org, "core")
+	ml := e.createAccount(tok, org, "ml")
 	e.send("PUT", "/api/admin/orgs/"+org.String()+"/limits", rootTok, `{"vcpu":8}`)
-	e.send("PUT", "/api/orgs/"+org.String()+"/limits/team:"+team.String(), tok, `{"vcpu":2}`)
+	e.send("PUT", accPath(ml, "/limits"), tok, `{"vcpu":2}`)
 
 	var orgs []struct {
 		ID          uuid.UUID
@@ -63,7 +63,7 @@ func TestAdminReadsAndGrant(t *testing.T) {
 	rec = e.do("GET", "/api/admin/orgs/"+org.String(), rootTok)
 	decode(t, rec, &detail)
 	if rec.Code != 200 || detail.Name != "Acme" || len(detail.Members) != 1 || detail.Members[0].Role != "owner" ||
-		*detail.Limits.Org["vcpu"] != 8 || *detail.Limits.Teams[team.String()]["vcpu"] != 2 {
+		*detail.Limits.Org["vcpu"] != 8 || *detail.Limits.Accounts[ml.String()]["vcpu"] != 2 {
 		t.Fatalf("detail: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := e.do("GET", "/api/admin/orgs/"+uuid.NewString(), rootTok); rec.Code != 404 {
@@ -126,7 +126,7 @@ func TestPlatformAdminHasNoTenantAccess(t *testing.T) {
 	base := "/api/orgs/" + org.String()
 	for _, c := range []struct{ method, path, body string }{
 		{"GET", base, ""}, {"GET", base + "/members", ""}, {"GET", base + "/limits", ""},
-		{"GET", base + "/teams", ""}, {"POST", base + "/teams", `{"name":"x"}`}, {"PUT", base + "/limits/org", `{}`},
+		{"GET", base + "/accounts", ""}, {"POST", base + "/accounts", `{"name":"x"}`}, {"GET", base + "/roles", ""},
 	} {
 		if rec := e.send(c.method, c.path, rootTok, c.body); rec.Code != 404 {
 			t.Fatalf("%s %s: %d", c.method, c.path, rec.Code)

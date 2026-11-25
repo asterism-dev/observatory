@@ -97,11 +97,8 @@ func TestOrgPermissionsByRole(t *testing.T) {
 	e.addMember(org, admin, store.RoleAdmin)
 	e.addMember(org, member, store.RoleMember)
 
-	memberPerms := []string{"dashboard:read", "disk:create", "env:list", "env:use", "image:list", "image:use", "integration:list", "integration:use", "limit:read", "member:read", "network:create", "network:read", "network:use", "node:read", "node:use", "role:read", "team:leave", "team:read", "vm:create"}
-	adminPerms := []string{"audit:read", "dashboard:create", "dashboard:edit", "dashboard:read", "device:delete", "device:list", "disk:create", "disk:delete", "disk:read", "disk:update", "env:delete", "env:list", "env:set", "env:use", "image:build", "image:default", "image:edit", "image:list", "image:use", "integration:delete", "integration:list", "integration:set", "integration:use", "limit:read", "limit:set", "logs:read", "member:invite", "member:read", "member:remove",
-		"network:create", "network:delete", "network:read", "network:use", "node:create", "node:delete", "node:metrics", "node:read", "node:update", "node:use", "org:update",
-		"role:bind", "role:read", "role:write", "team:create", "team:delete", "team:leave", "team:manage-members", "team:read", "team:update", "telemetry:token",
-		"vm:create", "vm:delete", "vm:disks", "vm:metrics", "vm:network", "vm:power", "vm:read", "vm:restore", "vm:snapshot"}
+	memberPerms := []string{"limit:read", "member:read", "role:read"}
+	adminPerms := []string{"account:write", "audit:read", "limit:read", "limit:set", "member:invite", "member:read", "member:remove", "org:update", "role:read", "role:write"}
 	ownerPerms := append(slices.Clone(adminPerms), "member:set-role")
 	slices.Sort(ownerPerms)
 
@@ -124,29 +121,12 @@ func TestOrgPermissionsByRole(t *testing.T) {
 		}
 	}
 
-	// A team admin may manage only their own team, which doesn't cover org/teams/*.
-	var team uuid.UUID
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO teams (org_id, name) VALUES ($1, 't') RETURNING id`, org).Scan(&team); err != nil {
-		t.Fatal(err)
-	}
-	e.exec(`INSERT INTO team_members (team_id, user_id, admin) VALUES ($1, $2, true)`, team, member.ID)
-	e.reload()
+	// Org administration follows the org role alone; account bindings don't widen it.
+	e.bindAccount(e.orgAccount(org), member, "admin")
 	var got struct{ Permissions []string }
 	decode(t, e.do("GET", "/api/orgs/"+org.String(), memberTok), &got)
 	if !slices.Equal(got.Permissions, memberPerms) {
-		t.Fatalf("team admin: %v", got.Permissions)
-	}
-
-	// Denying everything leaves an empty list, not null.
-	var role uuid.UUID
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO roles (org_id, name) VALUES ($1, 'deny-all') RETURNING id`, org).Scan(&role); err != nil {
-		t.Fatal(err)
-	}
-	e.exec(`INSERT INTO role_rules (role_id, position, effect, object, action) VALUES ($1, 0, 'deny', 'org/*', '*')`, role)
-	e.exec(`INSERT INTO role_bindings (org_id, subject, role_id) VALUES ($1, $2, $3)`, org, "user:"+member.ID.String(), role)
-	e.reload()
-	if rec := e.do("GET", "/api/orgs/"+org.String(), memberTok); !strings.Contains(rec.Body.String(), `"permissions":[]`) {
-		t.Fatalf("deny all: %s", rec.Body.String())
+		t.Fatalf("account admin: %v", got.Permissions)
 	}
 }
 
@@ -264,13 +244,9 @@ func TestPermissionChangeIsImmediate(t *testing.T) {
 	if rec := e.do("GET", path, memberTok); rec.Code != 403 {
 		t.Fatalf("before: %d", rec.Code)
 	}
-	var role uuid.UUID
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO roles (org_id, name) VALUES ($1, 'auditor') RETURNING id`, org).Scan(&role); err != nil {
-		t.Fatal(err)
+	if rec := e.send("PATCH", memberPath(org, member), ownerTok, `{"role":"admin"}`); rec.Code != 204 {
+		t.Fatalf("promote: %d", rec.Code)
 	}
-	e.exec(`INSERT INTO role_rules (role_id, position, effect, object, action) VALUES ($1, 0, 'allow', 'org/audit', 'audit:read')`, role)
-	e.exec(`INSERT INTO role_bindings (org_id, subject, role_id) VALUES ($1, $2, $3)`, org, "user:"+member.ID.String(), role)
-	e.reload()
 	if rec := e.do("GET", path, memberTok); rec.Code != 200 {
 		t.Fatalf("after: %d %s", rec.Code, rec.Body.String())
 	}

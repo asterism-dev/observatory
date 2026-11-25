@@ -125,7 +125,7 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 			continue
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO account_shares (owner_account_id, grantees, effect, actions, resources) VALUES ($1, $2, 'allow', $3, $4)`,
-			def, teams, sharedFromDefault, []string{"obs:*:${account}:*"}); err != nil {
+			def, teams, SharedFromDefault, []string{"obs:*:${account}:*"}); err != nil {
 			return err
 		}
 	}

@@ -249,7 +249,8 @@ func TestVMLifecycleAndNodeScoping(t *testing.T) {
 	}
 }
 
-func TestVMOwnersCannotBeRemoved(t *testing.T) {
+// A VM belongs to its account, so its former owner leaving neither is blocked nor takes it along.
+func TestVMOwnerRemovalKeepsVM(t *testing.T) {
 	ctx := context.Background()
 	e := newVMEnv(t)
 	b := login(t, e.s, "b")
@@ -260,25 +261,11 @@ func TestVMOwnersCannotBeRemoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.RemoveMember(ctx, e.org.ID, b.User.ID); !errors.Is(err, store.ErrOwnsResources) {
-		t.Fatalf("member: %v", err)
-	}
-	tv := e.vm("tvm", &e.team.ID, 1, 1, 1)
-	tv.TeamID = &e.team.ID
-	tvm, err := e.s.CreateVM(ctx, tv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.DeleteTeam(ctx, e.org.ID, e.team.ID); !errors.Is(err, store.ErrOwnsResources) {
-		t.Fatalf("team: %v", err)
-	}
-	_ = e.s.DeleteVM(ctx, e.org.ID, vm.ID, nil, store.DeleteReasonUser)
-	_ = e.s.DeleteVM(ctx, e.org.ID, tvm.ID, nil, store.DeleteReasonUser)
 	if err := e.s.RemoveMember(ctx, e.org.ID, b.User.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.DeleteTeam(ctx, e.org.ID, e.team.ID); err != nil {
-		t.Fatal(err)
+	if _, err := e.s.VM(ctx, e.org.ID, vm.ID); err != nil {
+		t.Fatalf("vm gone: %v", err)
 	}
 }
 

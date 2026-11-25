@@ -16,6 +16,7 @@ import (
 	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/egress"
 	"github.com/asterism-dev/observatory/internal/netaddr"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -93,15 +94,16 @@ var storeErrorStatus = []struct {
 	{errSnapshotBusy, http.StatusConflict},
 	{errForkPending, http.StatusConflict},
 	{store.ErrInvalidParent, http.StatusBadRequest},
-	{errLiftsOwnDeny, http.StatusForbidden},
 	{authz.ErrDenyNotAllowed, http.StatusForbidden},
 	{authz.ErrEscalation, http.StatusForbidden},
 	{authz.ErrInvalidPattern, http.StatusBadRequest},
 	{store.ErrLimitExceedsOrg, http.StatusBadRequest},
 	{store.ErrLastPlatformAdmin, http.StatusConflict},
 	{store.ErrLimitExceeded, http.StatusConflict},
-	{store.ErrOwnsResources, http.StatusConflict},
 	{store.ErrNotEnrolled, http.StatusConflict},
+	{store.ErrDefaultAccount, http.StatusConflict},
+	{store.ErrAccountInUse, http.StatusConflict},
+	{policy.ErrEscalation, http.StatusForbidden},
 	{store.ErrInvalidKey, http.StatusBadRequest},
 	{store.ErrHostsNeedSecret, http.StatusBadRequest},
 	{store.ErrValueTooShort, http.StatusBadRequest},
@@ -155,7 +157,7 @@ func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.S
 			if errors.Is(err, se.err) {
 				msg := se.err.Error()
 				// These name the caller's own missing permission or bad input, which they need to fix the request.
-				if se.err == authz.ErrEscalation || se.err == authz.ErrInvalidPattern || se.err == netaddr.ErrInvalidSubnet || se.err == egress.ErrInvalidHost {
+				if se.err == authz.ErrEscalation || se.err == policy.ErrEscalation || se.err == authz.ErrInvalidPattern || se.err == netaddr.ErrInvalidSubnet || se.err == egress.ErrInvalidHost {
 					msg = err.Error()
 				}
 				if errors.Is(err, errDiskMissing) {
@@ -236,25 +238,15 @@ func (h *api) getOrg(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
-	perms := []string{}
-	for _, c := range authz.Catalog {
-		// Objects like org/teams/* are checked literally: allowed only if the caller's rules cover every team.
-		if e.Allowed(sub, m.Org.ID, c.Object, c.Action) {
-			perms = append(perms, c.Action)
-		}
-	}
-	slices.Sort(perms)
 	writeJSON(w, http.StatusOK, struct {
 		orgJSON
 		Permissions []string `json:"permissions"`
-	}{toOrgJSON(m), slices.Compact(perms)})
+	}{toOrgJSON(m), slices.Sorted(slices.Values(orgActions(m.Role)))})
 }
 
 func (h *api) renameOrg(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjSettings, store.ActionOrgUpdate) {
+	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjSettings, store.ActionOrgUpdate) {
 		return
 	}
 	name, ok := readName(w, r)
@@ -277,7 +269,7 @@ func (h *api) renameOrg(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) orgAudit(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjAudit, store.ActionAuditRead) {
+	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjAudit, store.ActionAuditRead) {
 		return
 	}
 	f, err := auditFilter(r)

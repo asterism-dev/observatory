@@ -99,7 +99,7 @@ func TestVMCreateLimitsAndValidation(t *testing.T) {
 		t.Errorf("creatable nodes: %+v", list)
 	}
 
-	if rec := e.send("PUT", "/api/orgs/"+org.String()+"/limits/account:"+acc.String(), tok, `{"vmCount":1}`); rec.Code != 204 {
+	if rec := e.send("PUT", "/api/accounts/"+acc.String()+"/limits", tok, `{"vmCount":1}`); rec.Code != 204 {
 		t.Fatalf("set limit: %d %s", rec.Code, rec.Body.String())
 	}
 	v := e.createVM(tok, acc, vmBody("one", node))

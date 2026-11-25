@@ -14,7 +14,6 @@ import (
 
 var (
 	ErrLimitExceeded = errors.New("limit exceeded")
-	ErrOwnsResources = errors.New("owns VMs or disks")
 	ErrNotEnrolled   = errors.New("node not enrolled")
 	ErrNotRunning    = errors.New("VM is not running")
 	ErrLegacyRuntime = errors.New("created with the old guest runtime; recreate this VM")

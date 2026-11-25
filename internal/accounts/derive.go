@@ -128,8 +128,8 @@ func RewriteRule(r authz.Rule, org uuid.UUID, s store.AccountSnapshot) (policy.R
 	return policy.Rule{Effect: effect, Actions: actions, Resources: resources}, true
 }
 
-// sharedFromDefault is what team VMs used from the org before the org stopped owning resources.
-var sharedFromDefault = []string{"compute:node:use", "compute:network:use", "images:image:use", "secrets:env:use", "integrations:integration:use"}
+// SharedFromDefault is what team VMs used from the org before the org stopped owning resources; every new account gets it too.
+var SharedFromDefault = []string{"compute:node:use", "compute:network:use", "images:image:use", "secrets:env:use", "integrations:integration:use"}
 
 // Derive computes every user's rights in the account model from today's policy.
 func Derive(p authz.Policy, s store.AccountSnapshot) map[uuid.UUID]policy.Rights {
@@ -204,7 +204,7 @@ func Derive(p authz.Policy, s store.AccountSnapshot) map[uuid.UUID]policy.Rights
 		}
 		if len(teams) > 0 {
 			shares = append(shares, policy.Share{Owner: def, Grantees: teams, Rule: policy.Rule{
-				Effect: policy.Allow, Actions: sharedFromDefault, Resources: []string{"obs:*:${account}:*"}}})
+				Effect: policy.Allow, Actions: SharedFromDefault, Resources: []string{"obs:*:${account}:*"}}})
 		}
 		for _, sub := range s.Subscriptions {
 			if sub.Account != def {

@@ -10,17 +10,21 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/netaddr"
 	"github.com/asterism-dev/observatory/internal/network"
 	"github.com/asterism-dev/observatory/internal/proto"
+	"github.com/asterism-dev/observatory/internal/seal"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/wgkey"
 )
 
 type fixture struct {
 	t                      testing.TB
+	pool                   *pgxpool.Pool
 	s                      *store.Store
 	z                      *authz.Service
 	h                      *network.Hub
@@ -32,7 +36,8 @@ type fixture struct {
 func newFixture(t testing.TB) *fixture {
 	t.Helper()
 	ctx := context.Background()
-	f := &fixture{t: t, s: newStore(t)}
+	pool := dbtest.New(t)
+	f := &fixture{t: t, pool: pool, s: store.New(pool).WithMasterKey(seal.Key(bytes.Repeat([]byte{1}, 32)))}
 	f.owner, f.a1, f.a2, f.adm, f.b1 = f.user("owner"), f.user("a1"), f.user("a2"), f.user("adm"), f.user("b1")
 	f.orgA, f.orgB = f.org(f.owner), f.org(f.b1)
 	f.member(f.orgA, f.a1, store.RoleMember)
@@ -147,17 +152,24 @@ func (f *fixture) attach(vm store.VM, n store.Network) {
 	}
 }
 
+// bindRole writes an old-model role and bindings, which the gateway's connect checks still read.
 func (f *fixture) bindRole(rule authz.Rule, subjects ...string) {
 	f.t.Helper()
 	ctx := context.Background()
-	r, err := f.s.CreateRole(ctx, f.orgA, authz.CustomRole{Name: uuid.NewString(), Rules: []authz.Rule{rule}})
-	if err != nil {
+	var role uuid.UUID
+	if err := f.pool.QueryRow(ctx, `INSERT INTO roles (org_id, name) VALUES ($1, $2) RETURNING id`, f.orgA, uuid.NewString()).Scan(&role); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO role_rules (role_id, position, effect, object, action) VALUES ($1, 0, $2, $3, $4)`, role, rule.Effect, rule.Object, rule.Action); err != nil {
 		f.t.Fatal(err)
 	}
 	for _, sub := range subjects {
-		if _, err := f.s.Bind(ctx, f.orgA, sub, r.ID); err != nil {
+		if _, err := f.pool.Exec(ctx, `INSERT INTO role_bindings (org_id, subject, role_id) VALUES ($1, $2, $3)`, f.orgA, sub, role); err != nil {
 			f.t.Fatal(err)
 		}
+	}
+	if err := f.z.Reload(ctx); err != nil {
+		f.t.Fatal(err)
 	}
 }
 

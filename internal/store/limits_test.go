@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -20,42 +21,44 @@ func TestLimitsStack(t *testing.T) {
 	a, b := login(t, s, "a"), login(t, s, "b")
 	org, _ := s.CreateOrg(ctx, "A", a.User.ID)
 	other, _ := s.CreateOrg(ctx, "B", b.User.ID)
-	team, _ := s.CreateTeam(ctx, org.ID, "core")
-	foreign, _ := s.CreateTeam(ctx, other.ID, "x")
-	teamScope, userScope := "team:"+team.ID.String(), "user:"+a.User.ID.String()
+	acc, _ := s.CreateAccount(ctx, org.ID, "core", nil)
+	web, _ := s.CreateAccount(ctx, org.ID, "web", nil)
+	foreign, _ := s.CreateAccount(ctx, other.ID, "x", nil)
+	teamScope, userScope := store.AccountScope(acc.ID), store.AccountScope(web.ID)
 
 	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{VCPU: ip(10), DiskGB: ip(100)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetLimits(ctx, org.ID, teamScope, store.Limits{VCPU: ip(11)}); !errors.Is(err, store.ErrLimitExceedsOrg) {
-		t.Fatalf("team above org: %v", err)
+		t.Fatalf("account above org: %v", err)
 	}
 	if err := s.SetLimits(ctx, org.ID, userScope, store.Limits{DiskGB: ip(101)}); !errors.Is(err, store.ErrLimitExceedsOrg) {
-		t.Fatalf("user above org: %v", err)
+		t.Fatalf("other account above org: %v", err)
 	}
-	// nulls are unlimited and RAM is unlimited at org level, so any team RAM is fine.
+	// nulls are unlimited and RAM is unlimited at org level, so any account RAM is fine.
 	if err := s.SetLimits(ctx, org.ID, teamScope, store.Limits{VCPU: ip(10), RAMMB: ip(1 << 20)}); err != nil {
-		t.Fatalf("team at org: %v", err)
+		t.Fatalf("account at org: %v", err)
 	}
 	if err := s.SetLimits(ctx, org.ID, userScope, store.Limits{}); err != nil {
 		t.Fatalf("all null: %v", err)
 	}
 	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{VCPU: ip(9), DiskGB: ip(100)}); !errors.Is(err, store.ErrLimitExceedsOrg) {
-		t.Fatalf("org below team: %v", err)
+		t.Fatalf("org below account: %v", err)
 	}
 	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{DiskGB: ip(100)}); err != nil {
 		t.Fatalf("org unlimited vcpu: %v", err)
 	}
 	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{VCPU: ip(10), RAMMB: ip(5)}); !errors.Is(err, store.ErrLimitExceedsOrg) {
-		t.Fatalf("org ram below team: %v", err)
+		t.Fatalf("org ram below account: %v", err)
 	}
 	ls, err := s.Limits(ctx, org.ID)
 	if err != nil || ls["org"].VCPU != nil || *ls["org"].DiskGB != 100 || *ls[teamScope].VCPU != 10 || ls[userScope].VCPU != nil {
 		t.Fatalf("limits: %+v %v", ls, err)
 	}
 
-	for _, scope := range []string{"team:" + foreign.ID.String(), "user:" + b.User.ID.String(), "team:" + uuid.NewString(),
-		"team:nope", "user:" + uuid.NewString(), "bogus", "", "TEAM:" + team.ID.String(), "team:" + uuid.Nil.String()} {
+	// Team and member scopes are gone with the old model.
+	for _, scope := range []string{store.AccountScope(foreign.ID), "user:" + a.User.ID.String(), store.AccountScope(uuid.New()),
+		"account:nope", "bogus", "", "ACCOUNT:" + acc.ID.String(), store.AccountScope(uuid.Nil), "account:" + strings.ToUpper(acc.ID.String())} {
 		if err := s.SetLimits(ctx, org.ID, scope, store.Limits{}); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("scope %q: %v", scope, err)
 		}
@@ -68,12 +71,12 @@ func TestLimitsStack(t *testing.T) {
 	}
 }
 
-func TestLimitsConcurrentOrgLowerVsTeamRaise(t *testing.T) {
+func TestLimitsConcurrentOrgLowerVsAccountRaise(t *testing.T) {
 	ctx := context.Background()
 	s := store.New(dbtest.New(t))
 	a := login(t, s, "a")
 	org, _ := s.CreateOrg(ctx, "A", a.User.ID)
-	team, _ := s.CreateTeam(ctx, org.ID, "core")
+	acc, _ := s.CreateAccount(ctx, org.ID, "core", nil)
 	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{VCPU: ip(10)}); err != nil {
 		t.Fatal(err)
 	}
@@ -82,12 +85,12 @@ func TestLimitsConcurrentOrgLowerVsTeamRaise(t *testing.T) {
 	go func() { defer wg.Done(); _ = s.SetLimits(ctx, org.ID, "org", store.Limits{VCPU: ip(5)}) }()
 	go func() {
 		defer wg.Done()
-		_ = s.SetLimits(ctx, org.ID, "team:"+team.ID.String(), store.Limits{VCPU: ip(8)})
+		_ = s.SetLimits(ctx, org.ID, store.AccountScope(acc.ID), store.Limits{VCPU: ip(8)})
 	}()
 	wg.Wait()
 	ls, _ := s.Limits(ctx, org.ID)
-	if tl, ok := ls["team:"+team.ID.String()]; ok && tl.VCPU != nil && *tl.VCPU > *ls["org"].VCPU {
-		t.Fatalf("team above org: %+v", ls)
+	if tl, ok := ls[store.AccountScope(acc.ID)]; ok && tl.VCPU != nil && *tl.VCPU > *ls["org"].VCPU {
+		t.Fatalf("account above org: %+v", ls)
 	}
 }
 

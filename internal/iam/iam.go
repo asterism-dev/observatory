@@ -211,3 +211,36 @@ func (s *Service) OrgOf(account uuid.UUID) uuid.UUID { return s.cur.Load().accou
 func (s *Service) Can(user, acting uuid.UUID, action string, id policy.ID, ctx policy.Context) policy.Decision {
 	return policy.Decide(s.Rights(user), policy.Request{Acting: acting, Action: action, Resource: id, Context: ctx})
 }
+
+// RoleRules returns a custom role's rules including its parents'.
+func (s *Service) RoleRules(role uuid.UUID) []policy.Rule {
+	return s.cur.Load().flatten(role, map[uuid.UUID]bool{})
+}
+
+// RoleAccounts returns the accounts where role takes effect: bound itself or as an ancestor of a bound role.
+func (s *Service) RoleAccounts(role uuid.UUID) []uuid.UUID {
+	st := s.cur.Load()
+	var out []uuid.UUID
+	for _, b := range st.snap.Bindings {
+		if b.RoleID != nil && !slices.Contains(out, b.AccountID) && st.reaches(*b.RoleID, role, map[uuid.UUID]bool{}) {
+			out = append(out, b.AccountID)
+		}
+	}
+	return out
+}
+
+func (st *state) reaches(from, to uuid.UUID, seen map[uuid.UUID]bool) bool {
+	if from == to {
+		return true
+	}
+	if seen[from] {
+		return false
+	}
+	seen[from] = true
+	for _, p := range st.roles[from].Parents {
+		if id, err := uuid.Parse(p); err == nil && st.reaches(id, to, seen) {
+			return true
+		}
+	}
+	return false
+}
