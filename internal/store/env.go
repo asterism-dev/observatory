@@ -61,16 +61,6 @@ func scanEnvVar(r pgx.Row) (v EnvVar, err error) {
 	return v, err
 }
 
-func envOwnerColumns(v EnvVar) (teamID, userID *uuid.UUID) {
-	switch v.Scope {
-	case EnvScopeTeam:
-		return v.OwnerID, nil
-	case EnvScopeUser:
-		return nil, v.OwnerID
-	}
-	return nil, nil
-}
-
 // bindingColumns validates v's hosts against its kind and value length; placeholder is non-nil when hosts are set.
 func bindingColumns(v EnvVar, value string) (hosts []string, placeholder *string, err error) {
 	if len(v.Hosts) == 0 {
@@ -154,19 +144,6 @@ func (s *Store) CheckMasterKey(ctx context.Context) error {
 // envAAD binds the kind too, so flipping a secret to env in the database can't make the hub reveal it.
 func envAAD(org, id uuid.UUID, kind EnvKind) []byte {
 	return append(append(org[:len(org):len(org)], id[:]...), kind...)
-}
-
-// lockEnvOwner keeps a private variable's owner from being removed from the org before the write commits.
-func (s *Store) lockEnvOwner(ctx context.Context, v EnvVar) error {
-	if v.Scope != EnvScopeUser {
-		return nil
-	}
-	var one int
-	err := s.q.QueryRow(ctx, "SELECT 1 FROM memberships WHERE org_id = $1 AND user_id = $2 FOR SHARE", v.OrgID, v.OwnerID).Scan(&one)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	return err
 }
 
 func (s *Store) EnvVars(ctx context.Context, account uuid.UUID) ([]EnvVar, error) {

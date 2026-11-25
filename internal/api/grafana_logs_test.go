@@ -27,15 +27,16 @@ func newLogsEnv(t *testing.T) *promEnv {
 	return p
 }
 
-func onlyLogsOrgScope(t *testing.T, v url.Values, org uuid.UUID) {
-	t.Helper()
+func (p *promEnv) onlyLogsTokenScope(v url.Values) {
+	p.t.Helper()
 	for k := range v {
 		if l := strings.ToLower(k); l == "extra_stream_filters" || (l == "extra_filters" && k != "extra_filters") {
-			t.Fatalf("client scope param %q forwarded: %v", k, v)
+			p.t.Fatalf("client scope param %q forwarded: %v", k, v)
 		}
 	}
-	if got := v["extra_filters"]; len(got) != 1 || got[0] != `observatory.org:="`+org.String()+`"` {
-		t.Fatalf("extra_filters: %q", got)
+	want := `observatory.org:="` + p.org.String() + `" ((observatory.node:in("` + p.node + `") observatory.vm:=""))`
+	if got := v["extra_filters"]; len(got) != 1 || got[0] != want {
+		p.t.Fatalf("extra_filters: %q, want %q", got, want)
 	}
 }
 
@@ -49,7 +50,7 @@ func TestLogsProxyStripsScopeParams(t *testing.T) {
 		t.Fatalf("get: %d %s", rec.Code, rec.Body.String())
 	}
 	q := p.forwarded(0)
-	onlyLogsOrgScope(t, q, p.org)
+	p.onlyLogsTokenScope(q)
 	if q.Get("query") != "error" || p.vm.paths[0] != "/select/logsql/query" {
 		t.Fatalf("forwarded %s ? %v", p.vm.paths[0], q)
 	}
@@ -59,7 +60,7 @@ func TestLogsProxyStripsScopeParams(t *testing.T) {
 		t.Fatalf("post: %d %s", rec.Code, rec.Body.String())
 	}
 	form := p.forwarded(1)
-	onlyLogsOrgScope(t, form, p.org)
+	p.onlyLogsTokenScope(form)
 	if form.Get("query") != "*" || form.Get("step") != "1h" || p.vm.paths[1] != "/select/logsql/hits" {
 		t.Fatalf("post forwarded: %v", form)
 	}
@@ -203,14 +204,14 @@ func TestLogsProxyTailEndsOnRevoke(t *testing.T) {
 	p := newLogsEnv(t)
 	p.api.telemetry = &telemetry.Client{LogsURL: tailUpstream(t).URL}
 	p.api.grafanaTailRecheck = 50 * time.Millisecond
-	tok := p.createTelemetryToken(p.tokSes, p.org, "revoked")
+	tok := p.createTelemetryToken(p.tokSes, p.acc, "revoked")
 	p.token = tok.Token
 
 	_, body := p.openTail(t)
 	if _, err := body.ReadString('\n'); err != nil {
 		t.Fatal(err)
 	}
-	if rec := p.do("DELETE", tokensPath(p.org)+"/"+tok.ID, p.tokSes); rec.Code != 204 {
+	if rec := p.do("DELETE", accTokensPath(p.acc)+"/"+tok.ID, p.tokSes); rec.Code != 204 {
 		t.Fatalf("revoke: %d %s", rec.Code, rec.Body.String())
 	}
 	revoked := time.Now()
@@ -264,7 +265,7 @@ func TestLogsProxyTailRevokeCutsWriteDeadline(t *testing.T) {
 	p := newLogsEnv(t)
 	p.api.telemetry = &telemetry.Client{LogsURL: tailUpstream(t).URL}
 	p.api.grafanaTailRecheck = 50 * time.Millisecond
-	tok := p.createTelemetryToken(p.tokSes, p.org, "revoked")
+	tok := p.createTelemetryToken(p.tokSes, p.acc, "revoked")
 	p.token = tok.Token
 	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 	done := make(chan struct{})
@@ -273,7 +274,7 @@ func TestLogsProxyTailRevokeCutsWriteDeadline(t *testing.T) {
 	for _, n := rec.last(); n < 2; _, n = rec.last() {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if rec := p.do("DELETE", tokensPath(p.org)+"/"+tok.ID, p.tokSes); rec.Code != 204 {
+	if rec := p.do("DELETE", accTokensPath(p.acc)+"/"+tok.ID, p.tokSes); rec.Code != 204 {
 		t.Fatalf("revoke: %d %s", rec.Code, rec.Body.String())
 	}
 	select {
@@ -341,8 +342,8 @@ func TestLogsProxyNoCrossOrg(t *testing.T) {
 			if org == orgB {
 				m, extra = mB, fmt.Sprintf(",%q:%q", mB, mB)
 			}
-			fmt.Fprintf(&lines, `{"_msg":"%s shared%s line %d","_time":%q,"observatory.org":%q,"probe":%q,"k":"shared%s"%s}`+"\n",
-				m, run, i, time.Now().UTC().Format(time.RFC3339Nano), org, run, run, extra)
+			fmt.Fprintf(&lines, `{"_msg":"%s shared%s line %d","_time":%q,"observatory.org":%q,"observatory.node":%q,"probe":%q,"k":"shared%s"%s}`+"\n",
+				m, run, i, time.Now().UTC().Format(time.RFC3339Nano), org, p.node, run, run, extra)
 		}
 	}
 	resp, err := http.Post(logsURL+"/insert/jsonline?_stream_fields=observatory.org,probe,"+mB, "application/stream+json", strings.NewReader(lines.String()))

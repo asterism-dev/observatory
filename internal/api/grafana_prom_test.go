@@ -19,20 +19,23 @@ import (
 	"github.com/asterism-dev/observatory/internal/telemetry"
 )
 
+// promEnv: alice's token reads the default account of her org, which holds one node.
 type promEnv struct {
 	*env
-	vm     *fakeStore
-	org    uuid.UUID
-	token  string
-	tokSes string
+	vm       *fakeStore
+	org, acc uuid.UUID
+	node     string
+	token    string
+	tokSes   string
 }
 
 func newPromEnv(t *testing.T) *promEnv {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	p := &promEnv{env: e, vm: newFakeStore(t), org: org, tokSes: tok}
-	p.token = e.createTelemetryToken(tok, org, "grafana").Token
+	p := &promEnv{env: e, vm: newFakeStore(t), org: org, acc: e.orgAccount(org), tokSes: tok}
+	p.node = e.createNode(tok, org, "n1").Node.ID
+	p.token = e.createTelemetryToken(tok, p.acc, "grafana").Token
 	e.api.telemetry = &telemetry.Client{MetricsURL: p.vm.URL}
 	return p
 }
@@ -63,15 +66,19 @@ func (p *promEnv) forwarded(i int) url.Values {
 	return form
 }
 
-func onlyOrgScope(t *testing.T, v url.Values, org uuid.UUID) {
-	t.Helper()
+// onlyTokenScope checks the forwarded scope is the org plus the account's node, and nothing the client sent.
+func (p *promEnv) onlyTokenScope(v url.Values) {
+	p.t.Helper()
 	for k := range v {
-		if l := strings.ToLower(k); l == "extra_filters" || l == "extra_filters[]" || (l == "extra_label" && k != "extra_label") {
-			t.Fatalf("client scope param %q forwarded: %v", k, v)
+		if l := strings.ToLower(k); l == "extra_filters" || (l == "extra_filters[]" && k != "extra_filters[]") || (l == "extra_label" && k != "extra_label") {
+			p.t.Fatalf("client scope param %q forwarded: %v", k, v)
 		}
 	}
-	if got := v["extra_label"]; len(got) != 1 || got[0] != "observatory_org="+org.String() {
-		t.Fatalf("extra_label: %q", got)
+	if got := v["extra_label"]; len(got) != 1 || got[0] != "observatory_org="+p.org.String() {
+		p.t.Fatalf("extra_label: %q", got)
+	}
+	if got := v["extra_filters[]"]; len(got) != 1 || got[0] != `{observatory_vm="",observatory_node=~"`+p.node+`"}` {
+		p.t.Fatalf("extra_filters[]: %q", got)
 	}
 }
 
@@ -85,7 +92,7 @@ func TestPromProxyStripsScopeParams(t *testing.T) {
 		t.Fatalf("get: %d %s", rec.Code, rec.Body.String())
 	}
 	q := p.forwarded(0)
-	onlyOrgScope(t, q, p.org)
+	p.onlyTokenScope(q)
 	if q.Get("query") != "up" || p.vm.paths[0] != "/api/v1/query" {
 		t.Fatalf("forwarded %s ? %v", p.vm.paths[0], q)
 	}
@@ -98,7 +105,7 @@ func TestPromProxyStripsScopeParams(t *testing.T) {
 		t.Fatalf("post: %d %s", rec.Code, rec.Body.String())
 	}
 	form := p.forwarded(1)
-	onlyOrgScope(t, form, p.org)
+	p.onlyTokenScope(form)
 	if form.Get("query") != "sum(up)" || form.Get("step") != "15" {
 		t.Fatalf("post forwarded: %v", form)
 	}
@@ -197,7 +204,7 @@ func TestPromProxyMetadataStub(t *testing.T) {
 
 func TestPromProxyRateLimit(t *testing.T) {
 	p := newPromEnv(t)
-	other := p.createTelemetryToken(p.tokSes, p.org, "other").Token
+	other := p.createTelemetryToken(p.tokSes, p.acc, "other").Token
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	p.api.now = func() time.Time { return now }
 	for i := range 100 {
@@ -263,7 +270,7 @@ func TestGrafanaConcurrencyCaps(t *testing.T) {
 	p := newPromEnv(t)
 	srv, waiting, release := blockingUpstream(t)
 	p.api.telemetry = &telemetry.Client{MetricsURL: srv.URL, LogsURL: srv.URL}
-	other := p.createTelemetryToken(p.tokSes, p.org, "other").Token
+	other := p.createTelemetryToken(p.tokSes, p.acc, "other").Token
 	const tail, query = "/grafana/logs/select/logsql/tail?query=*", "/grafana/prometheus/api/v1/query"
 
 	var done sync.WaitGroup
@@ -381,7 +388,7 @@ func TestPromProxyGetIgnoresFormBody(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
-	onlyOrgScope(t, p.forwarded(0), p.org)
+	p.onlyTokenScope(p.forwarded(0))
 }
 
 func TestPromProxyOutlivesServerWriteTimeout(t *testing.T) {
@@ -422,7 +429,7 @@ func TestPromProxyCrossOrg(t *testing.T) {
 	ts := time.Now().Add(-time.Minute).UnixMilli()
 	var lines strings.Builder
 	for _, org := range []uuid.UUID{p.org, orgB} {
-		fmt.Fprintf(&lines, "grafana_probe{observatory_org=%q,run=%q} 1 %d\n", org, run, ts)
+		fmt.Fprintf(&lines, "grafana_probe{observatory_org=%q,observatory_node=%q,run=%q} 1 %d\n", org, p.node, run, ts)
 	}
 	for _, step := range []func() (*http.Response, error){
 		func() (*http.Response, error) {

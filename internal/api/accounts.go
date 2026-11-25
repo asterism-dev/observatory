@@ -35,6 +35,11 @@ func (h *api) accountFromPath(w http.ResponseWriter, r *http.Request) (store.Acc
 // can checks action on id for the caller acting in acting with the request keys set, without auditing.
 func (h *api) can(r *http.Request, acting uuid.UUID, action string, id policy.ID, ctx policy.Context) bool {
 	p, _ := auth.PrincipalFrom(r.Context())
+	return h.canAs(r, p.User.ID, acting, action, id, ctx)
+}
+
+// canAs is can for user instead of the caller, such as a telemetry token's creator.
+func (h *api) canAs(r *http.Request, user, acting uuid.UUID, action string, id policy.ID, ctx policy.Context) bool {
 	ctx = maps.Clone(ctx)
 	if ctx == nil {
 		ctx = policy.Context{}
@@ -44,7 +49,7 @@ func (h *api) can(r *http.Request, acting uuid.UUID, action string, id policy.ID
 	// The hub trusts no forwarding headers (see auth.RequestMeta), so only a direct TLS connection counts.
 	ctx["obs:SecureTransport"] = []string{strconv.FormatBool(r.TLS != nil)}
 	ctx["obs:CurrentTime"] = []string{h.now().UTC().Format(time.RFC3339)}
-	return h.iam.Can(p.User.ID, acting, action, id, ctx).Allowed
+	return h.iam.Can(user, acting, action, id, ctx).Allowed
 }
 
 // authorize is can that audits and 403s a denial.

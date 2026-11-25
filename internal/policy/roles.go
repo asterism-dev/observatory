@@ -13,8 +13,8 @@ var Actions = []string{
 	"secrets:env:read", "secrets:env:list", "secrets:env:set", "secrets:env:delete", "secrets:env:use", "secrets:env:tag",
 	"integrations:integration:read", "integrations:integration:list", "integrations:integration:set", "integrations:integration:delete", "integrations:integration:use", "integrations:integration:tag",
 	"images:image:read", "images:image:list", "images:image:create", "images:image:use", "images:image:build", "images:image:edit", "images:image:delete", "images:image:default", "images:image:tag",
-	"telemetry:dashboard:read", "telemetry:dashboard:list", "telemetry:dashboard:create", "telemetry:dashboard:edit",
-	"telemetry:logs:read", "telemetry:token:create",
+	"telemetry:dashboard:read", "telemetry:dashboard:list", "telemetry:dashboard:create", "telemetry:dashboard:edit", "telemetry:dashboard:delete", "telemetry:dashboard:tag",
+	"telemetry:logs:read", "telemetry:token:create", "telemetry:token:list", "telemetry:token:delete",
 }
 
 // Resources in other accounts are reachable only where their owner shares them, so the identity side may name any account.

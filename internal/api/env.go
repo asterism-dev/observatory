@@ -95,32 +95,6 @@ func (h *api) listEnv(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"vars": out})
 }
 
-// envTarget resolves a requested scope to its owner; user scope is always the caller's own.
-func (h *api) envTarget(w http.ResponseWriter, r *http.Request, org uuid.UUID, scope store.EnvScope, teamID *uuid.UUID) (*uuid.UUID, bool) {
-	switch scope {
-	case store.EnvScopeOrg:
-		return nil, true
-	case store.EnvScopeUser:
-		p, _ := auth.PrincipalFrom(r.Context())
-		return &p.User.ID, true
-	case store.EnvScopeTeam:
-		if teamID != nil {
-			_, err := h.store.Team(r.Context(), org, *teamID)
-			if err == nil {
-				return teamID, true
-			}
-			if !errors.Is(err, store.ErrNotFound) {
-				serverError(w, "team", err)
-				return nil, false
-			}
-		}
-		writeError(w, http.StatusBadRequest, "invalid team")
-		return nil, false
-	}
-	writeError(w, http.StatusBadRequest, "invalid scope")
-	return nil, false
-}
-
 // envFromPath loads {id} within {account} and authorizes action on it; a variable of another account is not found.
 func (h *api) envFromPath(w http.ResponseWriter, r *http.Request, action string) (store.EnvVar, bool) {
 	acc, ok := h.accountFromPath(w, r)
