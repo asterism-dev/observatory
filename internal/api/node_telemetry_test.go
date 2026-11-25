@@ -53,11 +53,14 @@ func newTelemetryEnv(t *testing.T, metrics string) *telemetryEnv {
 	te.memberTok = bobTok
 	te.org = te.createOrg(te.ownerTok, "Acme")
 	te.addMember(te.org, bob, store.RoleMember)
+	te.bindAccount(te.orgAccount(te.org), bob, "member")
 	te.node = te.createNode(te.ownerTok, te.org, "n1").Node.ID
 	return te
 }
 
-func (te *telemetryEnv) path(suffix string) string { return nodesPath(te.org) + "/" + te.node + suffix }
+func (te *telemetryEnv) path(suffix string) string {
+	return te.nodesPath(te.org) + "/" + te.node + suffix
+}
 
 const cpuSeries = `{"data":{"result":[{"metric":{"state":"user"},"values":[[1000,"1.5"],[1010,"2"]]}]}}`
 

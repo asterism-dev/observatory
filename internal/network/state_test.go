@@ -508,7 +508,11 @@ func TestQuarantineUntilReenroll(t *testing.T) {
 	if q := quarantined(); !q[f.nodeA.String()] {
 		t.Fatal("quarantine lifted without re-enrollment")
 	}
-	token, err := f.s.RegenerateNodeCredential(ctx, f.orgA, f.nodeA)
+	node, err := f.s.Node(ctx, f.orgA, f.nodeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := f.s.RegenerateNodeCredential(ctx, node.AccountID, f.nodeA)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -162,7 +162,7 @@ func TestLogsGroupsDeletedAndReusedName(t *testing.T) {
 	le := newLogsExplorerEnv(t)
 	old := uuid.NewString()
 	le.answer = nodeGroupsAnswer(nodeGroupRow(le.node, "n1", "2026-11-21T10:00:00Z"), nodeGroupRow(old, "n1", "2026-11-20T10:00:00Z"))
-	if rec := le.send("PATCH", nodesPath(le.org)+"/"+le.node, le.adminTok, `{"name":"n2"}`); rec.Code != 204 {
+	if rec := le.send("PATCH", le.nodesPath(le.org)+"/"+le.node, le.adminTok, `{"name":"n2"}`); rec.Code != 204 {
 		t.Fatalf("rename: %d %s", rec.Code, rec.Body.String())
 	}
 	rec := le.do("GET", le.path("/groups?kind=node"), le.adminTok)
@@ -361,7 +361,7 @@ func TestLogsHubWideCap(t *testing.T) {
 	if rec := le.query(le.adminTok, `{"query":"*"}`); rec.Code != 429 {
 		t.Errorf("query: %d", rec.Code)
 	}
-	if rec := le.do("GET", nodesPath(le.org)+"/"+le.node+"/logs", le.adminTok); rec.Code != 200 {
+	if rec := le.do("GET", le.nodesPath(le.org)+"/"+le.node+"/logs", le.adminTok); rec.Code != 200 {
 		t.Errorf("detail page shares the cap: %d", rec.Code)
 	}
 	if got := len(le.received()); got != 1 {

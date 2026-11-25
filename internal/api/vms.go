@@ -540,7 +540,20 @@ func (h *api) setVMNetworks(w http.ResponseWriter, r *http.Request) {
 		attached[n.NetworkID] = true
 	}
 	for _, id := range body.NetworkIDs {
-		if !attached[id] && !h.authorizeOrg(w, r, v.OrgID, authz.NetworkObject(id), "network:use") {
+		if attached[id] {
+			continue
+		}
+		n, err := h.store.Network(r.Context(), v.OrgID, id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		if err != nil {
+			serverError(w, "network", err)
+			return
+		}
+		// The network may belong to another account that shares it; the check names the network's own account.
+		if !h.authorize(w, r, v.AccountID, "compute:network:use", networkID(n), resourceContext(n.Tags, n.CreatedBy)) {
 			return
 		}
 	}

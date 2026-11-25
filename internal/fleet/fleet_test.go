@@ -289,7 +289,7 @@ func TestBadCredential(t *testing.T) {
 			t.Errorf("credential %q: err=%v resp=%v", c, err, resp)
 		}
 	}
-	if _, err := e.s.RegenerateNodeCredential(context.Background(), e.org.ID, n.ID); err != nil {
+	if _, err := e.s.RegenerateNodeCredential(context.Background(), n.AccountID, n.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, resp, err := e.dial(cred); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
@@ -523,7 +523,7 @@ func TestNoSecretsInLogs(t *testing.T) {
 	s := e.detach(node, v)
 	node.send(proto.Message{Type: "disks", AppliedSeq: s})
 	waitFor(t, func() bool { return strings.Contains(buf.String(), "disk release confirmed") })
-	if _, err := e.s.RegenerateNodeCredential(ctx, e.org.ID, n.ID); err != nil {
+	if _, err := e.s.RegenerateNodeCredential(ctx, n.AccountID, n.ID); err != nil {
 		t.Fatal(err)
 	}
 	e.f.Disconnect(n.ID)

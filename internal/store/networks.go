@@ -22,12 +22,13 @@ var (
 )
 
 type Network struct {
-	ID, OrgID uuid.UUID
-	Name      string
-	Subnet    netip.Prefix
-	VMCount   int
-	CreatedBy uuid.UUID
-	CreatedAt time.Time
+	ID, OrgID, AccountID uuid.UUID
+	Tags                 map[string]string
+	Name                 string
+	Subnet               netip.Prefix
+	VMCount              int
+	CreatedBy            uuid.UUID
+	CreatedAt            time.Time
 }
 
 type VMNIC struct {
@@ -35,10 +36,10 @@ type VMNIC struct {
 	IP              netip.Addr
 }
 
-const networkColumns = "id, org_id, name, subnet, (SELECT count(*) FROM vm_networks vn WHERE vn.network_id = networks.id), coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at"
+const networkColumns = "id, org_id, name, subnet, (SELECT count(*) FROM vm_networks vn WHERE vn.network_id = networks.id), coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, coalesce(account_id, '00000000-0000-0000-0000-000000000000'::uuid), tags"
 
 func scanNetwork(row pgx.Row) (n Network, err error) {
-	err = row.Scan(&n.ID, &n.OrgID, &n.Name, &n.Subnet, &n.VMCount, &n.CreatedBy, &n.CreatedAt)
+	err = row.Scan(&n.ID, &n.OrgID, &n.Name, &n.Subnet, &n.VMCount, &n.CreatedBy, &n.CreatedAt, &n.AccountID, &n.Tags)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -53,6 +54,9 @@ func hasPgCode(err error, code string) bool {
 // CreateNetwork picks a free auto subnet when n.Subnet is zero; the exclusion constraint rejects overlaps across all orgs.
 func (s *Store) CreateNetwork(ctx context.Context, n Network) (Network, error) {
 	subnet := n.Subnet
+	if n.Tags == nil {
+		n.Tags = map[string]string{}
+	}
 	if subnet.IsValid() {
 		var err error
 		if subnet, err = netaddr.ValidateSubnet(subnet.String()); err != nil {
@@ -63,6 +67,12 @@ func (s *Store) CreateNetwork(ctx context.Context, n Network) (Network, error) {
 	err := s.InTx(ctx, func(tx *Store) error {
 		if err := tx.lockAddresses(ctx); err != nil {
 			return err
+		}
+		if n.AccountID == uuid.Nil {
+			var err error
+			if n.AccountID, err = tx.ownerAccount(ctx, n.OrgID, nil); err != nil {
+				return err
+			}
 		}
 		if !subnet.IsValid() {
 			rows, err := tx.q.Query(ctx, "SELECT subnet FROM networks")
@@ -79,8 +89,8 @@ func (s *Store) CreateNetwork(ctx context.Context, n Network) (Network, error) {
 		}
 		var err error
 		out, err = scanNetwork(tx.q.QueryRow(ctx, `
-			INSERT INTO networks (org_id, name, subnet, created_by) VALUES ($1, $2, $3, $4) RETURNING `+networkColumns,
-			n.OrgID, n.Name, subnet, n.CreatedBy))
+			INSERT INTO networks (org_id, account_id, name, subnet, created_by, tags) VALUES ($1, $2, $3, $4, $5, $6) RETURNING `+networkColumns,
+			n.OrgID, n.AccountID, n.Name, subnet, n.CreatedBy, n.Tags))
 		switch {
 		case hasPgCode(err, "23P01"):
 			return ErrSubnetOverlap
@@ -100,13 +110,38 @@ func (s *Store) Networks(ctx context.Context, org uuid.UUID) ([]Network, error) 
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Network, error) { return scanNetwork(r) })
 }
 
+// Network finds a network in any account of the org, for checks against the network's own account.
 func (s *Store) Network(ctx context.Context, org, id uuid.UUID) (Network, error) {
 	return scanNetwork(s.q.QueryRow(ctx, "SELECT "+networkColumns+" FROM networks WHERE id = $1 AND org_id = $2", id, org))
 }
 
+func (s *Store) AccountNetworks(ctx context.Context, account uuid.UUID) ([]Network, error) {
+	rows, err := s.q.Query(ctx, "SELECT "+networkColumns+" FROM networks WHERE account_id = $1 ORDER BY name", account)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Network, error) { return scanNetwork(r) })
+}
+
+// AccountNetwork returns ErrNotFound for a network of another account, so account routes never reach across accounts.
+func (s *Store) AccountNetwork(ctx context.Context, account, id uuid.UUID) (Network, error) {
+	return scanNetwork(s.q.QueryRow(ctx, "SELECT "+networkColumns+" FROM networks WHERE id = $1 AND account_id = $2", id, account))
+}
+
+func (s *Store) SetNetworkTags(ctx context.Context, account, id uuid.UUID, tags map[string]string) (Network, error) {
+	tag, err := s.q.Exec(ctx, "UPDATE networks SET tags = $3 WHERE id = $1 AND account_id = $2", id, account, tags)
+	if err != nil {
+		return Network{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Network{}, ErrNotFound
+	}
+	return s.AccountNetwork(ctx, account, id)
+}
+
 // DeleteNetwork relies on the vm_networks foreign key, so a concurrent attach can't slip past the check.
-func (s *Store) DeleteNetwork(ctx context.Context, org, id uuid.UUID) error {
-	tag, err := s.q.Exec(ctx, "DELETE FROM networks WHERE id = $1 AND org_id = $2", id, org)
+func (s *Store) DeleteNetwork(ctx context.Context, account, id uuid.UUID) error {
+	tag, err := s.q.Exec(ctx, "DELETE FROM networks WHERE id = $1 AND account_id = $2", id, account)
 	if hasPgCode(err, "23503") {
 		return ErrConflict
 	}

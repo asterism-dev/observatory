@@ -9,8 +9,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/fleet"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/version"
@@ -19,6 +19,8 @@ import (
 type nodeJSON struct {
 	ID               uuid.UUID          `json:"id"`
 	Name             string             `json:"name"`
+	AccountID        uuid.UUID          `json:"accountId"`
+	Tags             map[string]string  `json:"tags"`
 	State            string             `json:"state"`
 	Version          string             `json:"version"`
 	Outdated         bool               `json:"outdated"`
@@ -57,7 +59,7 @@ func (h *api) nodeJSON(r *http.Request, n store.Node) (nodeJSON, error) {
 	if err != nil {
 		return nodeJSON{}, err
 	}
-	j := nodeJSON{ID: n.ID, Name: n.Name, State: "pending", Version: n.Version, Outdated: version.Older(n.Version, version.Version), CPUs: n.CPUs, MemoryMB: n.MemoryMB,
+	j := nodeJSON{ID: n.ID, Name: n.Name, AccountID: n.AccountID, Tags: n.Tags, State: "pending", Version: n.Version, Outdated: version.Older(n.Version, version.Version), CPUs: n.CPUs, MemoryMB: n.MemoryMB,
 		LastSeen: n.LastSeen, VMCount: len(vms), Quarantined: n.Quarantined, Image: n.Image, Hypervisor: n.Hypervisor,
 		Updatable: h.fleet.Updatable(n), Updating: h.fleet.Updating(n.ID), UpdatePausesOnly: n.Hypervisor != nil && n.Hypervisor.Version == h.firecracker}
 	if len(n.Machine) > 0 {
@@ -76,23 +78,26 @@ func (h *api) nodeJSON(r *http.Request, n store.Node) (nodeJSON, error) {
 		j.UsedCPUs += v.CPUs
 		j.UsedMemoryMB += v.MemoryMB
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
-	j.CanUpdate = e.Allowed(sub, n.OrgID, authz.NodeObject(n.ID), store.ActionNodeUpdate)
-	j.CanDelete = e.Allowed(sub, n.OrgID, authz.NodeObject(n.ID), store.ActionNodeDelete)
-	j.CanTelemetry = h.telemetry != nil && e.Allowed(sub, n.OrgID, authz.NodeObject(n.ID), store.ActionNodeMetrics)
+	id, ctx := nodeID(n), resourceContext(n.Tags, n.CreatedBy)
+	j.CanUpdate = h.can(r, n.AccountID, "compute:node:update", id, ctx)
+	j.CanDelete = h.can(r, n.AccountID, "compute:node:delete", id, ctx)
+	j.CanTelemetry = h.telemetry != nil && h.can(r, n.AccountID, "compute:node:metrics", id, ctx)
 	return j, nil
 }
 
+func nodeID(n store.Node) policy.ID {
+	return policy.NewID("compute", n.AccountID, "node", n.ID.String())
+}
+
 func nodeAudit(r *http.Request, action string, n store.Node) store.AuditEntry {
-	e := auditEntry(r, &n.OrgID, action, authz.NodeObject(n.ID), store.ResultAllowed)
+	e := auditEntry(r, &n.OrgID, action, nodeID(n).String(), store.ResultAllowed)
 	e.Details = map[string]any{"name": n.Name}
 	return e
 }
 
-// nodeFromPath loads {id} within the caller's org and authorizes act on it.
-func (h *api) nodeFromPath(w http.ResponseWriter, r *http.Request, act string) (store.Node, bool) {
-	m, ok := h.orgFromPath(w, r)
+// nodeFromPath loads {id} within {account} and authorizes action on it; a node of another account is not found.
+func (h *api) nodeFromPath(w http.ResponseWriter, r *http.Request, action string) (store.Node, bool) {
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return store.Node{}, false
 	}
@@ -100,7 +105,7 @@ func (h *api) nodeFromPath(w http.ResponseWriter, r *http.Request, act string) (
 	if !ok {
 		return store.Node{}, false
 	}
-	n, err := h.store.Node(r.Context(), m.Org.ID, id)
+	n, err := h.store.AccountNode(r.Context(), acc.ID, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
 		return store.Node{}, false
@@ -109,24 +114,22 @@ func (h *api) nodeFromPath(w http.ResponseWriter, r *http.Request, act string) (
 		serverError(w, "node", err)
 		return store.Node{}, false
 	}
-	return n, h.authorizeOrg(w, r, n.OrgID, authz.NodeObject(n.ID), act)
+	return n, h.authorize(w, r, acc.ID, action, nodeID(n), resourceContext(n.Tags, n.CreatedBy))
 }
 
 func (h *api) listNodes(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjNodes, "node:read") {
+	acc, ok := h.accountFromPath(w, r)
+	if !ok {
 		return
 	}
-	nodes, err := h.store.Nodes(r.Context(), m.Org.ID)
+	nodes, err := h.store.AccountNodes(r.Context(), acc.ID)
 	if err != nil {
 		serverError(w, "nodes", err)
 		return
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
 	out := []nodeJSON{}
 	for _, n := range nodes {
-		if !e.Allowed(sub, m.Org.ID, authz.NodeObject(n.ID), "node:read") {
+		if !h.can(r, acc.ID, "compute:node:read", nodeID(n), resourceContext(n.Tags, n.CreatedBy)) {
 			continue
 		}
 		// ponytail: one VM query per node; aggregate in the store if orgs run many nodes.
@@ -141,12 +144,27 @@ func (h *api) listNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) createNode(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, authz.ObjNodes, "node:create") {
+	acc, ok := h.accountFromPath(w, r)
+	if !ok {
 		return
 	}
-	name, ok := readName(w, r)
+	var body struct {
+		Name string
+		Tags map[string]string
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	name, ok := validName(body.Name)
 	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid name")
+		return
+	}
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !h.authorize(w, r, acc.ID, "compute:node:create", policy.NewID("compute", acc.ID, "node", "-"), requestTagContext(nil, body.Tags)) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -154,7 +172,7 @@ func (h *api) createNode(w http.ResponseWriter, r *http.Request) {
 	var token string
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
-		if n, token, err = tx.CreateNode(r.Context(), store.Node{OrgID: m.Org.ID, Name: name, CreatedBy: p.User.ID}); err != nil {
+		if n, token, err = tx.CreateNode(r.Context(), store.Node{OrgID: acc.OrgID, AccountID: acc.ID, Tags: body.Tags, Name: name, CreatedBy: p.User.ID}); err != nil {
 			return err
 		}
 		return tx.Audit(r.Context(), nodeAudit(r, store.ActionNodeCreate, n))
@@ -170,7 +188,7 @@ func (h *api) createNode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) getNode(w http.ResponseWriter, r *http.Request) {
-	n, ok := h.nodeFromPath(w, r, "node:read")
+	n, ok := h.nodeFromPath(w, r, "compute:node:read")
 	if !ok {
 		return
 	}
@@ -183,7 +201,7 @@ func (h *api) getNode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) renameNode(w http.ResponseWriter, r *http.Request) {
-	n, ok := h.nodeFromPath(w, r, store.ActionNodeUpdate)
+	n, ok := h.nodeFromPath(w, r, "compute:node:update")
 	if !ok {
 		return
 	}
@@ -194,7 +212,7 @@ func (h *api) renameNode(w http.ResponseWriter, r *http.Request) {
 	old := n.Name
 	n.Name = name
 	if !h.commit(w, r, func(tx *store.Store) error {
-		if err := tx.RenameNode(r.Context(), n.OrgID, n.ID, name); err != nil {
+		if err := tx.RenameNode(r.Context(), n.AccountID, n.ID, name); err != nil {
 			return err
 		}
 		e := nodeAudit(r, store.ActionNodeUpdate, n)
@@ -207,14 +225,14 @@ func (h *api) renameNode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) regenerateNodeCredential(w http.ResponseWriter, r *http.Request) {
-	n, ok := h.nodeFromPath(w, r, store.ActionNodeUpdate)
+	n, ok := h.nodeFromPath(w, r, "compute:node:update")
 	if !ok {
 		return
 	}
 	var token string
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
-		if token, err = tx.RegenerateNodeCredential(r.Context(), n.OrgID, n.ID); err != nil {
+		if token, err = tx.RegenerateNodeCredential(r.Context(), n.AccountID, n.ID); err != nil {
 			return err
 		}
 		if n.Enrolled {
@@ -230,13 +248,63 @@ func (h *api) regenerateNodeCredential(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"installCommand": h.installCommand(token)})
 }
 
+func (h *api) setNodeTags(w http.ResponseWriter, r *http.Request) {
+	acc, ok := h.accountFromPath(w, r)
+	if !ok {
+		return
+	}
+	var body struct{ Tags map[string]string }
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	n, err := h.store.AccountNode(r.Context(), acc.ID, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	} else if err != nil {
+		serverError(w, "node", err)
+		return
+	}
+	if !h.authorize(w, r, acc.ID, "compute:node:tag", nodeID(n), requestTagContext(resourceContext(n.Tags, n.CreatedBy), body.Tags)) {
+		return
+	}
+	if body.Tags == nil {
+		body.Tags = map[string]string{}
+	}
+	if !h.commit(w, r, func(tx *store.Store) error {
+		var err error
+		if n, err = tx.SetNodeTags(r.Context(), acc.ID, n.ID, body.Tags); err != nil {
+			return err
+		}
+		e := nodeAudit(r, "node:tag", n)
+		e.Details["tags"] = body.Tags
+		return tx.Audit(r.Context(), e)
+	}) {
+		return
+	}
+	j, err := h.nodeJSON(r, n)
+	if err != nil {
+		serverError(w, "node vms", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, j)
+}
+
 func (h *api) deleteNode(w http.ResponseWriter, r *http.Request) {
-	n, ok := h.nodeFromPath(w, r, store.ActionNodeDelete)
+	n, ok := h.nodeFromPath(w, r, "compute:node:delete")
 	if !ok {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
-		if err := tx.DeleteNode(r.Context(), n.OrgID, n.ID); err != nil {
+		if err := tx.DeleteNode(r.Context(), n.AccountID, n.ID); err != nil {
 			return err
 		}
 		return tx.Audit(r.Context(), nodeAudit(r, store.ActionNodeDelete, n))
@@ -264,7 +332,7 @@ func NodeEndpoints(mux *http.ServeMux, s *store.Store, f *fleet.Fleet) {
 			}
 			ip, ua := auth.RequestMeta(r)
 			return tx.Audit(r.Context(), store.AuditEntry{ActorKind: store.ActorNode, ActorID: n.ID.String(), OrgID: &n.OrgID,
-				Action: store.ActionNodeEnroll, Resource: authz.NodeObject(n.ID), Result: store.ResultAllowed, IP: ip, UserAgent: ua,
+				Action: store.ActionNodeEnroll, Resource: nodeID(n).String(), Result: store.ResultAllowed, IP: ip, UserAgent: ua,
 				Details: map[string]any{"name": n.Name}})
 		})
 		if errors.Is(err, store.ErrEnrollInvalid) {

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -51,7 +53,7 @@ func TestNodeLifecycle(t *testing.T) {
 		t.Fatalf("other node's secret: %v", err)
 	}
 
-	token2, err := s.RegenerateNodeCredential(ctx, orgA.ID, n.ID)
+	token2, err := s.RegenerateNodeCredential(ctx, n.AccountID, n.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,8 +66,8 @@ func TestNodeLifecycle(t *testing.T) {
 	if again, _, err := s.EnrollNode(ctx, token2); err != nil || again.ID != n.ID {
 		t.Fatalf("re-enroll: %+v %v", again, err)
 	}
-	if _, err := s.RegenerateNodeCredential(ctx, orgB.ID, n.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("cross-org regenerate: %v", err)
+	if _, err := s.RegenerateNodeCredential(ctx, uuid.New(), n.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-account regenerate: %v", err)
 	}
 
 	hv := &proto.Hypervisor{Type: "firecracker", Version: "v1.18.0"}
@@ -106,16 +108,16 @@ func TestDeleteNodeWithVM(t *testing.T) {
 	if _, err := pool.Exec(ctx, "INSERT INTO vms (org_id, node_id, user_id, name, cpus, memory_mb, disk_gb) VALUES ($1, $2, $3, 'v', 1, 512, 5)", org.ID, n.ID, a.User.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteNode(ctx, org.ID, n.ID); !errors.Is(err, store.ErrConflict) {
+	if err := s.DeleteNode(ctx, n.AccountID, n.ID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("with vm: %v", err)
 	}
 	if _, err := pool.Exec(ctx, "DELETE FROM vms"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteNode(ctx, org.ID, n.ID); err != nil {
+	if err := s.DeleteNode(ctx, n.AccountID, n.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteNode(ctx, org.ID, n.ID); !errors.Is(err, store.ErrNotFound) {
+	if err := s.DeleteNode(ctx, n.AccountID, n.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("again: %v", err)
 	}
 }
@@ -141,5 +143,33 @@ func TestSetNodeImage(t *testing.T) {
 	}
 	if got, _ := s.Node(ctx, orgB.ID, other.ID); got.Image != nil {
 		t.Fatalf("other node touched: %+v", got.Image)
+	}
+}
+
+func TestNodeAccountScope(t *testing.T) {
+	ctx := context.Background()
+	s := store.New(dbtest.New(t))
+	a, b := login(t, s, "a"), login(t, s, "b")
+	orgA, _ := s.CreateOrg(ctx, "A", a.User.ID)
+	orgB, _ := s.CreateOrg(ctx, "B", b.User.ID)
+	n, _, err := s.CreateNode(ctx, store.Node{OrgID: orgA.ID, Name: "n1", Tags: map[string]string{"rack": "3"}, CreatedBy: a.User.ID})
+	if err != nil || n.AccountID == uuid.Nil || n.Tags["rack"] != "3" {
+		t.Fatalf("created: %+v %v", n, err)
+	}
+	foreign, _, _ := s.CreateNode(ctx, store.Node{OrgID: orgB.ID, Name: "n1", CreatedBy: b.User.ID})
+	if _, err := s.AccountNode(ctx, foreign.AccountID, n.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("node of another account: %v", err)
+	}
+	if got, err := s.AccountNodes(ctx, n.AccountID); err != nil || len(got) != 1 || got[0].ID != n.ID {
+		t.Fatalf("list: %+v %v", got, err)
+	}
+	if err := s.RenameNode(ctx, foreign.AccountID, n.ID, "x"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("rename across accounts: %v", err)
+	}
+	if got, err := s.SetNodeTags(ctx, n.AccountID, n.ID, map[string]string{"env": "dev"}); err != nil || len(got.Tags) != 1 || got.Tags["env"] != "dev" {
+		t.Fatalf("tags: %+v %v", got, err)
+	}
+	if _, err := s.SetNodeTags(ctx, foreign.AccountID, n.ID, nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("tags across accounts: %v", err)
 	}
 }
