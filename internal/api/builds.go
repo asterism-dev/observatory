@@ -335,7 +335,7 @@ func (h *api) listBuilderVMs(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "builder vms", err)
 		return
 	}
-	names, err := h.vmNames(r, m.Org.ID)
+	names, err := h.vmNames(r, m.Org.ID, uuid.Nil)
 	if err != nil {
 		serverError(w, "vm names", err)
 		return

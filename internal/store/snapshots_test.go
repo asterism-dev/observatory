@@ -361,11 +361,11 @@ func TestRestoreTargetDiskDeleted(t *testing.T) {
 	if _, _, err := e.s.SetVMDisks(ctx, e.org.ID, vm.ID, []store.VMDisk{}, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.ForceRelease(ctx, e.org.ID, d.ID); err != nil {
+	if err := e.s.ForceRelease(ctx, e.acc, d.ID); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := e.s.VM(ctx, e.org.ID, vm.ID)
-	if err := e.s.DeleteDisk(ctx, e.org.ID, d.ID); err != nil {
+	if err := e.s.DeleteDisk(ctx, e.acc, d.ID); err != nil {
 		t.Fatal(err)
 	}
 	var token *string
@@ -488,7 +488,7 @@ func TestForkVM(t *testing.T) {
 	if len(disks) != 1 || disks[0].MountPath != "/data" {
 		t.Fatalf("disks: %+v", disks)
 	}
-	d, _ := e.s.Disk(ctx, e.org.ID, disks[0].DiskID)
+	d, _ := e.s.Disk(ctx, e.acc, disks[0].DiskID)
 	if !regexp.MustCompile(`^v-data-[0-9a-f]{4}$`).MatchString(d.Name) || d.SizeGB != 1 || d.ReadyGB != 0 {
 		t.Fatalf("disk: %+v", d)
 	}
@@ -522,7 +522,7 @@ func TestForkVM(t *testing.T) {
 	if err := e.pool.QueryRow(ctx, "SELECT id FROM vms WHERE name = 'g'").Scan(new(uuid.UUID)); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("vm created: %v", err)
 	}
-	if all, _ := e.s.Disks(ctx, e.org.ID); len(all) != 2 {
+	if all, _ := e.s.Disks(ctx, e.acc); len(all) != 2 {
 		t.Fatalf("disks created: %+v", all)
 	}
 }
@@ -574,14 +574,14 @@ func TestDeleteDiskWithSnapshotCopyInFlight(t *testing.T) {
 	if _, _, err := e.s.SetVMDisks(ctx, e.org.ID, vm.ID, []store.VMDisk{}, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.ForceRelease(ctx, e.org.ID, d.ID); err != nil {
+	if err := e.s.ForceRelease(ctx, e.acc, d.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.DeleteDisk(ctx, e.org.ID, d.ID); !errors.Is(err, store.ErrConflict) {
+	if err := e.s.DeleteDisk(ctx, e.acc, d.ID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("copy in flight: %v", err)
 	}
 	storeAllFiles(t, e)
-	if err := e.s.DeleteDisk(ctx, e.org.ID, d.ID); err != nil {
+	if err := e.s.DeleteDisk(ctx, e.acc, d.ID); err != nil {
 		t.Fatalf("copy ready: %v", err)
 	}
 }
@@ -752,7 +752,7 @@ func TestDiskWithPendingRestoreNotAttachable(t *testing.T) {
 	if _, _, err := e.s.SetVMDisks(ctx, e.org.ID, vm.ID, []store.VMDisk{}, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.ForceRelease(ctx, e.org.ID, d.ID); err != nil {
+	if err := e.s.ForceRelease(ctx, e.acc, d.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := e.s.SetVMDisks(ctx, e.org.ID, other.ID, []store.VMDisk{{DiskID: d.ID, MountPath: "/data"}}, true); !errors.Is(err, store.ErrConflict) {
@@ -798,7 +798,7 @@ func TestForkDiskNamesStayValid(t *testing.T) {
 			t.Fatal(err)
 		}
 		disks, _ := e.s.VMDisks(ctx, fork.ID)
-		got, _ := e.s.Disk(ctx, e.org.ID, disks[0].DiskID)
+		got, _ := e.s.Disk(ctx, e.acc, disks[0].DiskID)
 		if !regexp.MustCompile(tc.want).MatchString(got.Name) {
 			t.Fatalf("name %q, want %s", got.Name, tc.want)
 		}

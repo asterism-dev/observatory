@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	ErrOwnerMismatch = errors.New("disk has another owner")
+	ErrOwnerMismatch = errors.New("disk belongs to another account")
 	ErrNoStoragePort = errors.New("no free storage port")
 )
 
@@ -276,15 +276,15 @@ func (s *Store) ConfirmReleases(ctx context.Context, node uuid.UUID, inUse []uui
 }
 
 // ForceRelease drops a releasing export without the node's confirmation; the old key and port die with it.
-func (s *Store) ForceRelease(ctx context.Context, org, disk uuid.UUID) error {
+func (s *Store) ForceRelease(ctx context.Context, account, disk uuid.UUID) error {
 	tag, err := s.q.Exec(ctx, `
 		DELETE FROM disk_exports e USING disks d
-		WHERE e.disk_id = d.id AND d.id = $2 AND d.org_id = $1 AND e.releasing`, org, disk)
+		WHERE e.disk_id = d.id AND d.id = $2 AND d.account_id = $1 AND e.releasing`, account, disk)
 	if err != nil || tag.RowsAffected() > 0 {
 		return err
 	}
 	var exists bool
-	if err := s.q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM disks WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL)", disk, org).Scan(&exists); err != nil {
+	if err := s.q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM disks WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL)", disk, account).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {

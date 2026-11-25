@@ -101,7 +101,7 @@ type vmNames struct {
 	usage                  map[uuid.UUID]telemetry.VMNow
 }
 
-func (h *api) vmNames(r *http.Request, org uuid.UUID) (vmNames, error) {
+func (h *api) vmNames(r *http.Request, org, account uuid.UUID) (vmNames, error) {
 	ctx := r.Context()
 	n := vmNames{users: map[uuid.UUID]string{}, nodes: map[uuid.UUID]string{}, networks: map[uuid.UUID]string{}, nics: map[uuid.UUID][]store.VMNIC{}, disks: map[uuid.UUID]store.Disk{}}
 	members, err := h.store.Members(ctx, org)
@@ -134,7 +134,7 @@ func (h *api) vmNames(r *http.Request, org uuid.UUID) (vmNames, error) {
 	if n.vmDisks, err = h.store.OrgVMDisks(ctx, org); err != nil {
 		return n, err
 	}
-	ds, err := h.store.Disks(ctx, org)
+	ds, err := h.store.Disks(ctx, account)
 	if err != nil {
 		return n, err
 	}
@@ -180,7 +180,7 @@ func (h *api) vmJSON(r *http.Request, v store.VM, names vmNames) vmJSON {
 
 // writeVM renders a single VM; names are loaded per call since only list pages render many.
 func (h *api) writeVM(w http.ResponseWriter, r *http.Request, status int, v store.VM) {
-	names, err := h.vmNames(r, v.OrgID)
+	names, err := h.vmNames(r, v.OrgID, v.AccountID)
 	if err != nil {
 		serverError(w, "vm names", err)
 		return
@@ -238,7 +238,7 @@ func (h *api) listVMs(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "vms", err)
 		return
 	}
-	names, err := h.vmNames(r, acc.OrgID)
+	names, err := h.vmNames(r, acc.OrgID, acc.ID)
 	if err != nil {
 		serverError(w, "vm names", err)
 		return
@@ -633,7 +633,7 @@ func (h *api) setVMDisks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var denied uuid.UUID
+	var denied store.Disk
 	if !h.commit(w, r, func(tx *store.Store) error {
 		// The org lock serializes with SetVMDisks, so the attached set read here is the one it replaces.
 		if err := tx.LockOrg(r.Context(), v.OrgID); err != nil {
@@ -643,18 +643,16 @@ func (h *api) setVMDisks(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		p, _ := auth.PrincipalFrom(r.Context())
-		e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
 		for _, d := range body.Disks {
 			if slices.ContainsFunc(current, func(c store.VMDisk) bool { return c.DiskID == d.DiskID }) {
 				continue
 			}
-			disk, err := tx.Disk(r.Context(), v.OrgID, d.DiskID)
+			disk, err := tx.OrgDisk(r.Context(), v.OrgID, d.DiskID)
 			if err != nil {
 				return err
 			}
-			if !e.Allowed(sub, v.OrgID, authz.DiskObject(disk.ID), "disk:use") {
-				denied = disk.ID
+			if !h.can(r, v.AccountID, "compute:disk:use", diskID(disk), resourceContext(disk.Tags, disk.CreatedBy)) {
+				denied = disk
 				return errForbidden
 			}
 			if h.disks.Info(disk).State == "missing" {
@@ -669,7 +667,7 @@ func (h *api) setVMDisks(w http.ResponseWriter, r *http.Request) {
 		if !changed {
 			return nil
 		}
-		all, err := tx.Disks(r.Context(), v.OrgID)
+		all, err := tx.Disks(r.Context(), v.AccountID)
 		if err != nil {
 			return err
 		}
@@ -685,8 +683,8 @@ func (h *api) setVMDisks(w http.ResponseWriter, r *http.Request) {
 		ae.Details["disks"] = entries
 		return tx.Audit(r.Context(), ae)
 	}) {
-		if denied != uuid.Nil {
-			h.auditDenied(r, v.OrgID, authz.DiskObject(denied), "disk:use")
+		if denied.ID != uuid.Nil {
+			h.auditDenied(r, v.OrgID, diskID(denied).String(), "compute:disk:use")
 		}
 		return
 	}

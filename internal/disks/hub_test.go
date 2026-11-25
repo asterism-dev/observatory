@@ -50,13 +50,15 @@ type env struct {
 	org      uuid.UUID
 	user     uuid.UUID
 	node     uuid.UUID
+	account  uuid.UUID
 	notified []uuid.UUID
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	ctx := context.Background()
-	s := store.New(dbtest.New(t)).WithMasterKey(seal.Key(bytes.Repeat([]byte{1}, 32)))
+	pool := dbtest.New(t)
+	s := store.New(pool).WithMasterKey(seal.Key(bytes.Repeat([]byte{1}, 32)))
 	res, err := s.Login(ctx, store.Identity{Subject: "a", Email: "a@x.io", Name: "a"})
 	if err != nil {
 		t.Fatal(err)
@@ -73,13 +75,16 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e := &env{s: s, org: org.ID, user: res.User.ID, node: node.ID}
+	if err := pool.QueryRow(ctx, "SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'", org.ID).Scan(&e.account); err != nil {
+		t.Fatal(err)
+	}
 	e.h = New(s, "0123456789abcdef0123456789abcdef", func(org uuid.UUID) { e.notified = append(e.notified, org) })
 	return e
 }
 
 func (e *env) disk(t *testing.T, name string, size int, copyFrom *uuid.UUID) store.Disk {
 	t.Helper()
-	d, err := e.s.CreateDisk(context.Background(), store.Disk{OrgID: e.org, UserID: &e.user, Name: name, SizeGB: size, CopyFrom: copyFrom, CreatedBy: e.user})
+	d, err := e.s.CreateDisk(context.Background(), store.Disk{OrgID: e.org, AccountID: e.account, Name: name, SizeGB: size, CopyFrom: copyFrom, CreatedBy: e.user})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +93,7 @@ func (e *env) disk(t *testing.T, name string, size int, copyFrom *uuid.UUID) sto
 
 func (e *env) get(t *testing.T, id uuid.UUID) store.Disk {
 	t.Helper()
-	d, err := e.s.Disk(context.Background(), e.org, id)
+	d, err := e.s.Disk(context.Background(), e.account, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +169,7 @@ func TestGrowReadyBumpsVM(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.report(t, file(d, 10))
-	if _, err := e.s.GrowDisk(ctx, e.org, d.ID, 20, false); err != nil {
+	if _, err := e.s.GrowDisk(ctx, e.account, d.ID, 20, false); err != nil {
 		t.Fatal(err)
 	}
 	before, err := e.s.VM(ctx, e.org, vm.ID)
@@ -223,13 +228,13 @@ func TestGrowRestartsOnlyWithConsent(t *testing.T) {
 	if _, err := e.s.SetVMPower(ctx, e.org, vms[0].ID, proto.PowerStopped, proto.StopHard); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.GrowDisk(ctx, e.org, ds[0].ID, 20, false); err != nil {
+	if _, err := e.s.GrowDisk(ctx, e.account, ds[0].ID, 20, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.SetVMPower(ctx, e.org, vms[0].ID, proto.PowerRunning, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.GrowDisk(ctx, e.org, ds[1].ID, 20, true); err != nil {
+	if _, err := e.s.GrowDisk(ctx, e.account, ds[1].ID, 20, true); err != nil {
 		t.Fatal(err)
 	}
 	started, consent := gen(vms[0].ID), gen(vms[1].ID)
@@ -247,7 +252,7 @@ func TestDeletedDiskPurged(t *testing.T) {
 	e := newEnv(t)
 	d := e.disk(t, "data", 1, nil)
 	e.report(t, file(d, 1))
-	if err := e.s.DeleteDisk(ctx, e.org, d.ID); err != nil {
+	if err := e.s.DeleteDisk(ctx, e.account, d.ID); err != nil {
 		t.Fatal(err)
 	}
 	if st := e.state(t); !slices.Equal(st.Deleted, []string{d.ID.String()}) || stateDisk(st, d.ID) != nil {
@@ -262,7 +267,7 @@ func TestDeletedDiskPurged(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 	// A purged id can't be re-deleted: the row is gone, not only soft-deleted.
-	if err := e.s.DeleteDisk(ctx, e.org, d.ID); err != store.ErrNotFound {
+	if err := e.s.DeleteDisk(ctx, e.account, d.ID); err != store.ErrNotFound {
 		t.Fatal(err)
 	}
 }

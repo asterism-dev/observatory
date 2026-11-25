@@ -125,7 +125,7 @@ func (h *api) createSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 		disks := []string{}
 		for _, a := range attached {
-			d, err := tx.Disk(r.Context(), v.OrgID, a.DiskID)
+			d, err := tx.Disk(r.Context(), v.AccountID, a.DiskID)
 			if err != nil {
 				return err
 			}

@@ -103,7 +103,7 @@ func TestSetVMDisksAttach(t *testing.T) {
 	if err != nil || changed || again.Generation != got.Generation {
 		t.Fatalf("same list: changed %v, generation %d -> %d, %v", changed, got.Generation, again.Generation, err)
 	}
-	if d, _ := e.s.Disk(ctx, e.org.ID, d2.ID); d.Attachment == nil || d.Attachment.MountPath != "/data2" {
+	if d, _ := e.s.Disk(ctx, e.acc, d2.ID); d.Attachment == nil || d.Attachment.MountPath != "/data2" {
 		t.Fatalf("attachment: %+v", d.Attachment)
 	}
 }
@@ -142,7 +142,11 @@ func TestSetVMDisksRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreign := mustCreateDisk(t, e, store.Disk{OrgID: other.ID, UserID: &e.user, Name: "x", SizeGB: 1, CreatedBy: e.user})
+	var otherAcc uuid.UUID
+	if err := e.pool.QueryRow(ctx, "SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'", other.ID).Scan(&otherAcc); err != nil {
+		t.Fatal(err)
+	}
+	foreign := mustCreateDisk(t, e, store.Disk{OrgID: other.ID, AccountID: otherAcc, Name: "x", SizeGB: 1, CreatedBy: e.user})
 
 	for _, c := range []struct {
 		name string
@@ -150,7 +154,7 @@ func TestSetVMDisksRefusals(t *testing.T) {
 		disk uuid.UUID
 		want error
 	}{
-		{"team disk on user vm", vmA.ID, teamDisk.ID, store.ErrOwnerMismatch},
+		{"disk of another account", vmA.ID, teamDisk.ID, store.ErrOwnerMismatch},
 		{"attached to b", vmA.ID, onB.ID, store.ErrConflict},
 		{"releasing", vmA.ID, releasing.ID, store.ErrConflict},
 		{"running without flag", running.ID, free.ID, store.ErrRestartRequired},
@@ -251,14 +255,14 @@ func TestForceReleaseThenReattachNewKey(t *testing.T) {
 	if _, _, err := e.s.SetVMDisks(ctx, e.org.ID, vmA.ID, []store.VMDisk{{DiskID: d.ID, MountPath: "/data"}}, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.ForceRelease(ctx, e.org.ID, d.ID); !errors.Is(err, store.ErrConflict) {
+	if err := e.s.ForceRelease(ctx, e.acc, d.ID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("force release of attached disk: %v", err)
 	}
 	old := exportOf(t, e, d.ID)
 	if _, _, err := e.s.SetVMDisks(ctx, e.org.ID, vmA.ID, nil, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.ForceRelease(ctx, e.org.ID, d.ID); err != nil {
+	if err := e.s.ForceRelease(ctx, e.acc, d.ID); err != nil {
 		t.Fatal(err)
 	}
 	if x := exportOf(t, e, d.ID); x != nil {
@@ -272,7 +276,7 @@ func TestForceReleaseThenReattachNewKey(t *testing.T) {
 	if fresh == nil || fresh.port == old.port || string(fresh.sealed) == string(old.sealed) {
 		t.Fatalf("reattach: old %+v, new %+v", old, fresh)
 	}
-	if err := e.s.ForceRelease(ctx, e.org.ID, d.ID); !errors.Is(err, store.ErrConflict) {
+	if err := e.s.ForceRelease(ctx, e.acc, d.ID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("force release of non-releasing disk: %v", err)
 	}
 }

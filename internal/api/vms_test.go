@@ -29,10 +29,6 @@ func vmBody(name, node string) string {
 	return `{"name":"` + name + `","nodeId":"` + node + `","cpus":1,"memoryMB":512,"diskGB":10}`
 }
 
-func userOwner() string { return `{"kind":"user"}` }
-
-func teamOwner(team uuid.UUID) string { return `{"kind":"team","teamId":"` + team.String() + `"}` }
-
 type nodeRefTest struct {
 	ID, Name string
 	Online   bool
@@ -367,13 +363,11 @@ func (e *env) stopVM(tok string, org uuid.UUID, vm string) {
 
 func TestSetVMDisksAPI(t *testing.T) {
 	e := newEnv(t)
-	alice, tok := e.user("alice")
+	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	team := e.createTeam(tok, org, "core")
-	e.makeTeamAdmin(tok, org, team, alice)
-	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
-	td := e.createDisk(tok, org, diskBody("shared", teamOwner(team), 1))
+	d := e.createDisk(tok, e.orgAccount(org), diskBody("data", 1))
+	td := e.createDisk(tok, e.newAccount(org, "other"), diskBody("shared", 1))
 	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	e.stopVM(tok, org, v.ID)
 
@@ -389,8 +383,8 @@ func TestSetVMDisksAPI(t *testing.T) {
 	if rec := e.setVMDisks(tok, org, v.ID, false, d.ID); rec.Code != 200 || len(e.audit("vm:disks")) != 1 {
 		t.Fatalf("same list: %d", rec.Code)
 	}
-	if rec := e.setVMDisks(tok, org, v.ID, false, d.ID, td.ID); rec.Code != 409 {
-		t.Fatalf("team disk on user VM: %d", rec.Code)
+	if rec := e.setVMDisks(tok, org, v.ID, false, d.ID, td.ID); rec.Code != 403 {
+		t.Fatalf("disk of another account without share: %d", rec.Code)
 	}
 	if rec := e.send("PUT", vmsPath(e.orgAccount(org))+"/"+v.ID+"/disks", tok, `{"disks":[{"diskId":"`+d.ID+`","mountPath":"/etc"}]}`); rec.Code != 400 {
 		t.Fatalf("reserved path: %d", rec.Code)
@@ -414,7 +408,7 @@ func TestSetVMDisksMissingDisk(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
+	d := e.createDisk(tok, e.orgAccount(org), diskBody("data", 1))
 	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	e.markReady()
 	if err := e.disks.SetStatus(context.Background(), statusWithFiles()); err != nil {
@@ -438,11 +432,9 @@ func TestVMDisksAuthorizationDenied(t *testing.T) {
 	e.bindAccount(e.orgAccount(org), bob, "member")
 	e.bindAccount(e.orgAccount(org), carol, "viewer")
 	node := e.enrolledNode(ownerTok, org, "n1")
-	bobDisk := e.createDisk(bobTok, org, diskBody("data", userOwner(), 1))
+	bobDisk := e.createDisk(bobTok, e.orgAccount(org), diskBody("data", 1))
 	bobVM := e.createVM(bobTok, e.orgAccount(org), vmBody("bobvm", node))
-	adminVM := e.createVM(adminTok, e.orgAccount(org), vmBody("adminvm", node))
 	e.stopVM(bobTok, org, bobVM.ID)
-	e.stopVM(adminTok, org, adminVM.ID)
 
 	before := e.deniedRows("compute:vm:disks")
 	if rec := e.setVMDisks(carolTok, org, bobVM.ID, true); rec.Code != 403 || e.deniedRows("compute:vm:disks") != before+1 {
@@ -451,15 +443,11 @@ func TestVMDisksAuthorizationDenied(t *testing.T) {
 	if rec := e.setVMDisks(carolTok, org, uuid.NewString(), true); rec.Code != 404 {
 		t.Fatalf("unknown vm: %d", rec.Code)
 	}
-	before = e.deniedRows("disk:use")
-	if rec := e.setVMDisks(adminTok, org, adminVM.ID, true, bobDisk.ID); rec.Code != 403 || e.deniedRows("disk:use") != before+1 {
-		t.Fatalf("admin attaches member disk: %d", rec.Code)
-	}
-	if d := e.listDisks(bobTok, org)[0]; d.Attachment != nil {
-		t.Fatalf("attached despite denial: %+v", d)
-	}
 	if rec := e.setVMDisks(bobTok, org, bobVM.ID, false, bobDisk.ID); rec.Code != 200 {
-		t.Fatalf("owner attach: %d", rec.Code)
+		t.Fatalf("member attach: %d", rec.Code)
+	}
+	if d := e.listDisks(bobTok, e.orgAccount(org))[0]; d.Attachment == nil {
+		t.Fatalf("not attached: %+v", d)
 	}
 	if rec := e.setVMDisks(adminTok, org, bobVM.ID, false); rec.Code != 200 {
 		t.Fatalf("admin detach: %d", rec.Code)
@@ -474,7 +462,7 @@ func TestVMDiskErrorShown(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
+	d := e.createDisk(tok, e.orgAccount(org), diskBody("data", 1))
 	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	e.stopVM(tok, org, v.ID)
 	if rec := e.setVMDisks(tok, org, v.ID, false, d.ID); rec.Code != 200 {

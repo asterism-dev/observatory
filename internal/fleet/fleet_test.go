@@ -750,7 +750,7 @@ func certCN(t *testing.T, certPEM string) string {
 func (e *env) readyDisk(v store.VM, name string) store.Disk {
 	e.t.Helper()
 	ctx := context.Background()
-	d, err := e.s.CreateDisk(ctx, store.Disk{OrgID: v.OrgID, UserID: v.UserID, TeamID: v.TeamID, Name: name, SizeGB: 1, CreatedBy: e.owner})
+	d, err := e.s.CreateDisk(ctx, store.Disk{OrgID: v.OrgID, AccountID: v.AccountID, Name: name, SizeGB: 1, CreatedBy: e.owner})
 	if err != nil {
 		e.t.Fatal(err)
 	}
