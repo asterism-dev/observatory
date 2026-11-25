@@ -51,8 +51,12 @@ func ownedBy(v store.Integration, user uuid.UUID) store.Integration {
 	return v
 }
 
+// mustCreateIntegration creates v, in its org's default account when it names none.
 func mustCreateIntegration(t *testing.T, s *store.Store, v store.Integration, sec store.IntegrationSecret) store.Integration {
 	t.Helper()
+	if v.AccountID == uuid.Nil {
+		v.AccountID = defaultAccount(t, s, v.OrgID)
+	}
 	got, err := s.CreateIntegration(context.Background(), v, sec)
 	if err != nil {
 		t.Fatal(err)
@@ -63,12 +67,12 @@ func mustCreateIntegration(t *testing.T, s *store.Store, v store.Integration, se
 // mustIntegration finds id among org's integrations, whatever their account.
 func mustIntegration(t *testing.T, s *store.Store, org, id uuid.UUID) store.Integration {
 	t.Helper()
-	list, err := s.OrgIntegrations(context.Background(), org)
+	snap, err := s.AccountSnapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, v := range list {
-		if v.ID == id {
+	for _, acc := range snap.InOrg(org) {
+		if v, err := s.Integration(context.Background(), acc, id); err == nil {
 			return v
 		}
 	}
@@ -87,6 +91,19 @@ func vmIn(t *testing.T, s *store.Store, org store.Org, user uuid.UUID) store.VM 
 	}
 	acc, _ := snap.Default(org.ID)
 	return store.VM{OrgID: org.ID, AccountID: acc, CreatedBy: user}
+}
+
+func defaultAccount(t *testing.T, s *store.Store, org uuid.UUID) uuid.UUID {
+	t.Helper()
+	snap, err := s.AccountSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, ok := snap.Default(org)
+	if !ok {
+		t.Fatalf("org %s has no default account", org)
+	}
+	return acc
 }
 
 func resolveIntegrations(t *testing.T, s *store.Store, vm store.VM, may func(store.Integration) bool) map[integrations.Kind]store.ResolvedIntegration {
@@ -326,24 +343,37 @@ func TestResolveIntegrationsOwnerFirst(t *testing.T) {
 	}
 }
 
-func TestRemoveMemberDeletesOwnedIntegrations(t *testing.T) {
+// Former private items are account resources now; their former owner leaving must not delete them.
+func TestRemoveMemberKeepsAccountResources(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
 	member := login(t, s, "integ-member").User.ID
 	execSQL(t, pool, `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')`, org.ID, member)
+	acc := vmIn(t, s, org, uid).AccountID
+	env := mustCreateEnv(t, s, store.EnvVar{OrgID: org.ID, AccountID: acc, Kind: store.EnvSecret, Name: "MIGRATED", CreatedBy: member}, "v")
+	execSQL(t, pool, "UPDATE env_vars SET scope = 'user', user_id = $1 WHERE id = $2", member, env.ID)
 	owned := mustCreateIntegration(t, s, ownedBy(integ(org, member, integrations.Claude, integrations.SourceSetupToken), member), store.IntegrationSecret{Token: dummyAccess})
-	keep := []store.Integration{
-		mustCreateIntegration(t, s, integ(org, member, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH}),
-		mustCreateIntegration(t, s, ownedBy(integ(org, uid, integrations.Claude, integrations.SourceSetupToken), uid), store.IntegrationSecret{Token: dummyAccess}),
-	}
+	legacy := mustCreateIntegration(t, s, integ(org, member, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH})
+	execSQL(t, pool, "UPDATE integrations SET scope = 'user', user_id = $1 WHERE id = $2", member, legacy.ID)
 	if err := s.RemoveMember(ctx, org.ID, member); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Integration(ctx, owned.AccountID, owned.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("owned: %v", err)
+	if _, err := s.EnvVar(ctx, acc, env.ID); err != nil {
+		t.Fatalf("migrated env: %v", err)
 	}
-	for _, k := range keep {
+	for _, k := range []store.Integration{owned, legacy} {
 		mustIntegration(t, s, org.ID, k.ID)
+	}
+}
+
+func TestCreateNeedsAccount(t *testing.T) {
+	ctx := context.Background()
+	s, _, uid, org, _ := newIntegrationStore(t)
+	if _, err := s.CreateEnvVar(ctx, store.EnvVar{OrgID: org.ID, Kind: store.EnvSecret, Name: "A", CreatedBy: uid}, "v"); err == nil {
+		t.Fatal("env without account created")
+	}
+	if _, err := s.CreateIntegration(ctx, integ(org, uid, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH}); err == nil {
+		t.Fatal("integration without account created")
 	}
 }
 

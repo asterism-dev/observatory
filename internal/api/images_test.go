@@ -334,10 +334,13 @@ func TestRefsScopeRule(t *testing.T) {
 		{aliceTok, orgImg, `[{"kind":"integration","scope":"org","name":"github"}]`, 422},
 		{aliceTok, orgImg, `[` + ref("ORG_TOKEN", "org", team) + `]`, 200},
 		{bobTok, teamImg, `[` + ref("OTHER_TOKEN", "team", other) + `]`, 422},
-		{bobTok, teamImg, `[` + ref("TEAM_TOKEN", "team", team) + `,` + ref("ORG_TOKEN", "org", team) + `]`, 200},
+		{bobTok, teamImg, `[` + ref("TEAM_TOKEN", "team", team) + `]`, 200},
+		// The org variable lives in the default account; a team image sees only its team's account.
+		{bobTok, teamImg, `[` + ref("ORG_TOKEN", "org", team) + `]`, 422},
 		{bobTok, teamImg, `[` + ref("SHARED", "team", team) + `,` + ref("SHARED", "org", team) + `]`, 422},
 		{bobTok, privImg, `[` + ref("OTHER_TOKEN", "team", other) + `]`, 403},
-		{bobTok, privImg, `[` + ref("TEAM_TOKEN", "team", team) + `]`, 200},
+		// A private image lives in the default account and no longer reaches the team's.
+		{bobTok, privImg, `[` + ref("TEAM_TOKEN", "team", team) + `]`, 422},
 	} {
 		if rec := e.putRecipe(c.tok, org, c.img, ctx, c.refs); rec.Code != c.want {
 			t.Fatalf("%s: %d %s", c.refs, rec.Code, rec.Body.String())
@@ -631,7 +634,8 @@ func TestImageDefaultsIntegrity(t *testing.T) {
 	}
 }
 
-func TestRemoveMemberDeletesPrivateImages(t *testing.T) {
+// A former private image is an account resource; its creator leaving keeps it and its manifests.
+func TestRemoveMemberKeepsPrivateImages(t *testing.T) {
 	e := newEnv(t)
 	m := e.withManifests()
 	_, aliceTok := e.user("alice")
@@ -646,11 +650,11 @@ func TestRemoveMemberDeletesPrivateImages(t *testing.T) {
 	if rec := e.do("DELETE", "/api/orgs/"+org.String()+"/members/"+bob.ID.String(), aliceTok); rec.Code != 204 {
 		t.Fatalf("remove: %d %s", rec.Code, rec.Body.String())
 	}
-	if _, err := e.store.Image(context.Background(), org, id); err != store.ErrNotFound {
-		t.Fatalf("private image kept: %v", err)
+	if _, err := e.store.Image(context.Background(), org, id); err != nil {
+		t.Fatalf("image deleted with its creator: %v", err)
 	}
-	if len(m.deleted) != 1 || m.deleted[0] != "i/"+id.String()+"@"+d {
-		t.Fatalf("manifests: %v", m.deleted)
+	if len(m.deleted) != 0 {
+		t.Fatalf("manifests %v deleted, %s kept", m.deleted, d)
 	}
 }
 

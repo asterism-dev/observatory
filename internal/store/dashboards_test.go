@@ -86,8 +86,9 @@ func TestDashboards(t *testing.T) {
 	if err := s.RemoveMember(ctx, org.ID, b); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Dashboard(ctx, org.ID, private.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("private dashboard survives member removal: %v", err)
+	// A former private dashboard is an account resource; its creator leaving keeps it.
+	if _, err := s.Dashboard(ctx, org.ID, private.ID); err != nil {
+		t.Fatalf("dashboard deleted with its creator: %v", err)
 	}
 	if _, err := s.CreateDashboard(ctx, store.Dashboard{OrgID: org.ID, Scope: store.EnvScopeUser, OwnerID: &b, Name: "x", CreatedBy: b}); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("private dashboard for non-member: %v", err)
