@@ -6,7 +6,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -27,24 +26,24 @@ func TestVMExpiryDeletesExpired(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	old := e.createVM(tok, org, vmBody("old", userOwner(), node))
-	e.createVM(tok, org, withDeleteAfter(vmBody("later", userOwner(), node), "1h"))
-	e.createVM(tok, org, vmBody("never", userOwner(), node))
+	old := e.createVM(tok, e.orgAccount(org), vmBody("old", node))
+	e.createVM(tok, e.orgAccount(org), withDeleteAfter(vmBody("later", node), "1h"))
+	e.createVM(tok, e.orgAccount(org), vmBody("never", node))
 	e.expireVM(old.ID)
 
 	f := &fakeExpiryFleet{}
 	if err := NewVMExpiry(e.store, e.z, f).Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if l := e.listVMs(tok, org); len(l.VMs) != 2 {
+	if l := e.listVMs(tok, e.orgAccount(org)); len(l.VMs) != 2 {
 		t.Fatalf("left: %+v", l.VMs)
 	}
-	h := e.history(tok, org.String())
+	h := e.history(tok, e.orgAccount(org))
 	if len(h.VMs) != 1 || h.VMs[0].ID != old.ID || h.VMs[0].Reason != "expired" || h.VMs[0].DeletedBy != nil {
 		t.Fatalf("history: %+v", h)
 	}
 	es := e.audit("vm:delete")
-	if len(es) != 1 || es[0].ActorKind != store.ActorSystem || es[0].Details["reason"] != "expired" || es[0].Resource != authz.VMObject(uuid.MustParse(old.ID)) {
+	if len(es) != 1 || es[0].ActorKind != store.ActorSystem || es[0].Details["reason"] != "expired" || es[0].Resource != "obs:compute:"+e.orgAccount(org).String()+":vm/"+old.ID {
 		t.Fatalf("audit: %+v", es)
 	}
 	if len(f.notified) != 1 || f.notified[0] != org {
@@ -57,9 +56,9 @@ func TestVMExpirySkipsForkPending(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	src := e.createVM(tok, org, vmBody("src", userOwner(), node))
-	other := e.createVM(tok, org, vmBody("other", userOwner(), node))
-	fork := e.createVM(tok, org, vmBody("fork", userOwner(), node))
+	src := e.createVM(tok, e.orgAccount(org), vmBody("src", node))
+	other := e.createVM(tok, e.orgAccount(org), vmBody("other", node))
+	fork := e.createVM(tok, e.orgAccount(org), vmBody("fork", node))
 	ctx := context.Background()
 	if _, err := e.pool.Exec(ctx, "UPDATE vms SET fork_source_vm = $1 WHERE id = $2", src.ID, fork.ID); err != nil {
 		t.Fatal(err)
@@ -71,7 +70,7 @@ func TestVMExpirySkipsForkPending(t *testing.T) {
 	if err := x.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if h := e.history(tok, org.String()); len(h.VMs) != 1 || h.VMs[0].ID != other.ID {
+	if h := e.history(tok, e.orgAccount(org)); len(h.VMs) != 1 || h.VMs[0].ID != other.ID {
 		t.Fatalf("after first tick: %+v", h)
 	}
 	if _, err := e.pool.Exec(ctx, "UPDATE vms SET provisioned = true WHERE id = $1", fork.ID); err != nil {
@@ -80,7 +79,7 @@ func TestVMExpirySkipsForkPending(t *testing.T) {
 	if err := x.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if h := e.history(tok, org.String()); len(h.VMs) != 2 {
+	if h := e.history(tok, e.orgAccount(org)); len(h.VMs) != 2 {
 		t.Fatalf("after fork provisioned: %+v", h)
 	}
 }
@@ -89,7 +88,7 @@ func TestVMExpiryKeepsVMClearedAfterListing(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	v := e.createVM(tok, org, vmBody("a", userOwner(), e.enrolledNode(tok, org, "n1")))
+	v := e.createVM(tok, e.orgAccount(org), vmBody("a", e.enrolledNode(tok, org, "n1")))
 	e.expireVM(v.ID)
 	ctx := context.Background()
 	x := NewVMExpiry(e.store, e.z, &fakeExpiryFleet{})
@@ -97,13 +96,13 @@ func TestVMExpiryKeepsVMClearedAfterListing(t *testing.T) {
 	if err != nil || len(listed) != 1 {
 		t.Fatalf("listed: %+v %v", listed, err)
 	}
-	if rec := e.send("PUT", vmsPath(org)+"/"+v.ID+"/delete-after", tok, `{"deleteAfter":null}`); rec.Code != 200 {
+	if rec := e.send("PUT", vmsPath(e.orgAccount(org))+"/"+v.ID+"/delete-after", tok, `{"deleteAfter":null}`); rec.Code != 200 {
 		t.Fatalf("clear: %d", rec.Code)
 	}
 	if deleted := x.expire(ctx, listed[0]); deleted {
 		t.Fatal("deleted a VM whose expiry was cleared")
 	}
-	if l := e.listVMs(tok, org); len(l.VMs) != 1 {
+	if l := e.listVMs(tok, e.orgAccount(org)); len(l.VMs) != 1 {
 		t.Fatalf("left: %+v", l.VMs)
 	}
 }

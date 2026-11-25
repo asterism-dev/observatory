@@ -75,7 +75,7 @@ func (x *VMExpiry) expire(ctx context.Context, v store.VM) bool {
 			return err
 		}
 		return tx.Audit(ctx, store.AuditEntry{ActorKind: store.ActorSystem, OrgID: &v.OrgID, Action: store.ActionVMDelete,
-			Resource: authz.VMObject(v.ID), Result: store.ResultAllowed, Details: map[string]any{"name": v.Name, "reason": store.DeleteReasonExpired}})
+			Resource: vmID(v).String(), Result: store.ResultAllowed, Details: map[string]any{"name": v.Name, "reason": store.DeleteReasonExpired}})
 	})
 	if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
 		return false

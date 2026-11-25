@@ -113,7 +113,7 @@ func TestCreateSnapshotLimits(t *testing.T) {
 
 	e2 := newDiskEnv(t)
 	a, b := mustStoppedVM(t, e2, "a", nil), mustStoppedVM(t, e2, "b", nil)
-	if err := e2.s.SetLimits(ctx, e2.org.ID, "user:"+e2.user.String(), store.Limits{SnapshotCount: ip(2)}); err != nil {
+	if err := e2.s.SetLimits(ctx, e2.org.ID, "account:"+e2.acc.String(), store.Limits{SnapshotCount: ip(2)}); err != nil {
 		t.Fatal(err)
 	}
 	first := mustSnapshot(t, e2, a.ID, "one", false)
@@ -122,7 +122,7 @@ func TestCreateSnapshotLimits(t *testing.T) {
 	}
 	mustSnapshot(t, e2, b.ID, "two", false)
 	if _, err := e2.s.CreateSnapshot(ctx, e2.org.ID, b.ID, "three", false, e2.user); !errors.Is(err, store.ErrLimitExceeded) {
-		t.Fatalf("user limit: %v", err)
+		t.Fatalf("account limit: %v", err)
 	}
 	if err := e2.s.DeleteSnapshot(ctx, e2.org.ID, a.ID, first.ID); err != nil {
 		t.Fatal(err)
@@ -471,7 +471,7 @@ func TestForkVM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.UserID == nil || *f.UserID != e.user || f.NodeID != vm.NodeID || f.CPUs != vm.CPUs || f.MemoryMB != vm.MemoryMB || f.DiskGB != vm.DiskGB ||
+	if f.AccountID != vm.AccountID || f.UserID != nil || f.TeamID != nil || f.CreatedBy != e.user || f.NodeID != vm.NodeID || f.CPUs != vm.CPUs || f.MemoryMB != vm.MemoryMB || f.DiskGB != vm.DiskGB ||
 		!f.MgmtIP.IsValid() || f.MgmtIP == vm.MgmtIP || f.Name != "f" {
 		t.Fatalf("fork: %+v (source %+v)", f, vm)
 	}
@@ -513,7 +513,7 @@ func TestForkVM(t *testing.T) {
 		t.Fatalf("shape: %v", err)
 	}
 
-	if err := e.s.SetLimits(ctx, e.org.ID, "user:"+e.user.String(), store.Limits{VMCount: ip(2)}); err != nil {
+	if err := e.s.SetLimits(ctx, e.org.ID, "account:"+e.acc.String(), store.Limits{VMCount: ip(2)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.ForkVM(ctx, e.org.ID, snap, "g", false, e.user); !errors.Is(err, store.ErrLimitExceeded) {
@@ -533,17 +533,17 @@ func TestLimitsSnapshotCountRoundTrip(t *testing.T) {
 	if err := e.s.SetLimits(ctx, e.org.ID, "org", store.Limits{SnapshotCount: ip(5)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.SetLimits(ctx, e.org.ID, "user:"+e.user.String(), store.Limits{SnapshotCount: ip(6)}); !errors.Is(err, store.ErrLimitExceedsOrg) {
-		t.Fatalf("user above org: %v", err)
+	if err := e.s.SetLimits(ctx, e.org.ID, "account:"+e.acc.String(), store.Limits{SnapshotCount: ip(6)}); !errors.Is(err, store.ErrLimitExceedsOrg) {
+		t.Fatalf("account above org: %v", err)
 	}
-	if err := e.s.SetLimits(ctx, e.org.ID, "user:"+e.user.String(), store.Limits{SnapshotCount: ip(3)}); err != nil {
+	if err := e.s.SetLimits(ctx, e.org.ID, "account:"+e.acc.String(), store.Limits{SnapshotCount: ip(3)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.s.SetLimits(ctx, e.org.ID, "org", store.Limits{SnapshotCount: ip(2)}); !errors.Is(err, store.ErrLimitExceedsOrg) {
-		t.Fatalf("org below user: %v", err)
+		t.Fatalf("org below account: %v", err)
 	}
 	ls, err := e.s.Limits(ctx, e.org.ID)
-	if err != nil || *ls["org"].SnapshotCount != 5 || *ls["user:"+e.user.String()].SnapshotCount != 3 || ls["org"].VCPU != nil {
+	if err != nil || *ls["org"].SnapshotCount != 5 || *ls["account:"+e.acc.String()].SnapshotCount != 3 || ls["org"].VCPU != nil {
 		t.Fatalf("limits: %+v %v", ls, err)
 	}
 }

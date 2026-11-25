@@ -1,13 +1,16 @@
 package api
 
 import (
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -29,8 +32,8 @@ func (h *api) accountFromPath(w http.ResponseWriter, r *http.Request) (store.Acc
 	return store.Account{}, false
 }
 
-// authorize checks action on id for the caller acting in acting; it sets the request keys and audits and 403s a denial.
-func (h *api) authorize(w http.ResponseWriter, r *http.Request, acting uuid.UUID, action string, id policy.ID, ctx policy.Context) bool {
+// can checks action on id for the caller acting in acting with the request keys set, without auditing.
+func (h *api) can(r *http.Request, acting uuid.UUID, action string, id policy.ID, ctx policy.Context) bool {
 	p, _ := auth.PrincipalFrom(r.Context())
 	ctx = maps.Clone(ctx)
 	if ctx == nil {
@@ -41,7 +44,12 @@ func (h *api) authorize(w http.ResponseWriter, r *http.Request, acting uuid.UUID
 	// The hub trusts no forwarding headers (see auth.RequestMeta), so only a direct TLS connection counts.
 	ctx["obs:SecureTransport"] = []string{strconv.FormatBool(r.TLS != nil)}
 	ctx["obs:CurrentTime"] = []string{h.now().UTC().Format(time.RFC3339)}
-	if h.iam.Can(p.User.ID, acting, action, id, ctx).Allowed {
+	return h.iam.Can(p.User.ID, acting, action, id, ctx).Allowed
+}
+
+// authorize is can that audits and 403s a denial.
+func (h *api) authorize(w http.ResponseWriter, r *http.Request, acting uuid.UUID, action string, id policy.ID, ctx policy.Context) bool {
+	if h.can(r, acting, action, id, ctx) {
 		return true
 	}
 	var org *uuid.UUID
@@ -53,6 +61,47 @@ func (h *api) authorize(w http.ResponseWriter, r *http.Request, acting uuid.UUID
 	}
 	writeError(w, http.StatusForbidden, "forbidden")
 	return false
+}
+
+const maxTags = 50
+
+var tagKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9_.:/=+@-]{1,128}$`)
+
+func validateTags(tags map[string]string) error {
+	if len(tags) > maxTags {
+		return fmt.Errorf("at most %d tags", maxTags)
+	}
+	for k, v := range tags {
+		if !tagKeyPattern.MatchString(k) || strings.HasPrefix(k, "obs:") {
+			return fmt.Errorf("invalid tag key %q", k)
+		}
+		if utf8.RuneCountInString(v) > 256 {
+			return fmt.Errorf("tag %q: value longer than 256 characters", k)
+		}
+	}
+	return nil
+}
+
+// resourceContext holds the condition keys of an existing resource.
+func resourceContext(tags map[string]string, createdBy uuid.UUID) policy.Context {
+	ctx := policy.Context{"obs:CreatedBy": {createdBy.String()}}
+	for k, v := range tags {
+		ctx["obs:ResourceTag/"+k] = []string{v}
+	}
+	return ctx
+}
+
+// requestTagContext holds the condition keys of the tags a request sets, added to ctx.
+func requestTagContext(ctx policy.Context, tags map[string]string) policy.Context {
+	ctx = maps.Clone(ctx)
+	if ctx == nil {
+		ctx = policy.Context{}
+	}
+	ctx["obs:TagKeys"] = slices.Sorted(maps.Keys(tags))
+	for k, v := range tags {
+		ctx["obs:RequestTag/"+k] = []string{v}
+	}
+	return ctx
 }
 
 type meAccountJSON struct {

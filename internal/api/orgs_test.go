@@ -42,6 +42,7 @@ func (e *env) addMember(org uuid.UUID, u store.User, role store.Role) {
 	e.t.Helper()
 	e.exec(`INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, $3)`, org, u.ID, role)
 	e.reload()
+	e.reloadIAM()
 }
 
 func (e *env) personalOrg(u store.User) uuid.UUID {

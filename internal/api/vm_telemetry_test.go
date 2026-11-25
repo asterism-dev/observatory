@@ -13,7 +13,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/telemetry"
@@ -21,14 +20,14 @@ import (
 
 type vmTelemetryEnv struct {
 	*env
-	org                          uuid.UUID
+	org, acc                     uuid.UUID
 	vm                           string
 	ownerTok, adminTok, otherTok string
 	other                        store.User
 	lastLogForm                  url.Values
 }
 
-// newVMTelemetryEnv: bob (member) owns the VM, alice owns the org, carol is another member.
+// newVMTelemetryEnv: bob (account member) created the VM, alice owns the org, carol is an account viewer.
 func newVMTelemetryEnv(t *testing.T) *vmTelemetryEnv {
 	t.Helper()
 	te := &vmTelemetryEnv{env: newEnv(t)}
@@ -66,12 +65,15 @@ func newVMTelemetryEnv(t *testing.T) *vmTelemetryEnv {
 	te.org = te.createOrg(te.adminTok, "Acme")
 	te.addMember(te.org, bob, store.RoleMember)
 	te.addMember(te.org, carol, store.RoleMember)
+	te.acc = te.orgAccount(te.org)
+	te.bindAccount(te.acc, bob, "member")
+	te.bindAccount(te.acc, carol, "viewer")
 	node := te.enrolledNode(te.adminTok, te.org, "n1")
-	te.vm = te.createVM(bobTok, te.org, vmBody("a", userOwner(), node)).ID
+	te.vm = te.createVM(bobTok, te.acc, vmBody("a", node)).ID
 	return te
 }
 
-func (te *vmTelemetryEnv) path(suffix string) string { return vmsPath(te.org) + "/" + te.vm + suffix }
+func (te *vmTelemetryEnv) path(suffix string) string { return vmsPath(te.acc) + "/" + te.vm + suffix }
 
 func TestVMUsageForbidden(t *testing.T) {
 	te := newVMTelemetryEnv(t)
@@ -180,7 +182,7 @@ type vmUsageTest struct {
 func TestVMJSONUsageFromStore(t *testing.T) {
 	te := newVMTelemetryEnv(t)
 	var list struct{ VMs []vmUsageTest }
-	decode(t, te.do("GET", vmsPath(te.org), te.ownerTok), &list)
+	decode(t, te.do("GET", vmsPath(te.acc), te.ownerTok), &list)
 	var one vmUsageTest
 	decode(t, te.do("GET", te.path(""), te.ownerTok), &one)
 	for _, v := range []vmUsageTest{list.VMs[0], one} {
@@ -190,10 +192,8 @@ func TestVMJSONUsageFromStore(t *testing.T) {
 		}
 	}
 
-	// A custom role can grant vm:read without vm:metrics.
-	reader := te.createRole(te.adminTok, te.org, `{"name":"vm reader","rules":[{"effect":"allow","object":"org/vms/*","action":"vm:read"}]}`)
-	te.bind(te.adminTok, te.org, authz.UserSubject(te.other.ID), reader)
-	rec := te.do("GET", vmsPath(te.org), te.otherTok)
+	// Viewers read VMs without compute:vm:metrics.
+	rec := te.do("GET", vmsPath(te.acc), te.otherTok)
 	list.VMs = nil
 	decode(t, rec, &list)
 	if len(list.VMs) != 1 || list.VMs[0].CanTelemetry || list.VMs[0].Usage != nil || strings.Contains(rec.Body.String(), `"usage"`) {
@@ -234,8 +234,8 @@ func TestVMProcessesAPI(t *testing.T) {
 	te := newVMTelemetryEnv(t)
 	alice, _ := te.user("alice")
 	n, ctrl := te.onlineNodeConn(alice, te.org, "n2", "v1", nil)
-	vm := te.createVM(te.ownerTok, te.org, vmBody("b", userOwner(), n.ID.String()))
-	path := vmsPath(te.org) + "/" + vm.ID + "/processes"
+	vm := te.createVM(te.ownerTok, te.acc, vmBody("b", n.ID.String()))
+	path := vmsPath(te.acc) + "/" + vm.ID + "/processes"
 	if rec := te.do("GET", path, te.ownerTok); rec.Code != 409 {
 		t.Fatalf("not running: %d %s", rec.Code, rec.Body.String())
 	}
@@ -294,8 +294,8 @@ func TestBuilderVMJSONNoTelemetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := te.store.CreateVM(ctx, store.VM{OrgID: te.org, NodeID: v.NodeID, UserID: v.UserID, Name: "builder", Kind: store.VMKindBuilder,
-		CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: *v.UserID}); err != nil {
+	if _, err := te.store.CreateVM(ctx, store.VM{OrgID: te.org, NodeID: v.NodeID, UserID: &v.CreatedBy, Name: "builder", Kind: store.VMKindBuilder,
+		CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: v.CreatedBy}); err != nil {
 		t.Fatal(err)
 	}
 	var list struct{ VMs []vmUsageTest }

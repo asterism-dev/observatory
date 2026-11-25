@@ -350,6 +350,10 @@ func (s *Store) ResolveEnv(ctx context.Context, e *authz.Enforcer, org uuid.UUID
 
 // ResolveVMEnv is ResolveEnv plus the host-bound winners (sorted by name) with their real values.
 func (s *Store) ResolveVMEnv(ctx context.Context, e *authz.Enforcer, org uuid.UUID, owner string) (env map[string]string, bound []proto.HostBoundSecret, err error) {
+	// VMs created in an account have no old-model owner; their env comes with the account model.
+	if owner == "" {
+		return map[string]string{}, nil, nil
+	}
 	scope, idStr, ok := strings.Cut(owner, ":")
 	id, idErr := uuid.Parse(idStr)
 	if !ok || idErr != nil || (scope != "user" && scope != "team") {

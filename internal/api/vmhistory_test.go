@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -15,15 +17,14 @@ type deleteAtTest struct {
 type historyTest struct {
 	VMs []struct {
 		ID, Name, Reason string
-		Owner            struct{ Kind, ID, Name string }
 		CreatedBy        struct{ ID, Name string }
 		DeletedBy        *struct{ ID, Name string }
 	}
 }
 
-func (e *env) history(tok, org string) historyTest {
+func (e *env) history(tok string, acc uuid.UUID) historyTest {
 	e.t.Helper()
-	rec := e.do("GET", "/api/orgs/"+org+"/vms/history", tok)
+	rec := e.do("GET", vmsPath(acc)+"/history", tok)
 	if rec.Code != 200 {
 		e.t.Fatalf("history: %d %s", rec.Code, rec.Body.String())
 	}
@@ -41,7 +42,7 @@ func TestVMCreateDeleteAfter(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	rec := e.send("POST", vmsPath(org), tok, withDeleteAfter(vmBody("a", userOwner(), node), "2h"))
+	rec := e.send("POST", vmsPath(e.orgAccount(org)), tok, withDeleteAfter(vmBody("a", node), "2h"))
 	if rec.Code != 201 {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
 	}
@@ -51,11 +52,11 @@ func TestVMCreateDeleteAfter(t *testing.T) {
 		t.Fatalf("deleteAt: %+v", got)
 	}
 	for _, bad := range []string{"4m", "2w", ""} {
-		if rec := e.send("POST", vmsPath(org), tok, withDeleteAfter(vmBody("b", userOwner(), node), bad)); rec.Code != 400 {
+		if rec := e.send("POST", vmsPath(e.orgAccount(org)), tok, withDeleteAfter(vmBody("b", node), bad)); rec.Code != 400 {
 			t.Fatalf("%s: %d", bad, rec.Code)
 		}
 	}
-	if l := e.listVMs(tok, org); len(l.VMs) != 1 {
+	if l := e.listVMs(tok, e.orgAccount(org)); len(l.VMs) != 1 {
 		t.Fatalf("invalid deleteAfter created a VM: %+v", l.VMs)
 	}
 }
@@ -64,8 +65,8 @@ func TestSetDeleteAfter(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	v := e.createVM(tok, org, vmBody("a", userOwner(), e.enrolledNode(tok, org, "n1")))
-	path := vmsPath(org) + "/" + v.ID + "/delete-after"
+	v := e.createVM(tok, e.orgAccount(org), vmBody("a", e.enrolledNode(tok, org, "n1")))
+	path := vmsPath(e.orgAccount(org)) + "/" + v.ID + "/delete-after"
 	rec := e.send("PUT", path, tok, `{"deleteAfter":"1d"}`)
 	var got deleteAtTest
 	if decode(t, rec, &got); rec.Code != 200 || got.DeleteAt == nil {
@@ -90,20 +91,18 @@ func TestSetDeleteAfterPermission(t *testing.T) {
 	bob, bobTok := e.user("bob")
 	carol, carolTok := e.user("carol")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
 	e.addMember(org, carol, store.RoleMember)
-	team := e.createTeam(ownerTok, org, "core")
-	if rec := e.send("PUT", teamMemberPath(org, team, bob), ownerTok, `{"admin":false}`); rec.Code != 204 {
-		t.Fatal(rec.Code)
-	}
-	e.makeTeamAdmin(ownerTok, org, team, carol)
-	v := e.createVM(carolTok, org, vmBody("t1", teamOwner(team), e.enrolledNode(ownerTok, org, "n1")))
-	path := vmsPath(org) + "/" + v.ID + "/delete-after"
+	e.bindRule(org, acc, bob, "allow", "compute:vm:read", "compute:vm:power")
+	e.bindAccount(acc, carol, "member")
+	v := e.createVM(carolTok, acc, vmBody("t1", e.enrolledNode(ownerTok, org, "n1")))
+	path := vmsPath(acc) + "/" + v.ID + "/delete-after"
 	if rec := e.send("PUT", path, bobTok, `{"deleteAfter":null}`); rec.Code != 403 {
-		t.Fatalf("member without vm:delete: %d", rec.Code)
+		t.Fatalf("without compute:vm:delete: %d", rec.Code)
 	}
 	if rec := e.send("PUT", path, carolTok, `{"deleteAfter":"1h"}`); rec.Code != 200 {
-		t.Fatalf("team admin: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("member: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -117,17 +116,21 @@ func TestVMHistory(t *testing.T) {
 	for _, u := range []store.User{bob, carol, dave} {
 		e.addMember(org, u, store.RoleMember)
 	}
-	team := e.createTeam(aliceTok, org, "core")
-	if rec := e.send("PUT", teamMemberPath(org, team, bob), aliceTok, `{"admin":false}`); rec.Code != 204 {
-		t.Fatal(rec.Code)
-	}
-	e.makeTeamAdmin(aliceTok, org, team, carol)
-	node := e.enrolledNode(aliceTok, org, "n1")
-	mine := e.createVM(bobTok, org, vmBody("bobs", userOwner(), node))
-	teamVM := e.createVM(carolTok, org, vmBody("teams", teamOwner(team), node))
-	e.createVM(bobTok, org, vmBody("live", userOwner(), node))
-	for _, d := range []struct{ tok, id string }{{bobTok, mine.ID}, {carolTok, teamVM.ID}} {
-		if rec := e.do("DELETE", vmsPath(org)+"/"+d.id, d.tok); rec.Code != 204 {
+	acc, core := e.orgAccount(org), e.newAccount(org, "core")
+	e.bindAccount(acc, bob, "member")
+	e.bindAccount(core, carol, "member")
+	e.bindAccount(acc, dave, "member")
+	e.bindRule(org, acc, dave, "deny", "compute:vm:read")
+	node, coreNode := e.enrolledNode(aliceTok, org, "n1"), e.enrolledNode(aliceTok, org, "n2")
+	e.moveNode(coreNode, core)
+	mine := e.createVM(bobTok, acc, vmBody("bobs", node))
+	coreVM := e.createVM(carolTok, core, vmBody("cores", coreNode))
+	e.createVM(bobTok, acc, vmBody("live", node))
+	for _, d := range []struct {
+		tok, id string
+		acc     uuid.UUID
+	}{{bobTok, mine.ID, acc}, {carolTok, coreVM.ID, core}} {
+		if rec := e.do("DELETE", vmsPath(d.acc)+"/"+d.id, d.tok); rec.Code != 204 {
 			t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
 		}
 	}
@@ -138,27 +141,28 @@ func TestVMHistory(t *testing.T) {
 		}
 		return m
 	}
-	bh := e.history(bobTok, org.String())
-	if n := names(bh); len(n) != 2 || !n["bobs"] || !n["teams"] {
-		t.Fatalf("bob (owner + plain team member): %+v", bh)
+	bh := e.history(bobTok, acc)
+	if n := names(bh); len(n) != 1 || !n["bobs"] {
+		t.Fatalf("bob: %+v", bh)
 	}
-	for _, v := range bh.VMs {
-		if v.Name == "bobs" && (v.Reason != "user" || v.DeletedBy == nil || v.DeletedBy.ID != bob.ID.String() || v.Owner.Kind != "user") {
-			t.Fatalf("bobs row: %+v", v)
-		}
+	if v := bh.VMs[0]; v.Reason != "user" || v.DeletedBy == nil || v.DeletedBy.ID != bob.ID.String() || v.CreatedBy.Name != "bob" {
+		t.Fatalf("bobs row: %+v", v)
 	}
-	if n := names(e.history(daveTok, org.String())); len(n) != 0 {
-		t.Fatalf("unrelated member sees: %+v", n)
+	if rec := e.do("GET", vmsPath(core)+"/history", bobTok); rec.Code != 404 {
+		t.Fatalf("bob in core: %d", rec.Code)
 	}
-	if n := names(e.history(aliceTok, org.String())); len(n) != 2 {
+	if n := names(e.history(daveTok, acc)); len(n) != 0 {
+		t.Fatalf("denied member sees: %+v", n)
+	}
+	if n := names(e.history(aliceTok, core)); len(n) != 1 || !n["cores"] {
 		t.Fatalf("org admin sees: %+v", n)
 	}
 
 	if rec := e.do("DELETE", "/api/orgs/"+org.String()+"/members/"+carol.ID.String(), aliceTok); rec.Code != 204 {
 		t.Fatalf("remove carol: %d %s", rec.Code, rec.Body.String())
 	}
-	for _, v := range e.history(aliceTok, org.String()).VMs {
-		if v.Name == "teams" && (v.CreatedBy.ID != carol.ID.String() || v.CreatedBy.Name != "") {
+	for _, v := range e.history(aliceTok, core).VMs {
+		if v.Name == "cores" && (v.CreatedBy.ID != carol.ID.String() || v.CreatedBy.Name != "") {
 			t.Fatalf("removed creator: %+v", v)
 		}
 	}

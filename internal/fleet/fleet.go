@@ -473,6 +473,8 @@ func (f *Fleet) boot(ctx context.Context, org uuid.UUID, v store.VM) (_ *proto.B
 		for _, m := range members {
 			users = append(users, m.User.ID)
 		}
+	default:
+		users = []uuid.UUID{v.CreatedBy}
 	}
 	keys, err := f.store.SSHKeysOf(ctx, users)
 	if err != nil {

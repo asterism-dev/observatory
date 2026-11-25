@@ -21,12 +21,12 @@ func TestDeleteVMWritesHistory(t *testing.T) {
 	if err := e.s.DeleteVM(ctx, e.org.ID, vm.ID, &e.user, store.DeleteReasonUser); err != nil {
 		t.Fatal(err)
 	}
-	h, err := e.s.VMHistory(ctx, e.org.ID)
+	h, err := e.s.VMHistory(ctx, e.acc)
 	if err != nil || len(h) != 1 {
 		t.Fatalf("history: %+v %v", h, err)
 	}
 	r := h[0]
-	if r.ID != vm.ID || r.Name != "a" || r.CPUs != 2 || r.MemoryMB != 1024 || r.DiskGB != 20 || *r.UserID != e.user || r.TeamID != nil ||
+	if r.ID != vm.ID || r.Name != "a" || r.CPUs != 2 || r.MemoryMB != 1024 || r.DiskGB != 20 || r.AccountID != e.acc || r.UserID != nil || r.TeamID != nil ||
 		*r.CreatedBy != e.user || *r.DeletedBy != e.user || r.Reason != "user" || !r.DeletedAt.After(r.CreatedAt) || *r.NodeID != e.node.ID {
 		t.Fatalf("row: %+v", r)
 	}
@@ -42,8 +42,11 @@ func TestDeleteVMExpiredReason(t *testing.T) {
 	if err := e.s.DeleteVM(ctx, e.org.ID, vm.ID, nil, store.DeleteReasonExpired); err != nil {
 		t.Fatal(err)
 	}
-	h, _ := e.s.VMHistory(ctx, e.org.ID)
-	if len(h) != 1 || h[0].DeletedBy != nil || h[0].Reason != "expired" || *h[0].TeamID != e.team.ID {
+	if h, _ := e.s.VMHistory(ctx, e.acc); len(h) != 0 {
+		t.Fatalf("other account's history: %+v", h)
+	}
+	h, _ := e.s.VMHistory(ctx, e.teamAcc)
+	if len(h) != 1 || h[0].DeletedBy != nil || h[0].Reason != "expired" || h[0].AccountID != e.teamAcc {
 		t.Fatalf("history: %+v", h)
 	}
 }

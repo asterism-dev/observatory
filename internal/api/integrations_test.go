@@ -411,16 +411,16 @@ func TestOAuthStateBoundToUser(t *testing.T) {
 
 func TestVMIntegrationsLine(t *testing.T) {
 	e := newEnv(t)
-	_, ownerTok := e.user("alice")
+	alice, ownerTok := e.user("alice")
 	admin, adminTok := e.user("adam")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(ownerTok, "Acme")
 	e.addMember(org, admin, store.RoleAdmin)
 	e.addMember(org, bob, store.RoleMember)
 	node := e.enrolledNode(ownerTok, org, "n1")
-	vm := e.createVM(ownerTok, org, vmBody("v", userOwner(), node))
+	vm := struct{ ID string }{e.legacyVM(org, alice.ID, node, "v")}
 	e.connect(ownerTok, org, githubBody("user", ""))
-	path := vmsPath(org) + "/" + vm.ID + "/integrations"
+	path := vmsPath(e.orgAccount(org)) + "/" + vm.ID + "/integrations"
 
 	get := func(tok string) string {
 		rec := e.do("GET", path, tok)
@@ -436,24 +436,24 @@ func TestVMIntegrationsLine(t *testing.T) {
 	if got := get(adminTok); got != `{"integrations":[{"kind":"github"}]}` {
 		t.Fatalf("admin: %s", got)
 	}
-	if rec := e.do("GET", path, bobTok); rec.Code != 403 {
-		t.Fatalf("no vm:read: %d", rec.Code)
+	if rec := e.do("GET", path, bobTok); rec.Code != 404 {
+		t.Fatalf("not in the account: %d", rec.Code)
 	}
 }
 
 func TestVMEgressInfoCountsIntegrations(t *testing.T) {
 	e := newEnv(t)
-	_, ownerTok := e.user("alice")
+	alice, ownerTok := e.user("alice")
 	org := e.createOrg(ownerTok, "Acme")
 	node := e.enrolledNode(ownerTok, org, "n1")
-	vm := e.createVM(ownerTok, org, vmBody("v", userOwner(), node))
+	vm := struct{ ID string }{e.legacyVM(org, alice.ID, node, "v")}
 	id := e.connect(ownerTok, org, githubBody("user", ""))
 	type info struct {
 		Secrets int
 		Hosts   []string
 	}
 	get := func() info {
-		rec := e.do("GET", vmsPath(org)+"/"+vm.ID+"/egress", ownerTok)
+		rec := e.do("GET", vmsPath(e.orgAccount(org))+"/"+vm.ID+"/egress", ownerTok)
 		noSecrets(t, "egress", rec.Body.String())
 		var got info
 		decode(t, rec, &got)

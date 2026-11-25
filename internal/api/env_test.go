@@ -500,12 +500,12 @@ func TestEnvHostsPermission(t *testing.T) {
 
 func TestVMEgressInfo(t *testing.T) {
 	e := newEnv(t)
-	_, ownerTok := e.user("alice")
+	alice, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(ownerTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
 	node := e.enrolledNode(ownerTok, org, "n1")
-	vm := e.createVM(ownerTok, org, vmBody("v", userOwner(), node))
+	vm := struct{ ID string }{e.legacyVM(org, alice.ID, node, "v")}
 	id := e.createEnv(ownerTok, org, `{"name":"GH_TOKEN","value":"`+boundValue+`","kind":"secret","scope":"user","hosts":["api.github.com"]}`)
 	_ = id
 	vmID := uuid.MustParse(vm.ID)
@@ -513,7 +513,7 @@ func TestVMEgressInfo(t *testing.T) {
 	if _, err := e.store.EnsureEgressCAs(ctx, org, vmID, []string{"api.github.com"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	path := vmsPath(org) + "/" + vm.ID + "/egress"
+	path := vmsPath(e.orgAccount(org)) + "/" + vm.ID + "/egress"
 	type info struct {
 		Secrets      int
 		Hosts        []string
@@ -541,7 +541,14 @@ func TestVMEgressInfo(t *testing.T) {
 	if got := get(); !got.TrustChanged || len(got.Hosts) != 2 {
 		t.Fatalf("after bind: %+v", got)
 	}
-	if rec := e.do("GET", path, bobTok); rec.Code != 403 {
-		t.Fatalf("no vm:read: %d", rec.Code)
+	if rec := e.do("GET", path, bobTok); rec.Code != 404 {
+		t.Fatalf("not in the account: %d", rec.Code)
+	}
+	if fresh := e.createVM(ownerTok, e.orgAccount(org), vmBody("fresh", node)); true {
+		var got struct{ Secrets int }
+		decode(t, e.do("GET", vmsPath(e.orgAccount(org))+"/"+fresh.ID+"/egress", ownerTok), &got)
+		if got.Secrets != 0 {
+			t.Fatalf("account VM gets old-model env: %+v", got)
+		}
 	}
 }

@@ -83,11 +83,15 @@ func (s *Store) CreateDisk(ctx context.Context, d Disk) (Disk, error) {
 				return err
 			}
 		}
-		if err := tx.checkLimits(ctx, d.OrgID, d.UserID, d.TeamID, Limits{DiskGB: &d.SizeGB}); err != nil {
+		acc, err := tx.ownerAccount(ctx, d.OrgID, d.TeamID)
+		if err != nil {
+			return err
+		}
+		if err := tx.checkAccountLimits(ctx, d.OrgID, acc, Limits{DiskGB: &d.SizeGB}); err != nil {
 			return err
 		}
 		var id uuid.UUID
-		err := tx.q.QueryRow(ctx, `
+		err = tx.q.QueryRow(ctx, `
 			INSERT INTO disks (org_id, user_id, team_id, name, size_gb, copy_from, created_by)
 			VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
 			d.OrgID, d.UserID, d.TeamID, d.Name, d.SizeGB, d.CopyFrom, d.CreatedBy).Scan(&id)
@@ -128,7 +132,11 @@ func (s *Store) GrowDisk(ctx context.Context, org, id uuid.UUID, sizeGB int, res
 			}
 		}
 		delta := sizeGB - d.SizeGB
-		if err := tx.checkLimits(ctx, org, d.UserID, d.TeamID, Limits{DiskGB: &delta}); err != nil {
+		var acc uuid.UUID
+		if err := tx.q.QueryRow(ctx, "SELECT coalesce(account_id, '00000000-0000-0000-0000-000000000000'::uuid) FROM disks WHERE id = $1", id).Scan(&acc); err != nil {
+			return err
+		}
+		if err := tx.checkAccountLimits(ctx, org, acc, Limits{DiskGB: &delta}); err != nil {
 			return err
 		}
 		if _, err := tx.q.Exec(ctx, "UPDATE disks SET size_gb = $2, grow_restart = grow_restart OR $3 WHERE id = $1", id, sizeGB, restartAllowed); err != nil {

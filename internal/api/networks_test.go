@@ -36,7 +36,7 @@ func (e *env) setVMNetworks(tok string, org uuid.UUID, vm string, restart bool, 
 	if len(ids) == 0 {
 		body = `{"networkIds":[],"restartAllowed":` + map[bool]string{true: "true", false: "false"}[restart] + `}`
 	}
-	return e.send("PUT", vmsPath(org)+"/"+vm+"/networks", tok, body).Code
+	return e.send("PUT", vmsPath(e.orgAccount(org))+"/"+vm+"/networks", tok, body).Code
 }
 
 func (e *env) generation(vm string) int {
@@ -51,7 +51,7 @@ func (e *env) generation(vm string) int {
 func (e *env) vmGet(tok string, org uuid.UUID, vm string) vmFullTest {
 	e.t.Helper()
 	var got vmFullTest
-	decode(e.t, e.do("GET", vmsPath(org)+"/"+vm, tok), &got)
+	decode(e.t, e.do("GET", vmsPath(e.orgAccount(org))+"/"+vm, tok), &got)
 	return got
 }
 
@@ -110,8 +110,8 @@ func TestVMNetworksRestart(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
 	n := e.createNetwork(tok, org, `{"name":"web"}`)
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
-	if rec := e.do("POST", vmsPath(org)+"/"+v.ID+"/start", tok); rec.Code != 200 {
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
+	if rec := e.do("POST", vmsPath(e.orgAccount(org))+"/"+v.ID+"/start", tok); rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
 	gen := e.generation(v.ID)
@@ -146,7 +146,7 @@ func TestVMNetworksRestart(t *testing.T) {
 		t.Fatalf("detach: %+v vs %+v", after, before)
 	}
 
-	if rec := e.do("POST", vmsPath(org)+"/"+v.ID+"/stop", tok); rec.Code != 200 {
+	if rec := e.do("POST", vmsPath(e.orgAccount(org))+"/"+v.ID+"/stop", tok); rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
 	if code := e.setVMNetworks(tok, org, v.ID, false, n.ID); code != 200 {
@@ -164,17 +164,15 @@ func TestVMNetworksPermissions(t *testing.T) {
 	e.addMember(org, bob, store.RoleMember)
 	e.addMember(org, carol, store.RoleMember)
 	e.addMember(org, dave, store.RoleAdmin)
-	team := e.createTeam(ownerTok, org, "core")
-	if rec := e.send("PUT", teamMemberPath(org, team, bob), ownerTok, `{"admin":false}`); rec.Code != 204 {
-		t.Fatal(rec.Code)
-	}
-	e.makeTeamAdmin(ownerTok, org, team, carol)
+	acc := e.orgAccount(org)
+	e.bindAccount(acc, bob, "viewer")
+	e.bindAccount(acc, carol, "member")
 	node := e.enrolledNode(ownerTok, org, "n1")
 	n := e.createNetwork(ownerTok, org, `{"name":"web"}`)
-	v := e.createVM(carolTok, org, vmBody("t1", teamOwner(team), node))
+	v := e.createVM(carolTok, acc, vmBody("t1", node))
 
 	if code := e.setVMNetworks(bobTok, org, v.ID, true, n.ID); code != 403 {
-		t.Fatalf("team member: %d", code)
+		t.Fatalf("viewer: %d", code)
 	}
 	for _, tok := range []string{carolTok, daveTok, ownerTok} {
 		if code := e.setVMNetworks(tok, org, v.ID, true, n.ID); code != 200 {
@@ -187,7 +185,8 @@ func TestVMNetworksPermissions(t *testing.T) {
 
 	role := e.createRole(ownerTok, org, `{"name":"no-use","rules":[{"effect":"deny","object":"org/networks/*","action":"network:use"}]}`)
 	e.bind(ownerTok, org, "user:"+bob.ID.String(), role)
-	mine := e.createVM(bobTok, org, vmBody("b1", userOwner(), node))
+	e.bindAccount(acc, bob, "member")
+	mine := e.createVM(bobTok, acc, vmBody("b1", node))
 	if code := e.setVMNetworks(bobTok, org, mine.ID, true, n.ID); code != 403 {
 		t.Fatalf("no network:use: %d", code)
 	}
@@ -202,7 +201,7 @@ func TestNetworkDeleteAttached(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
 	n := e.createNetwork(tok, org, `{"name":"web"}`)
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	if code := e.setVMNetworks(tok, org, v.ID, true, n.ID); code != 200 {
 		t.Fatal(code)
 	}
@@ -228,7 +227,7 @@ func TestVMJSONMgmt(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	got := e.vmGet(tok, org, v.ID)
 	slice, err := e.store.OrgSlice(context.Background(), org)
 	if err != nil {

@@ -50,7 +50,7 @@ func (h *api) dashboardScope(r *http.Request, org uuid.UUID) (telemetry.Scope, e
 		return s, err
 	}
 	for _, v := range vms {
-		if e.Allowed(sub, org, authz.VMObject(v.ID), store.ActionVMMetrics) {
+		if h.can(r, v.AccountID, "compute:vm:metrics", vmID(v), resourceContext(v.Tags, v.CreatedBy)) {
 			s.VMs = append(s.VMs, v.ID)
 		}
 	}

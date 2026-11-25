@@ -143,7 +143,7 @@ func (s *Store) CreateSnapshot(ctx context.Context, org, vm uuid.UUID, name stri
 		if n >= MaxSnapshotsPerVM {
 			return ErrLimitExceeded
 		}
-		if err := tx.checkLimits(ctx, org, v.UserID, v.TeamID, Limits{SnapshotCount: ptr(1)}); err != nil {
+		if err := tx.checkAccountLimits(ctx, org, v.AccountID, Limits{SnapshotCount: ptr(1)}); err != nil {
 			return err
 		}
 		nets, err := tx.rankedNetworks(ctx, vm)
@@ -417,7 +417,7 @@ func (s *Store) RequestRestore(ctx context.Context, org, vm, snap uuid.UUID, mem
 	return out, err
 }
 
-// ForkVM creates a VM from snap on the source's node with copies of the snapshot's disks; the node builds it once the copies are ready.
+// ForkVM creates a VM in the source's account from snap on the source's node with copies of the snapshot's disks; the node builds it once the copies are ready.
 func (s *Store) ForkVM(ctx context.Context, org uuid.UUID, snap Snapshot, name string, memory bool, createdBy uuid.UUID) (VM, error) {
 	var out VM
 	err := s.InTx(ctx, func(tx *Store) error {
@@ -448,7 +448,7 @@ func (s *Store) ForkVM(ctx context.Context, org uuid.UUID, snap Snapshot, name s
 		for _, d := range sn.Disks {
 			diskGB += d.SizeGB
 		}
-		if err := tx.checkLimits(ctx, org, src.UserID, src.TeamID, Limits{VCPU: &sn.CPUs, RAMMB: &sn.MemoryMB, DiskGB: &diskGB, VMCount: ptr(1)}); err != nil {
+		if err := tx.checkAccountLimits(ctx, org, src.AccountID, Limits{VCPU: &sn.CPUs, RAMMB: &sn.MemoryMB, DiskGB: &diskGB, VMCount: ptr(1)}); err != nil {
 			return err
 		}
 		mgmtIP, err := tx.nextMgmtIP(ctx, org)
@@ -457,10 +457,10 @@ func (s *Store) ForkVM(ctx context.Context, org uuid.UUID, snap Snapshot, name s
 		}
 		var id uuid.UUID
 		err = tx.q.QueryRow(ctx, `
-			INSERT INTO vms (org_id, node_id, user_id, team_id, name, cpus, memory_mb, disk_gb, created_by, mgmt_ip,
+			INSERT INTO vms (org_id, node_id, account_id, tags, name, cpus, memory_mb, disk_gb, created_by, mgmt_ip,
 				fork_snapshot_id, fork_source_vm, fork_memory, image_ref, image_digest, image_id, image_source)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, nullif($14, ''), nullif($15, ''), $16, nullif($17, '')) RETURNING id`,
-			org, src.NodeID, src.UserID, src.TeamID, name, sn.CPUs, sn.MemoryMB, sn.DiskGB, createdBy, mgmtIP, sn.ID, src.ID, memory,
+			org, src.NodeID, src.AccountID, src.Tags, name, sn.CPUs, sn.MemoryMB, sn.DiskGB, createdBy, mgmtIP, sn.ID, src.ID, memory,
 			src.ImageRef, src.ImageDigest, src.ImageID, src.ImageSource).Scan(&id)
 		if isUniqueViolation(err) {
 			return ErrConflict
@@ -480,9 +480,9 @@ func (s *Store) ForkVM(ctx context.Context, org uuid.UUID, snap Snapshot, name s
 			}
 			var disk uuid.UUID
 			err := tx.q.QueryRow(ctx, `
-				INSERT INTO disks (org_id, user_id, team_id, name, size_gb, copy_from_snapshot, created_by)
-				VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-				org, src.UserID, src.TeamID, forkDiskName(d.DiskName, hex.EncodeToString(suffix)), d.SizeGB, d.ID, createdBy).Scan(&disk)
+				INSERT INTO disks (org_id, account_id, name, size_gb, copy_from_snapshot, created_by)
+				VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+				org, src.AccountID, forkDiskName(d.DiskName, hex.EncodeToString(suffix)), d.SizeGB, d.ID, createdBy).Scan(&disk)
 			if isUniqueViolation(err) {
 				return ErrConflict
 			} else if err != nil {

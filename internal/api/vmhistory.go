@@ -6,15 +6,13 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
 type vmHistoryJSON struct {
 	ID        uuid.UUID `json:"id"`
 	Name      string    `json:"name"`
-	Owner     ownerJSON `json:"owner"`
 	CPUs      int       `json:"cpus"`
 	MemoryMB  int       `json:"memoryMB"`
 	DiskGB    int       `json:"diskGB"`
@@ -28,7 +26,7 @@ type vmHistoryJSON struct {
 
 // setDeleteAfter needs vm:delete even to extend or clear: an expiry is a delayed delete.
 func (h *api) setDeleteAfter(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.vmFromPath(w, r, store.ActionVMDelete)
+	v, ok := h.vmFromPath(w, r, "compute:vm:delete")
 	if !ok {
 		return
 	}
@@ -61,29 +59,19 @@ func (h *api) setDeleteAfter(w http.ResponseWriter, r *http.Request) {
 	h.writeVM(w, r, http.StatusOK, v)
 }
 
-// vmHistory checks team membership against the row, since the per-VM grants went away with the VM.
+// vmHistory checks compute:vm:read on the deleted VM's identifier; its tags went with it.
 func (h *api) vmHistory(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
-	rows, err := h.store.VMHistory(r.Context(), m.Org.ID)
+	rows, err := h.store.VMHistory(r.Context(), acc.ID)
 	if err != nil {
 		serverError(w, "vm history", err)
 		return
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	teamIDs, err := h.store.UserTeamIDs(r.Context(), m.Org.ID, p.User.ID)
-	if err != nil {
-		serverError(w, "user teams", err)
-		return
-	}
-	inTeam := map[uuid.UUID]bool{}
-	for _, id := range teamIDs {
-		inTeam[id] = true
-	}
-	users, teams := map[uuid.UUID]string{}, map[uuid.UUID]string{}
-	members, err := h.store.Members(r.Context(), m.Org.ID)
+	users := map[uuid.UUID]string{}
+	members, err := h.store.Members(r.Context(), acc.OrgID)
 	if err != nil {
 		serverError(w, "members", err)
 		return
@@ -91,15 +79,6 @@ func (h *api) vmHistory(w http.ResponseWriter, r *http.Request) {
 	for _, mb := range members {
 		users[mb.User.ID] = mb.User.Name
 	}
-	teamList, err := h.store.Teams(r.Context(), m.Org.ID)
-	if err != nil {
-		serverError(w, "teams", err)
-		return
-	}
-	for _, t := range teamList {
-		teams[t.ID] = t.Name
-	}
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
 	user := func(id *uuid.UUID) *refJSON {
 		if id == nil {
 			return nil
@@ -108,19 +87,15 @@ func (h *api) vmHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []vmHistoryJSON{}
 	for _, row := range rows {
-		visible := row.UserID != nil && *row.UserID == p.User.ID || row.TeamID != nil && inTeam[*row.TeamID] ||
-			e.Allowed(sub, m.Org.ID, authz.VMObject(row.ID), "vm:read")
-		if !visible {
+		ctx := policy.Context{}
+		if row.CreatedBy != nil {
+			ctx["obs:CreatedBy"] = []string{row.CreatedBy.String()}
+		}
+		if !h.can(r, acc.ID, "compute:vm:read", policy.NewID("compute", acc.ID, "vm", row.ID.String()), ctx) {
 			continue
 		}
-		j := vmHistoryJSON{ID: row.ID, Name: row.Name, CPUs: row.CPUs, MemoryMB: row.MemoryMB, DiskGB: row.DiskGB, Image: row.ImageRef,
-			CreatedAt: row.CreatedAt, CreatedBy: user(row.CreatedBy), DeletedAt: row.DeletedAt, DeletedBy: user(row.DeletedBy), Reason: row.Reason}
-		if row.UserID != nil {
-			j.Owner = ownerJSON{"user", *row.UserID, users[*row.UserID]}
-		} else if row.TeamID != nil {
-			j.Owner = ownerJSON{"team", *row.TeamID, teams[*row.TeamID]}
-		}
-		out = append(out, j)
+		out = append(out, vmHistoryJSON{ID: row.ID, Name: row.Name, CPUs: row.CPUs, MemoryMB: row.MemoryMB, DiskGB: row.DiskGB, Image: row.ImageRef,
+			CreatedAt: row.CreatedAt, CreatedBy: user(row.CreatedBy), DeletedAt: row.DeletedAt, DeletedBy: user(row.DeletedBy), Reason: row.Reason})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"vms": out})
 }

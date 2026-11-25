@@ -421,6 +421,9 @@ func (s *Store) DeleteIntegration(ctx context.Context, old Integration) error {
 
 // ResolveVMIntegrations returns, per kind sorted, the integration owner may use with its decrypted access token; owner's own scope beats org.
 func (s *Store) ResolveVMIntegrations(ctx context.Context, e *authz.Enforcer, org uuid.UUID, owner string) ([]ResolvedIntegration, error) {
+	if owner == "" {
+		return nil, nil
+	}
 	scope, idStr, ok := strings.Cut(owner, ":")
 	id, idErr := uuid.Parse(idStr)
 	if !ok || idErr != nil || (scope != "user" && scope != "team") {

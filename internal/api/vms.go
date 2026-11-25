@@ -15,6 +15,7 @@ import (
 	"github.com/asterism-dev/observatory/internal/auth"
 	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/images"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/telemetry"
@@ -34,33 +35,35 @@ type ownerJSON struct {
 }
 
 type vmJSON struct {
-	ID            uuid.UUID      `json:"id"`
-	Name          string         `json:"name"`
-	Owner         ownerJSON      `json:"owner"`
-	Node          refJSON        `json:"node"`
-	State         proto.VMState  `json:"state"`
-	Power         proto.Power    `json:"power"`
-	StopMode      proto.StopMode `json:"stopMode,omitempty"`
-	Error         string         `json:"error,omitempty"`
-	IP            string         `json:"ip,omitempty"`
-	MgmtIP        string         `json:"mgmtIP,omitempty"`
-	DNSName       string         `json:"dnsName"`
-	Networks      []vmNICJSON    `json:"networks"`
-	CPUs          int            `json:"cpus"`
-	MemoryMB      int            `json:"memoryMB"`
-	DiskGB        int            `json:"diskGB"`
-	Image         string         `json:"image"`
-	ImageRef      string         `json:"imageRef"`
-	ImageDigest   string         `json:"imageDigest,omitempty"`
-	ImageSource   string         `json:"imageSource"`
-	LegacyRuntime bool           `json:"legacyRuntime"`
-	CreatedAt     time.Time      `json:"createdAt"`
-	DeleteAt      *time.Time     `json:"deleteAt"`
-	CanPower      bool           `json:"canPower"`
-	CanDelete     bool           `json:"canDelete"`
-	CanNetwork    bool           `json:"canNetwork"`
-	Disks         []vmDiskJSON   `json:"disks"`
-	CanDisks      bool           `json:"canDisks"`
+	ID            uuid.UUID         `json:"id"`
+	Name          string            `json:"name"`
+	AccountID     uuid.UUID         `json:"accountId"`
+	Tags          map[string]string `json:"tags"`
+	CreatedBy     refJSON           `json:"createdBy"`
+	Node          refJSON           `json:"node"`
+	State         proto.VMState     `json:"state"`
+	Power         proto.Power       `json:"power"`
+	StopMode      proto.StopMode    `json:"stopMode,omitempty"`
+	Error         string            `json:"error,omitempty"`
+	IP            string            `json:"ip,omitempty"`
+	MgmtIP        string            `json:"mgmtIP,omitempty"`
+	DNSName       string            `json:"dnsName"`
+	Networks      []vmNICJSON       `json:"networks"`
+	CPUs          int               `json:"cpus"`
+	MemoryMB      int               `json:"memoryMB"`
+	DiskGB        int               `json:"diskGB"`
+	Image         string            `json:"image"`
+	ImageRef      string            `json:"imageRef"`
+	ImageDigest   string            `json:"imageDigest,omitempty"`
+	ImageSource   string            `json:"imageSource"`
+	LegacyRuntime bool              `json:"legacyRuntime"`
+	CreatedAt     time.Time         `json:"createdAt"`
+	DeleteAt      *time.Time        `json:"deleteAt"`
+	CanPower      bool              `json:"canPower"`
+	CanDelete     bool              `json:"canDelete"`
+	CanNetwork    bool              `json:"canNetwork"`
+	Disks         []vmDiskJSON      `json:"disks"`
+	CanDisks      bool              `json:"canDisks"`
 
 	AutoSuspendMinutes int  `json:"autoSuspendMinutes"`
 	CanSnapshot        bool `json:"canSnapshot"`
@@ -88,32 +91,25 @@ type vmNICJSON struct {
 	DNSName string    `json:"dnsName"`
 }
 
-// vmNames holds the org's display names for VM owners and nodes.
+// vmNames holds the org's display names for VM creators and nodes.
 type vmNames struct {
-	users, teams, nodes, networks map[uuid.UUID]string
-	nics                          map[uuid.UUID][]store.VMNIC
-	vmDisks                       map[uuid.UUID][]store.VMDisk
-	disks                         map[uuid.UUID]store.Disk
-	teamList                      []store.Team
-	nodeList                      []store.Node
-	usage                         map[uuid.UUID]telemetry.VMNow
+	users, nodes, networks map[uuid.UUID]string
+	nics                   map[uuid.UUID][]store.VMNIC
+	vmDisks                map[uuid.UUID][]store.VMDisk
+	disks                  map[uuid.UUID]store.Disk
+	nodeList               []store.Node
+	usage                  map[uuid.UUID]telemetry.VMNow
 }
 
 func (h *api) vmNames(r *http.Request, org uuid.UUID) (vmNames, error) {
 	ctx := r.Context()
-	n := vmNames{users: map[uuid.UUID]string{}, teams: map[uuid.UUID]string{}, nodes: map[uuid.UUID]string{}, networks: map[uuid.UUID]string{}, nics: map[uuid.UUID][]store.VMNIC{}, disks: map[uuid.UUID]store.Disk{}}
+	n := vmNames{users: map[uuid.UUID]string{}, nodes: map[uuid.UUID]string{}, networks: map[uuid.UUID]string{}, nics: map[uuid.UUID][]store.VMNIC{}, disks: map[uuid.UUID]store.Disk{}}
 	members, err := h.store.Members(ctx, org)
 	if err != nil {
 		return n, err
 	}
 	for _, m := range members {
 		n.users[m.User.ID] = m.User.Name
-	}
-	if n.teamList, err = h.store.Teams(ctx, org); err != nil {
-		return n, err
-	}
-	for _, t := range n.teamList {
-		n.teams[t.ID] = t.Name
 	}
 	if n.nodeList, err = h.store.Nodes(ctx, org); err != nil {
 		return n, err
@@ -148,17 +144,19 @@ func (h *api) vmNames(r *http.Request, org uuid.UUID) (vmNames, error) {
 	return n, nil
 }
 
+func vmID(v store.VM) policy.ID { return policy.NewID("compute", v.AccountID, "vm", v.ID.String()) }
+
 func (h *api) vmJSON(r *http.Request, v store.VM, names vmNames) vmJSON {
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub, obj := h.z.Enforcer(), authz.UserSubject(p.User.ID), authz.VMObject(v.ID)
-	j := vmJSON{ID: v.ID, Name: v.Name, Node: refJSON{v.NodeID, names.nodes[v.NodeID]}, State: v.State, Power: v.Power,
+	id, ctx := vmID(v), resourceContext(v.Tags, v.CreatedBy)
+	can := func(action string) bool { return h.can(r, v.AccountID, action, id, ctx) }
+	j := vmJSON{ID: v.ID, Name: v.Name, AccountID: v.AccountID, Tags: v.Tags, CreatedBy: refJSON{v.CreatedBy, names.users[v.CreatedBy]},
+		Node: refJSON{v.NodeID, names.nodes[v.NodeID]}, State: v.State, Power: v.Power,
 		StopMode: v.StopMode, AutoSuspendMinutes: v.AutoSuspendMinutes, Error: v.Error, IP: v.IP, CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskGB: v.DiskGB, Image: v.Image, ImageRef: v.ImageRef, ImageDigest: v.ImageDigest, ImageSource: v.ImageSource, LegacyRuntime: v.LegacyRuntime, CreatedAt: v.CreatedAt, DeleteAt: v.DeleteAt,
-		CanPower:  e.Allowed(sub, v.OrgID, obj, store.ActionVMPower),
-		CanDelete: e.Allowed(sub, v.OrgID, obj, store.ActionVMDelete), CanNetwork: e.Allowed(sub, v.OrgID, obj, store.ActionVMNetwork),
-		CanDisks: e.Allowed(sub, v.OrgID, obj, store.ActionVMDisks), CanSnapshot: e.Allowed(sub, v.OrgID, obj, store.ActionVMSnapshot),
-		CanRestore: e.Allowed(sub, v.OrgID, obj, store.ActionVMRestore), CanFork: e.Allowed(sub, v.OrgID, obj, store.ActionVMFork),
+		CanPower: can("compute:vm:power"), CanDelete: can("compute:vm:delete"), CanNetwork: can("compute:vm:network"),
+		CanDisks: can("compute:vm:disks"), CanSnapshot: can("compute:vm:snapshot"),
+		CanRestore: can("compute:vm:restore"), CanFork: can("compute:vm:fork"),
 		Restoring:    v.RestoreState == "node" || v.RestoreState == "storage",
-		CanTelemetry: h.telemetry != nil && v.Kind != store.VMKindBuilder && e.Allowed(sub, v.OrgID, obj, store.ActionVMMetrics),
+		CanTelemetry: h.telemetry != nil && v.Kind != store.VMKindBuilder && can("compute:vm:metrics"),
 		DNSName:      v.Name + ".internal", Networks: []vmNICJSON{}, Disks: []vmDiskJSON{}}
 	if n, ok := names.usage[v.ID]; ok {
 		j.Usage = newVMUsageJSON(n)
@@ -177,11 +175,6 @@ func (h *api) vmJSON(r *http.Request, v store.VM, names vmNames) vmJSON {
 			j.Disks = append(j.Disks, vmDiskJSON{a.DiskID, d.Name, a.MountPath, d.SizeGB, h.disks.Info(d).State, errs[a.DiskID.String()]})
 		}
 	}
-	if v.UserID != nil {
-		j.Owner = ownerJSON{"user", *v.UserID, names.users[*v.UserID]}
-	} else if v.TeamID != nil {
-		j.Owner = ownerJSON{"team", *v.TeamID, names.teams[*v.TeamID]}
-	}
 	return j
 }
 
@@ -196,22 +189,26 @@ func (h *api) writeVM(w http.ResponseWriter, r *http.Request, status int, v stor
 	writeJSON(w, status, h.vmJSON(r, v, names))
 }
 
+// vmOwnerSubject is empty for VMs created in an account.
 func vmOwnerSubject(v store.VM) string {
-	if v.UserID != nil {
+	switch {
+	case v.UserID != nil:
 		return authz.UserSubject(*v.UserID)
+	case v.TeamID != nil:
+		return authz.TeamSubject(*v.TeamID)
 	}
-	return authz.TeamSubject(*v.TeamID)
+	return ""
 }
 
 func vmAudit(r *http.Request, action string, v store.VM) store.AuditEntry {
-	e := auditEntry(r, &v.OrgID, action, authz.VMObject(v.ID), store.ResultAllowed)
+	e := auditEntry(r, &v.OrgID, action, vmID(v).String(), store.ResultAllowed)
 	e.Details = map[string]any{"name": v.Name}
 	return e
 }
 
-// vmFromPath loads {id} within the caller's org and authorizes act on it.
-func (h *api) vmFromPath(w http.ResponseWriter, r *http.Request, act string) (store.VM, bool) {
-	m, ok := h.orgFromPath(w, r)
+// vmFromPath loads {id} within {account} and authorizes action on it; a VM of another account is not found.
+func (h *api) vmFromPath(w http.ResponseWriter, r *http.Request, action string) (store.VM, bool) {
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return store.VM{}, false
 	}
@@ -219,7 +216,7 @@ func (h *api) vmFromPath(w http.ResponseWriter, r *http.Request, act string) (st
 	if !ok {
 		return store.VM{}, false
 	}
-	v, err := h.store.VM(r.Context(), m.Org.ID, id)
+	v, err := h.store.AccountVM(r.Context(), acc.ID, id)
 	if errors.Is(err, store.ErrNotFound) || err == nil && v.Kind == store.VMKindBuilder {
 		writeError(w, http.StatusNotFound, "not found")
 		return store.VM{}, false
@@ -228,45 +225,34 @@ func (h *api) vmFromPath(w http.ResponseWriter, r *http.Request, act string) (st
 		serverError(w, "vm", err)
 		return store.VM{}, false
 	}
-	return v, h.authorizeOrg(w, r, v.OrgID, authz.VMObject(v.ID), act)
+	return v, h.authorize(w, r, acc.ID, action, vmID(v), resourceContext(v.Tags, v.CreatedBy))
 }
 
 func (h *api) listVMs(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
-	vms, err := h.store.VMs(r.Context(), m.Org.ID)
+	vms, err := h.store.AccountVMs(r.Context(), acc.ID)
 	if err != nil {
 		serverError(w, "vms", err)
 		return
 	}
-	names, err := h.vmNames(r, m.Org.ID)
+	names, err := h.vmNames(r, acc.OrgID)
 	if err != nil {
 		serverError(w, "vm names", err)
 		return
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
 	visible := []store.VM{}
 	for _, v := range vms {
-		if e.Allowed(sub, m.Org.ID, authz.VMObject(v.ID), "vm:read") {
+		if h.can(r, acc.ID, "compute:vm:read", vmID(v), resourceContext(v.Tags, v.CreatedBy)) {
 			visible = append(visible, v)
 		}
 	}
-	names.usage = h.vmLatest(r, m.Org.ID, visible, vmListLatestTimeout)
+	names.usage = h.vmLatest(r, acc.OrgID, visible, vmListLatestTimeout)
 	out := []vmJSON{}
 	for _, v := range visible {
 		out = append(out, h.vmJSON(r, v, names))
-	}
-	owners := []ownerJSON{}
-	if e.Allowed(sub, m.Org.ID, authz.ObjVMs, store.ActionVMCreate) {
-		owners = append(owners, ownerJSON{"user", p.User.ID, p.User.Name})
-	}
-	for _, t := range names.teamList {
-		if e.Allowed(sub, m.Org.ID, authz.TeamVMsObject(t.ID), store.ActionVMCreate) {
-			owners = append(owners, ownerJSON{"team", t.ID, t.Name})
-		}
 	}
 	type nodeRef struct {
 		ID     uuid.UUID `json:"id"`
@@ -275,35 +261,32 @@ func (h *api) listVMs(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes := []nodeRef{}
 	for _, n := range names.nodeList {
-		if n.Enrolled && e.Allowed(sub, m.Org.ID, authz.NodeObject(n.ID), "node:use") {
+		if n.Enrolled && h.can(r, acc.ID, "compute:node:use", policy.NewID("compute", n.AccountID, "node", n.ID.String()), nil) {
 			nodes = append(nodes, nodeRef{n.ID, n.Name, h.fleet.Online(n.ID)})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"vms": out, "creatableOwners": owners, "nodes": nodes})
+	canCreate := h.can(r, acc.ID, "compute:vm:create", policy.NewID("compute", acc.ID, "vm", "-"), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"vms": out, "canCreate": canCreate, "nodes": nodes})
 }
 
 func (h *api) createVM(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
 	var body struct {
-		Name  string
-		Owner struct {
-			Kind   string
-			TeamID *uuid.UUID
-		}
+		Name                   string
 		NodeID                 uuid.UUID
 		CPUs, MemoryMB, DiskGB int
 		Image                  string
 		DeleteAfter            *string
+		Tags                   map[string]string
 	}
 	if !readJSON(w, r, &body) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	v := store.VM{OrgID: m.Org.ID, NodeID: body.NodeID, Name: body.Name, CPUs: body.CPUs, MemoryMB: body.MemoryMB, DiskGB: body.DiskGB, CreatedBy: p.User.ID}
-	var obj string
+	v := store.VM{OrgID: acc.OrgID, AccountID: acc.ID, Tags: body.Tags, NodeID: body.NodeID, Name: body.Name, CPUs: body.CPUs, MemoryMB: body.MemoryMB, DiskGB: body.DiskGB, CreatedBy: p.User.ID}
 	switch {
 	case !vmNamePattern.MatchString(body.Name):
 		writeError(w, http.StatusBadRequest, "invalid name")
@@ -311,12 +294,9 @@ func (h *api) createVM(w http.ResponseWriter, r *http.Request) {
 	case body.CPUs < 1 || body.CPUs > 32 || body.MemoryMB < 512 || body.MemoryMB > 131072 || body.DiskGB < 10 || body.DiskGB > 2048:
 		writeError(w, http.StatusBadRequest, "invalid size")
 		return
-	case body.Owner.Kind == "user":
-		v.UserID, obj = &p.User.ID, authz.ObjVMs
-	case body.Owner.Kind == "team" && body.Owner.TeamID != nil:
-		v.TeamID, obj = body.Owner.TeamID, authz.TeamVMsObject(*body.Owner.TeamID)
-	default:
-		writeError(w, http.StatusBadRequest, "invalid owner")
+	}
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if body.DeleteAfter != nil {
@@ -327,22 +307,40 @@ func (h *api) createVM(w http.ResponseWriter, r *http.Request) {
 		}
 		v.DeleteAt = &at
 	}
-	if !h.authorizeOrg(w, r, m.Org.ID, obj, store.ActionVMCreate) || !h.authorizeOrg(w, r, m.Org.ID, authz.NodeObject(v.NodeID), "node:use") {
+	if !h.authorize(w, r, acc.ID, "compute:vm:create", policy.NewID("compute", acc.ID, "vm", "-"), requestTagContext(nil, body.Tags)) {
 		return
 	}
-	if !h.resolveVMImage(w, r, &v, body.Image) {
+	node, err := h.store.Node(r.Context(), acc.OrgID, body.NodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	} else if err != nil {
+		serverError(w, "node", err)
 		return
 	}
-	// commit reloads the enforcer, so the generated owner rules apply before the node is told.
+	// The node may belong to another account that shares it; the check names the node's own account.
+	if !h.authorize(w, r, acc.ID, "compute:node:use", policy.NewID("compute", node.AccountID, "node", node.ID.String()), nil) {
+		return
+	}
+	// Until images move to accounts, a team account resolves like the team's VMs did and any other account like the caller's own VMs.
+	owner := images.Owner{TeamID: acc.TeamID}
+	if acc.TeamID == nil {
+		owner.UserID = &p.User.ID
+	}
+	if !h.resolveVMImage(w, r, &v, owner, body.Image) {
+		return
+	}
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
 		if v, err = tx.CreateVM(r.Context(), v); err != nil {
 			return err
 		}
 		e := vmAudit(r, store.ActionVMCreate, v)
-		e.Details["owner"] = vmOwnerSubject(v)
 		e.Details["node"] = v.NodeID
 		e.Details["cpus"], e.Details["memoryMB"], e.Details["diskGB"] = v.CPUs, v.MemoryMB, v.DiskGB
+		if len(v.Tags) > 0 {
+			e.Details["tags"] = v.Tags
+		}
 		if v.DeleteAt != nil {
 			e.Details["deleteAt"] = v.DeleteAt
 		}
@@ -354,13 +352,58 @@ func (h *api) createVM(w http.ResponseWriter, r *http.Request) {
 	h.writeVM(w, r, http.StatusCreated, v)
 }
 
-func (h *api) resolveVMImage(w http.ResponseWriter, r *http.Request, v *store.VM, ref string) bool {
+func (h *api) setVMTags(w http.ResponseWriter, r *http.Request) {
+	acc, ok := h.accountFromPath(w, r)
+	if !ok {
+		return
+	}
+	var body struct{ Tags map[string]string }
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	v, err := h.store.AccountVM(r.Context(), acc.ID, id)
+	if errors.Is(err, store.ErrNotFound) || err == nil && v.Kind == store.VMKindBuilder {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	} else if err != nil {
+		serverError(w, "vm", err)
+		return
+	}
+	if !h.authorize(w, r, acc.ID, "compute:vm:tag", vmID(v), requestTagContext(resourceContext(v.Tags, v.CreatedBy), body.Tags)) {
+		return
+	}
+	if body.Tags == nil {
+		body.Tags = map[string]string{}
+	}
+	if !h.commit(w, r, func(tx *store.Store) error {
+		var err error
+		if v, err = tx.SetVMTags(r.Context(), acc.ID, v.ID, body.Tags); err != nil {
+			return err
+		}
+		e := vmAudit(r, "vm:tag", v)
+		e.Details["tags"] = body.Tags
+		return tx.Audit(r.Context(), e)
+	}) {
+		return
+	}
+	h.writeVM(w, r, http.StatusOK, v)
+}
+
+func (h *api) resolveVMImage(w http.ResponseWriter, r *http.Request, v *store.VM, owner images.Owner, ref string) bool {
 	if _, err := images.ParseRef(ref); ref != "" && err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return false
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	res, err := h.resolver().Resolve(r.Context(), v.OrgID, p.User.ID, images.Owner{UserID: v.UserID, TeamID: v.TeamID}, ref)
+	res, err := h.resolver().Resolve(r.Context(), v.OrgID, p.User.ID, owner, ref)
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, images.ErrAmbiguous) || errors.Is(err, images.ErrPlatformPinned) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return false
@@ -386,7 +429,7 @@ func (h *api) resolveVMImage(w http.ResponseWriter, r *http.Request, v *store.VM
 }
 
 func (h *api) getVM(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.vmFromPath(w, r, "vm:read")
+	v, ok := h.vmFromPath(w, r, "compute:vm:read")
 	if !ok {
 		return
 	}
@@ -395,7 +438,7 @@ func (h *api) getVM(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) powerVM(action string, power proto.Power, mode proto.StopMode) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		v, ok := h.vmFromPath(w, r, store.ActionVMPower)
+		v, ok := h.vmFromPath(w, r, "compute:vm:power")
 		if !ok {
 			return
 		}
@@ -426,7 +469,7 @@ func (h *api) powerVM(action string, power proto.Power, mode proto.StopMode) htt
 }
 
 func (h *api) setAutoSuspend(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.vmFromPath(w, r, store.ActionVMPower)
+	v, ok := h.vmFromPath(w, r, "compute:vm:power")
 	if !ok {
 		return
 	}
@@ -456,7 +499,7 @@ func (h *api) setAutoSuspend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) deleteVM(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.vmFromPath(w, r, store.ActionVMDelete)
+	v, ok := h.vmFromPath(w, r, "compute:vm:delete")
 	if !ok {
 		return
 	}
@@ -476,7 +519,7 @@ func (h *api) deleteVM(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) setVMNetworks(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.vmFromPath(w, r, store.ActionVMNetwork)
+	v, ok := h.vmFromPath(w, r, "compute:vm:network")
 	if !ok {
 		return
 	}
@@ -575,7 +618,7 @@ func validateVMDisks(disks []store.VMDisk) error {
 }
 
 func (h *api) setVMDisks(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.vmFromPath(w, r, store.ActionVMDisks)
+	v, ok := h.vmFromPath(w, r, "compute:vm:disks")
 	if !ok {
 		return
 	}

@@ -88,12 +88,12 @@ func (s *Store) SetVMDisks(ctx context.Context, org, vm uuid.UUID, disks []VMDis
 			distinct[d.DiskID] = true
 		}
 		rows, err = tx.q.Query(ctx, `
-			SELECT d.id, d.user_id IS NOT DISTINCT FROM $3 AND d.team_id IS NOT DISTINCT FROM $4,
-				vd.vm_id IS NOT NULL AND vd.vm_id <> $5, e.disk_id IS NOT NULL AND (e.releasing OR vd.vm_id IS NULL),
+			SELECT d.id, d.account_id IS NOT DISTINCT FROM $3,
+				vd.vm_id IS NOT NULL AND vd.vm_id <> $4, e.disk_id IS NOT NULL AND (e.releasing OR vd.vm_id IS NULL),
 				d.restore_token IS NOT NULL
 			FROM disks d LEFT JOIN vm_disks vd ON vd.disk_id = d.id LEFT JOIN disk_exports e ON e.disk_id = d.id
 			WHERE d.org_id = $1 AND d.id = ANY($2) AND d.deleted_at IS NULL FOR UPDATE OF d`,
-			org, ids, v.UserID, v.TeamID, vm)
+			org, ids, v.AccountID, vm)
 		if err != nil {
 			return err
 		}

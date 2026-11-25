@@ -71,9 +71,15 @@ func newDashQueryEnv(t *testing.T) *dashQueryEnv {
 	for _, u := range []store.User{bob, carol, dave} {
 		d.addMember(d.org, u, store.RoleMember)
 	}
-	node := d.enrolledNode(d.aliceTok, d.org, "n1")
-	d.vmA = d.createVM(bobTok, d.org, vmBody("a", userOwner(), node)).ID
-	d.vmB = d.createVM(carolTok, d.org, vmBody("b", userOwner(), node)).ID
+	// Nothing is private inside an account, so bob's and carol's VMs live in separate accounts.
+	accA, accB := d.newAccount(d.org, "a"), d.newAccount(d.org, "b")
+	d.bindAccount(accA, bob, "member")
+	d.bindAccount(accB, carol, "member")
+	nodeA, nodeB := d.enrolledNode(d.aliceTok, d.org, "n1"), d.enrolledNode(d.aliceTok, d.org, "n2")
+	d.moveNode(nodeA, accA)
+	d.moveNode(nodeB, accB)
+	d.vmA = d.createVM(bobTok, accA, vmBody("a", nodeA)).ID
+	d.vmB = d.createVM(carolTok, accB, vmBody("b", nodeB)).ID
 	d.paths, d.forms = nil, nil
 	return d
 }

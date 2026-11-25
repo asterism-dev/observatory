@@ -112,7 +112,8 @@ func TestAdminCannotCopyOrAttachMemberDisk(t *testing.T) {
 	if rec := e.send("POST", copyPath, bobTok, `{"name":"c1","owner":{"kind":"user"}}`); rec.Code != 201 || strings.Contains(rec.Body.String(), `"warning"`) {
 		t.Fatalf("idle copy: %d %s", rec.Code, rec.Body.String())
 	}
-	v := e.createVM(bobTok, org, vmBody("dev", userOwner(), node))
+	e.bindAccount(e.orgAccount(org), bob, "member")
+	v := e.createVM(bobTok, e.orgAccount(org), vmBody("dev", node))
 	e.attach(org, v.ID, d.ID)
 	rec := e.send("POST", copyPath, bobTok, `{"name":"c2","owner":{"kind":"user"}}`)
 	var got diskTest
@@ -145,9 +146,9 @@ func TestGrowDiskAPI(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
 	d := e.createDisk(tok, org, diskBody("data", userOwner(), 2))
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	e.attach(org, v.ID, d.ID)
-	if rec := e.do("POST", vmsPath(org)+"/"+v.ID+"/start", tok); rec.Code != 200 {
+	if rec := e.do("POST", vmsPath(e.orgAccount(org))+"/"+v.ID+"/start", tok); rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
 	e.markReady()
@@ -177,7 +178,7 @@ func TestForceReleaseAPI(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
 	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	path := disksPath(org) + "/" + d.ID + "/release"
 	if rec := e.do("POST", path, tok); rec.Code != 409 {
 		t.Fatalf("idle: %d", rec.Code)
@@ -253,7 +254,7 @@ func TestDiskResponsesHaveNoKeys(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
 	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	e.attach(org, v.ID, d.ID)
 	e.markReady()
 	st, err := e.store.StorageState(context.Background())
@@ -266,8 +267,8 @@ func TestDiskResponsesHaveNoKeys(t *testing.T) {
 		e.do("GET", disksPath(org)+"/"+d.ID, tok).Body.String(),
 		e.send("POST", disksPath(org)+"/"+d.ID+"/copy", tok, `{"name":"c","owner":{"kind":"user"}}`).Body.String(),
 		e.send("POST", disksPath(org)+"/"+d.ID+"/grow", tok, `{"sizeGB":3,"restartAllowed":true}`).Body.String(),
-		e.do("GET", vmsPath(org), tok).Body.String(),
-		e.do("GET", vmsPath(org)+"/"+v.ID, tok).Body.String(),
+		e.do("GET", vmsPath(e.orgAccount(org)), tok).Body.String(),
+		e.do("GET", vmsPath(e.orgAccount(org))+"/"+v.ID, tok).Body.String(),
 	}
 	es, err := e.store.AuditEntries(context.Background(), store.AuditFilter{Limit: 200})
 	if err != nil {

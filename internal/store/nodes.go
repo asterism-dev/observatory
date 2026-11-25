@@ -25,6 +25,7 @@ const enrollTTL = 24 * time.Hour
 
 type Node struct {
 	ID, OrgID  uuid.UUID
+	AccountID  uuid.UUID
 	Name       string
 	Enrolled   bool
 	CPUs       int
@@ -41,10 +42,10 @@ type Node struct {
 	Hypervisor  *proto.Hypervisor
 }
 
-const nodeColumns = "id, org_id, name, enrolled_at IS NOT NULL, coalesce(cpus, 0), coalesce(memory_mb, 0), machine, coalesce(version, ''), last_seen, underlay_ip, quarantined, coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, image, hypervisor"
+const nodeColumns = "id, org_id, name, enrolled_at IS NOT NULL, coalesce(cpus, 0), coalesce(memory_mb, 0), machine, coalesce(version, ''), last_seen, underlay_ip, quarantined, coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, image, hypervisor, coalesce(account_id, '00000000-0000-0000-0000-000000000000'::uuid)"
 
 func scanNode(row pgx.Row) (n Node, err error) {
-	err = row.Scan(&n.ID, &n.OrgID, &n.Name, &n.Enrolled, &n.CPUs, &n.MemoryMB, &n.Machine, &n.Version, &n.LastSeen, &n.UnderlayIP, &n.Quarantined, &n.CreatedBy, &n.CreatedAt, &n.Image, &n.Hypervisor)
+	err = row.Scan(&n.ID, &n.OrgID, &n.Name, &n.Enrolled, &n.CPUs, &n.MemoryMB, &n.Machine, &n.Version, &n.LastSeen, &n.UnderlayIP, &n.Quarantined, &n.CreatedBy, &n.CreatedAt, &n.Image, &n.Hypervisor, &n.AccountID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}

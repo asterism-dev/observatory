@@ -6,7 +6,7 @@ var Services = []string{"compute", "secrets", "integrations", "images", "telemet
 // Actions lists the concrete account-level actions; Task 6–12 add verbs as their routes appear.
 var Actions = []string{
 	"compute:vm:read", "compute:vm:list", "compute:vm:create", "compute:vm:delete", "compute:vm:power", "compute:vm:connect",
-	"compute:vm:snapshot", "compute:vm:restore", "compute:vm:fork", "compute:vm:disks", "compute:vm:network", "compute:vm:metrics",
+	"compute:vm:snapshot", "compute:vm:restore", "compute:vm:fork", "compute:vm:disks", "compute:vm:network", "compute:vm:metrics", "compute:vm:tag",
 	"compute:disk:read", "compute:disk:list", "compute:disk:create", "compute:disk:delete", "compute:disk:use",
 	"compute:node:read", "compute:node:list", "compute:node:create", "compute:node:update", "compute:node:delete", "compute:node:use", "compute:node:metrics",
 	"compute:network:read", "compute:network:list", "compute:network:create", "compute:network:delete", "compute:network:use",

@@ -353,7 +353,7 @@ func (h *api) deleteEnv(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) vmEgress(w http.ResponseWriter, r *http.Request) {
-	v, ok := h.vmFromPath(w, r, "vm:read")
+	v, ok := h.vmFromPath(w, r, "compute:vm:read")
 	if !ok {
 		return
 	}

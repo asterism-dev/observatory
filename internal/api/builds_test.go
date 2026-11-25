@@ -224,11 +224,11 @@ func TestBuildCreatesHiddenBuilderVM(t *testing.T) {
 	ctx := context.Background()
 
 	var list struct{ VMs []vmJSON }
-	decode(t, e.do("GET", "/api/orgs/"+org.String()+"/vms", aliceTok), &list)
+	decode(t, e.do("GET", vmsPath(e.orgAccount(org)), aliceTok), &list)
 	if len(list.VMs) != 0 {
 		t.Fatalf("builder VM listed: %+v", list.VMs)
 	}
-	if rec := e.do("GET", "/api/orgs/"+org.String()+"/vms/"+b.VMID.String(), aliceTok); rec.Code != 404 {
+	if rec := e.do("GET", vmsPath(e.orgAccount(org))+"/"+b.VMID.String(), aliceTok); rec.Code != 404 {
 		t.Fatalf("builder VM by id: %d", rec.Code)
 	}
 	if rec := e.do("GET", "/api/orgs/"+org.String()+"/builder-vms", bobTok); rec.Code != 403 {
@@ -236,7 +236,7 @@ func TestBuildCreatesHiddenBuilderVM(t *testing.T) {
 	}
 	decode(t, e.do("GET", "/api/orgs/"+org.String()+"/builder-vms", aliceTok), &list)
 	if len(list.VMs) != 1 || list.VMs[0].ID != *b.VMID || list.VMs[0].CPUs != 2 || list.VMs[0].MemoryMB != 4096 || list.VMs[0].DiskGB != 40 ||
-		list.VMs[0].Owner.ID != alice.ID || list.VMs[0].ImageRef != builderRef {
+		list.VMs[0].CreatedBy.ID != alice.ID || list.VMs[0].ImageRef != builderRef {
 		t.Fatalf("admin view: %+v", list.VMs)
 	}
 
