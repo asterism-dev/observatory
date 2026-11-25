@@ -184,7 +184,10 @@ func collect(ctx context.Context, tx pgx.Tx, report map[string][]entry, key, sql
 	return err
 }
 
-var envNameUnsafe = regexp.MustCompile(`[^A-Z0-9_]`)
+var (
+	envNameUnsafe   = regexp.MustCompile(`[^A-Z0-9_]`)
+	imageNameUnsafe = regexp.MustCompile(`[^a-z0-9-]`)
+)
 
 // renameClashes keeps a name used twice in one account on the org item, else the oldest, except env one user shadows (their VMs see it today); others get a handle.
 func renameClashes(ctx context.Context, tx pgx.Tx, table string, report map[string][]entry) error {
@@ -211,22 +214,33 @@ func renameClashes(ctx context.Context, tx pgx.Tx, table string, report map[stri
 		return err
 	}
 	for _, c := range clashes {
-		sep, handle := "-", c.handle
-		if table == "env_vars" {
+		sep, handle, short := "-", c.handle, c.id.String()[:4]
+		switch table {
+		case "env_vars":
 			// Env names must stay valid variable names.
-			sep, handle = "_", envNameUnsafe.ReplaceAllString(strings.ToUpper(handle), "_")
+			sep, handle, short = "_", envNameUnsafe.ReplaceAllString(strings.ToUpper(handle), "_"), strings.ToUpper(short)
+		case "images":
+			// Image names follow the VM name rule (api vmNamePattern): [a-z0-9-], at most 63 characters, no dash at either end.
+			handle = strings.Trim(imageNameUnsafe.ReplaceAllString(handle[:min(len(handle), 40)], "-"), "-")
 		}
-		short := c.id.String()[:4]
-		if table == "env_vars" {
-			short = strings.ToUpper(short)
+		fit := func(suffix string) string {
+			base := c.name
+			if table == "images" && len(base)+len(suffix) > 63 {
+				base = strings.TrimRight(base[:max(0, 63-len(suffix))], "-")
+			}
+			return base + suffix
 		}
-		name := c.name + sep + handle
+		suffix := sep + handle
+		if handle == "" {
+			suffix = sep + short
+		}
+		name := fit(suffix)
 		var taken bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+table+` WHERE account_id = $1 AND name = $2)`, c.account, name).Scan(&taken); err != nil {
 			return err
 		}
-		if taken || handle == "" {
-			name += sep + short
+		if taken && handle != "" {
+			name = fit(suffix + sep + short)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET name = $2 WHERE id = $1`, c.id, name); err != nil {
 			return fmt.Errorf("rename %s %s: %w", table, c.id, err)

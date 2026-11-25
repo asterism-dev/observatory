@@ -3,7 +3,9 @@ package accounts_test
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -59,6 +61,10 @@ func TestMaterialize(t *testing.T) {
 	// Only bob shadows the org item, so his own item keeps the name as his VMs see it today.
 	orgAPIKey, bobAPIKey := env("API_KEY", nil), env("API_KEY", &bob)
 	orgPort, bobPort, davePort := env("PORT", nil), env("PORT", &bob), env("PORT", &dave)
+	longName := strings.Repeat("a", 60)
+	firstLast := user("first.last@example.com")
+	exec(`INSERT INTO images (org_id, scope, name, created_by) VALUES ($1, 'org', $2, $3)`, org, longName, alice)
+	userImage := id(`INSERT INTO images (org_id, scope, user_id, name, created_by) VALUES ($1, 'user', $2, $3, $2) RETURNING id`, org, firstLast, longName)
 	exec(`INSERT INTO limits (org_id, scope, vcpu) VALUES ($1, 'team:' || $2::text, 4), ($1, 'user:' || $3::text, 2)`, org, team, bob)
 
 	if err := accounts.Materialize(ctx, pool); err != nil {
@@ -128,6 +134,14 @@ func TestMaterialize(t *testing.T) {
 		t.Errorf("env names = %v", names)
 	}
 
+	var imageName string
+	if err := pool.QueryRow(ctx, `SELECT name FROM images WHERE id = $1`, userImage).Scan(&imageName); err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`).MatchString(imageName) || !strings.HasSuffix(imageName, "-first-last") {
+		t.Errorf("renamed image = %q, want a valid name ending in -first-last", imageName)
+	}
+
 	var limitAcc *uuid.UUID
 	var limits int
 	if err := pool.QueryRow(ctx, `SELECT (SELECT account_id FROM limits WHERE scope LIKE 'team:%'), count(*) FROM limits`).Scan(&limitAcc, &limits); err != nil {
@@ -141,7 +155,7 @@ func TestMaterialize(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT report FROM accounts_migration`).Scan(&report); err != nil {
 		t.Fatal(err)
 	}
-	for key, n := range map[string]int{"renamed": 4, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 0, "dropped_image_defaults": 0} {
+	for key, n := range map[string]int{"renamed": 5, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 0, "dropped_image_defaults": 0} {
 		if len(report[key]) != n {
 			t.Errorf("report %s = %s, want %d entries", key, report[key], n)
 		}
