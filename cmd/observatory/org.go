@@ -142,7 +142,7 @@ func (c *cli) findMember(key string) (memberJSON, error) {
 	return findBy("member", key, l, func(m memberJSON) ref { return ref{m.ID, m.Name} })
 }
 
-// userName names a user by ID for output, falling back to the ID when they are no member of the org.
+// refName prefers the name the API sent over a lookup.
 func (c *cli) refName(r ref) string {
 	if r.Name != "" {
 		return r.Name
@@ -150,6 +150,7 @@ func (c *cli) refName(r ref) string {
 	return c.userName(r.ID)
 }
 
+// userName names a user by ID for output, falling back to the ID when they are no member of the org.
 func (c *cli) userName(id string) string {
 	if id == "" {
 		return "–"

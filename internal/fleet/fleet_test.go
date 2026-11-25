@@ -1407,7 +1407,7 @@ func TestDesiredNoEgressWithoutBound(t *testing.T) {
 	}
 }
 
-func TestDesiredTeamVMNoPrivateBound(t *testing.T) {
+func TestDesiredTeamVMNoShareNothingBound(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
 	team := e.unsharedAccount("core", e.owner)
@@ -1696,7 +1696,7 @@ func TestDesiredIntegrationVMMode(t *testing.T) {
 	}
 }
 
-func TestDesiredTeamVMNoPrivateIntegration(t *testing.T) {
+func TestDesiredTeamVMNoShareNothingIntegration(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
 	team := e.unsharedAccount("core", e.owner)
