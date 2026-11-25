@@ -160,8 +160,9 @@ func (h *api) cancelNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
+	var nodes []store.Node
 	for _, rn := range run.Nodes {
-		n, err := h.store.Node(r.Context(), acc.OrgID, rn.ID)
+		n, err := h.store.AccountNode(r.Context(), acc.ID, rn.ID)
 		if errors.Is(err, store.ErrNotFound) {
 			continue
 		}
@@ -169,6 +170,13 @@ func (h *api) cancelNodeUpdate(w http.ResponseWriter, r *http.Request) {
 			serverError(w, "node", err)
 			return
 		}
+		nodes = append(nodes, n)
+	}
+	if len(nodes) == 0 {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	for _, n := range nodes {
 		if !h.authorize(w, r, acc.ID, "compute:node:update", nodeID(n), resourceContext(n.Tags, n.CreatedBy)) {
 			return
 		}

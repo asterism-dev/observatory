@@ -272,3 +272,26 @@ func TestNodeUpdateRunScopedToAccount(t *testing.T) {
 		t.Fatalf("own run: %d", rec.Code)
 	}
 }
+
+func TestNodeUpdateCancelScope(t *testing.T) {
+	hubVersion(t, "v0.5.0")
+	e := newEnv(t)
+	alice, tok := e.user("alice")
+	org := e.createOrg(tok, "Acme")
+	a, b := e.orgAccount(org), e.newAccount(org, "other")
+	path := func(acc uuid.UUID) string { return "/api/accounts/" + acc.String() + "/node-updates" }
+	n := e.onlineNode(alice, org, "n", "v0.1.0", fcV)
+	if rec := e.send("POST", path(a), tok, startBody(n.ID)); rec.Code != 201 {
+		t.Fatal(rec.Body.String())
+	}
+	if rec := e.do("POST", path(b)+"/current/cancel", tok); rec.Code != 404 {
+		t.Fatalf("cancel from another account: %d", rec.Code)
+	}
+	e.exec(`DELETE FROM nodes WHERE id = $1`, n.ID)
+	if rec := e.do("POST", path(a)+"/current/cancel", tok); rec.Code != 404 {
+		t.Fatalf("cancel with no node left: %d", rec.Code)
+	}
+	if run, ok := e.api.fleet.CurrentUpdate(org); !ok || run.State != "running" {
+		t.Fatalf("run was cancelled: %+v %v", run, ok)
+	}
+}
