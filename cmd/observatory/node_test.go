@@ -14,7 +14,7 @@ const (
 func nodeHub(t *testing.T) (*fakeHub, *cli, func() string, func() string) {
 	h := newFakeHub(t)
 	meOneOrg(h)
-	h.on("GET /api/orgs/o1/nodes", 200, `[`+nodeN1+`,`+nodeN2+`,`+nodeN3+`]`)
+	h.on("GET /api/accounts/a1/nodes", 200, `[`+nodeN1+`,`+nodeN2+`,`+nodeN3+`]`)
 	c, out, errb := newTestCLI(t, h)
 	return h, c, out.String, errb.String
 }
@@ -29,7 +29,7 @@ func TestNodeListGolden(t *testing.T) {
 
 func TestNodeShowGolden(t *testing.T) {
 	h, c, out, errb := nodeHub(t)
-	h.on("GET /api/orgs/o1/nodes/n2", 200, nodeN2)
+	h.on("GET /api/accounts/a1/nodes/n2", 200, nodeN2)
 	if code := run(c, []string{"node", "show", "orgc"}); code != 0 {
 		t.Fatal(code, errb())
 	}
@@ -39,21 +39,21 @@ func TestNodeShowGolden(t *testing.T) {
 func TestNodeAddPrintsInstallCommand(t *testing.T) {
 	h, c, out, errb := nodeHub(t)
 	const cmd = "curl -fsSL https://hub/node/install.sh | sudo sh -s -- --hub https://hub --token tok-node"
-	h.on("POST /api/orgs/o1/nodes", 201, `{"node":`+nodeN3+`,"installCommand":"`+cmd+`"}`)
+	h.on("POST /api/accounts/a1/nodes", 201, `{"node":`+nodeN3+`,"installCommand":"`+cmd+`"}`)
 	if code := run(c, []string{"node", "add", "fresh"}); code != 0 {
 		t.Fatal(code, errb())
 	}
 	if out() != cmd+"\n" {
 		t.Errorf("stdout %q", out())
 	}
-	if got := h.calls("POST /api/orgs/o1/nodes")[0].Body; got != `{"name":"fresh"}` {
+	if got := h.calls("POST /api/accounts/a1/nodes")[0].Body; got != `{"name":"fresh"}` {
 		t.Errorf("body %s", got)
 	}
 }
 
 func TestNodeTokenConfirmsForEnrolledNode(t *testing.T) {
 	h, c, out, errb := nodeHub(t)
-	const post = "POST /api/orgs/o1/nodes/n1/credential"
+	const post = "POST /api/accounts/a1/nodes/n1/credential"
 	h.on(post, 200, `{"installCommand":"install-cmd"}`)
 	if code := run(c, []string{"node", "token", "orga"}); code != 2 || !strings.Contains(errb(), "disconnects until reinstalled") {
 		t.Fatal(code, errb())
@@ -71,7 +71,7 @@ func TestNodeTokenConfirmsForEnrolledNode(t *testing.T) {
 
 func TestNodeTokenPendingNodeNeedsNoConfirm(t *testing.T) {
 	h, c, out, errb := nodeHub(t)
-	h.on("POST /api/orgs/o1/nodes/n3/credential", 200, `{"installCommand":"install-cmd"}`)
+	h.on("POST /api/accounts/a1/nodes/n3/credential", 200, `{"installCommand":"install-cmd"}`)
 	if code := run(c, []string{"node", "token", "fresh"}); code != 0 || out() != "install-cmd\n" {
 		t.Fatal(code, out(), errb())
 	}
@@ -79,18 +79,18 @@ func TestNodeTokenPendingNodeNeedsNoConfirm(t *testing.T) {
 
 func TestNodeRenameAndDelete(t *testing.T) {
 	h, c, _, errb := nodeHub(t)
-	h.on("PATCH /api/orgs/o1/nodes/n1", 204, "")
-	h.on("DELETE /api/orgs/o1/nodes/n1", 204, "")
+	h.on("PATCH /api/accounts/a1/nodes/n1", 204, "")
+	h.on("DELETE /api/accounts/a1/nodes/n1", 204, "")
 	if code := run(c, []string{"node", "rename", "orga", "big"}); code != 0 {
 		t.Fatal(code, errb())
 	}
-	if got := h.calls("PATCH /api/orgs/o1/nodes/n1")[0].Body; got != `{"name":"big"}` {
+	if got := h.calls("PATCH /api/accounts/a1/nodes/n1")[0].Body; got != `{"name":"big"}` {
 		t.Errorf("body %s", got)
 	}
 	if code := run(c, []string{"node", "delete", "orga"}); code != 2 {
 		t.Fatal(code, errb())
 	}
-	if len(h.calls("DELETE /api/orgs/o1/nodes/n1")) != 0 {
+	if len(h.calls("DELETE /api/accounts/a1/nodes/n1")) != 0 {
 		t.Fatal("DELETE without confirmation")
 	}
 	if code := run(c, []string{"node", "delete", "orga", "--yes"}); code != 0 {

@@ -12,24 +12,20 @@ import (
 )
 
 type integrationJSON struct {
-	ID                string     `json:"id"`
-	Kind              string     `json:"kind"`
-	Source            string     `json:"source"`
-	Scope             string     `json:"scope"`
-	TeamID            string     `json:"teamId,omitempty"`
-	TeamName          string     `json:"teamName,omitempty"`
-	Mode              string     `json:"mode"`
-	Account           string     `json:"account"`
-	Scopes            string     `json:"scopes"`
-	QuotaProject      string     `json:"quotaProject,omitempty"`
-	ProviderExpiresAt *time.Time `json:"providerExpiresAt"`
-	Status            string     `json:"status"`
-	LastError         string     `json:"lastError"`
-	WasInVM           bool       `json:"wasInVm"`
-	UpdatedAt         time.Time  `json:"updatedAt"`
+	ID                string            `json:"id"`
+	Kind              string            `json:"kind"`
+	Source            string            `json:"source"`
+	Tags              map[string]string `json:"tags"`
+	Mode              string            `json:"mode"`
+	Account           string            `json:"account"`
+	Scopes            string            `json:"scopes"`
+	QuotaProject      string            `json:"quotaProject,omitempty"`
+	ProviderExpiresAt *time.Time        `json:"providerExpiresAt"`
+	Status            string            `json:"status"`
+	LastError         string            `json:"lastError"`
+	WasInVM           bool              `json:"wasInVm"`
+	UpdatedAt         time.Time         `json:"updatedAt"`
 }
-
-func (v integrationJSON) scopeLabel() string { return scopeLabel(v.Scope, v.TeamName) }
 
 const rotateHint = "The token was inside VMs; rotate it at the provider."
 
@@ -66,16 +62,16 @@ func checkMode(mode string) error {
 func integrationCommands() []command {
 	return []command{
 		{"integration list", "", "list integrations", cmdIntegrationList},
-		{"integration connect", "github|linear|claude|gcloud [--scope S] [--team T] [--mode proxy|vm] [--from-file F] [--quota-project P]", "connect an integration (token from stdin or --from-file)", cmdIntegrationConnect},
-		{"integration sign-in", "claude [--scope S] [--team T] [--mode proxy|vm] [--replace]", "connect Claude by signing in with your browser", cmdIntegrationSignIn},
-		{"integration replace", "<kind> [--scope S] [--team T] [--from-file F]", "replace an integration's token (from stdin or --from-file)", cmdIntegrationReplace},
-		{"integration mode", "<kind> proxy|vm [--scope S] [--team T]", "change how the token reaches VMs", cmdIntegrationMode},
-		{"integration disconnect", "<kind> [--scope S] [--team T]", "disconnect an integration", cmdIntegrationDisconnect},
+		{"integration connect", "github|linear|claude|gcloud [--mode proxy|vm] [--tag k=v]... [--from-file F] [--quota-project P]", "connect an integration (token from stdin or --from-file)", cmdIntegrationConnect},
+		{"integration sign-in", "claude [--mode proxy|vm] [--tag k=v]... [--replace]", "connect Claude by signing in with your browser", cmdIntegrationSignIn},
+		{"integration replace", "<kind> [--from-file F]", "replace an integration's token (from stdin or --from-file)", cmdIntegrationReplace},
+		{"integration mode", "<kind> proxy|vm", "change how the token reaches VMs", cmdIntegrationMode},
+		{"integration disconnect", "<kind>", "disconnect an integration", cmdIntegrationDisconnect},
 	}
 }
 
 func (c *cli) integrationList() ([]integrationJSON, json.RawMessage, error) {
-	path, err := c.orgPath("/integrations")
+	path, err := c.accountPath("/integrations")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -90,24 +86,25 @@ func (c *cli) integrationList() ([]integrationJSON, json.RawMessage, error) {
 	return l.Integrations, raw, nil
 }
 
-func (c *cli) findIntegration(kind string, s scopeFlags) (integrationJSON, error) {
+func (c *cli) findIntegration(kind string) (integrationJSON, error) {
 	if _, err := defaultSource(kind); err != nil {
-		return integrationJSON{}, err
-	}
-	apiScope, teamID, err := c.resolveScope(s)
-	if err != nil {
 		return integrationJSON{}, err
 	}
 	l, _, err := c.integrationList()
 	if err != nil {
 		return integrationJSON{}, err
 	}
+	me, err := c.cachedMe()
+	if err != nil {
+		return integrationJSON{}, err
+	}
 	for _, v := range l {
-		if v.Kind == kind && v.Scope == apiScope && (teamID == nil || v.TeamID == *teamID) {
+		// Claude and gcloud are per user: each member's own carries the obs:owner tag.
+		if v.Kind == kind && (kind != "claude" && kind != "gcloud" || v.Tags["obs:owner"] == me.User.ID) {
 			return v, nil
 		}
 	}
-	return integrationJSON{}, notFoundf("integration %s not found (%s)", kind, scopeLabel(apiScope, s.team))
+	return integrationJSON{}, notFoundf("integration %s not found", kind)
 }
 
 func integrationStatus(now time.Time, v integrationJSON) string {
@@ -138,15 +135,14 @@ func cmdIntegrationList(c *cli, args []string) error {
 		if v.QuotaProject != "" {
 			account += " (quota project " + v.QuotaProject + ")"
 		}
-		rows = append(rows, []string{v.Kind, v.scopeLabel(), account, v.Mode, integrationStatus(c.now(), v)})
+		rows = append(rows, []string{v.Kind, account, v.Mode, integrationStatus(c.now(), v)})
 	}
-	return c.emit(raw, []string{"kind", "scope", "account", "delivery", "status"}, rows)
+	return c.emit(raw, []string{"kind", "account", "delivery", "status"}, rows)
 }
 
 func cmdIntegrationConnect(c *cli, args []string) error {
 	fs := c.flags("integration connect")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
+	tags := addTagFlag(fs)
 	mode := fs.String("mode", "proxy", "how the token reaches VMs: proxy|vm")
 	fromFile := fs.String("from-file", "", "read the token from file `F` (- = stdin)")
 	quotaProject := fs.String("quota-project", "", "gcloud quota project `P` (default: from the login file)")
@@ -156,7 +152,7 @@ func cmdIntegrationConnect(c *cli, args []string) error {
 	}
 	kind := pos[0]
 	if kind == "gcloud" {
-		return c.connectGcloud(s, *mode, *fromFile, *quotaProject)
+		return c.connectGcloud(tags, *mode, *fromFile, *quotaProject)
 	}
 	source, err := defaultSource(kind)
 	if err != nil {
@@ -165,11 +161,7 @@ func cmdIntegrationConnect(c *cli, args []string) error {
 	if err := checkMode(*mode); err != nil {
 		return err
 	}
-	apiScope, teamID, err := c.resolveScope(s)
-	if err != nil {
-		return err
-	}
-	path, err := c.orgPath("/integrations")
+	path, err := c.accountPath("/integrations")
 	if err != nil {
 		return err
 	}
@@ -179,25 +171,24 @@ func cmdIntegrationConnect(c *cli, args []string) error {
 	}
 	var raw json.RawMessage
 	if err := c.call(http.MethodPost, path, struct {
-		Kind   string  `json:"kind"`
-		Source string  `json:"source"`
-		Scope  string  `json:"scope"`
-		TeamID *string `json:"teamId,omitempty"`
-		Mode   string  `json:"mode"`
-		Token  string  `json:"token"`
-	}{kind, source, apiScope, teamID, *mode, token}, &raw); err != nil {
+		Kind   string            `json:"kind"`
+		Source string            `json:"source"`
+		Mode   string            `json:"mode"`
+		Token  string            `json:"token"`
+		Tags   map[string]string `json:"tags,omitempty"`
+	}{kind, source, *mode, token, tags}, &raw); err != nil {
 		return err
 	}
 	var res struct{ Account string }
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return err
 	}
-	return c.done(raw, "Connected %s as %s (%s, %s).", kind, res.Account, scopeLabel(apiScope, s.team), *mode)
+	return c.done(raw, "Connected %s as %s (%s).", kind, res.Account, *mode)
 }
 
-func (c *cli) connectGcloud(s scopeFlags, mode, fromFile, quotaProject string) error {
-	if s.scope != "private" || s.team != "" || mode != "proxy" {
-		return usagef("gcloud is only available as a private integration in proxy mode")
+func (c *cli) connectGcloud(tags tagFlags, mode, fromFile, quotaProject string) error {
+	if mode != "proxy" {
+		return usagef("gcloud is only available in proxy mode")
 	}
 	if fromFile == "" {
 		fromFile = adcPath()
@@ -214,11 +205,11 @@ func (c *cli) connectGcloud(s scopeFlags, mode, fromFile, quotaProject string) e
 		qp = &quotaProject
 	}
 	var raw json.RawMessage
-	existing, err := c.findIntegration("gcloud", s)
+	existing, err := c.findIntegration("gcloud")
 	var nf *exitError
 	switch {
 	case err == nil:
-		path, perr := c.orgPath("/integrations/" + existing.ID + "/token")
+		path, perr := c.accountPath("/integrations/" + existing.ID + "/token")
 		if perr != nil {
 			return perr
 		}
@@ -231,18 +222,18 @@ func (c *cli) connectGcloud(s scopeFlags, mode, fromFile, quotaProject string) e
 			quotaProject = existing.QuotaProject
 		}
 	case errors.As(err, &nf) && nf.code == 5:
-		path, perr := c.orgPath("/integrations")
+		path, perr := c.accountPath("/integrations")
 		if perr != nil {
 			return perr
 		}
 		err = c.call(http.MethodPost, path, struct {
-			Kind         string  `json:"kind"`
-			Source       string  `json:"source"`
-			Scope        string  `json:"scope"`
-			Mode         string  `json:"mode"`
-			Token        string  `json:"token"`
-			QuotaProject *string `json:"quotaProject,omitempty"`
-		}{"gcloud", "adc", "user", "proxy", token, qp}, &raw)
+			Kind         string            `json:"kind"`
+			Source       string            `json:"source"`
+			Mode         string            `json:"mode"`
+			Token        string            `json:"token"`
+			QuotaProject *string           `json:"quotaProject,omitempty"`
+			Tags         map[string]string `json:"tags,omitempty"`
+		}{"gcloud", "adc", "proxy", token, qp, tags}, &raw)
 	default:
 		return err
 	}
@@ -257,7 +248,7 @@ func (c *cli) connectGcloud(s scopeFlags, mode, fromFile, quotaProject string) e
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return err
 	}
-	detail := "private, proxy"
+	detail := "proxy"
 	if quotaProject != "" {
 		detail += ", quota project " + quotaProject
 	}
@@ -266,10 +257,9 @@ func (c *cli) connectGcloud(s scopeFlags, mode, fromFile, quotaProject string) e
 
 func cmdIntegrationSignIn(c *cli, args []string) error {
 	fs := c.flags("integration sign-in")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
+	tags := addTagFlag(fs)
 	mode := fs.String("mode", "proxy", "how the token reaches VMs: proxy|vm")
-	replace := fs.Bool("replace", false, "sign in again for the existing Claude integration in this scope")
+	replace := fs.Bool("replace", false, "sign in again for the account's existing Claude integration")
 	pos, err := c.parse(fs, args, 1, 1)
 	if err != nil {
 		return err
@@ -280,30 +270,24 @@ func cmdIntegrationSignIn(c *cli, args []string) error {
 	if err := checkMode(*mode); err != nil {
 		return err
 	}
-	apiScope, teamID, err := c.resolveScope(s)
-	if err != nil {
-		return err
-	}
-	label := scopeLabel(apiScope, s.team)
 	var replaceID *string
 	if *replace {
-		old, err := c.findIntegration("claude", s)
+		old, err := c.findIntegration("claude")
 		if err != nil {
 			return err
 		}
-		replaceID, label, *mode = &old.ID, old.scopeLabel(), old.Mode
+		replaceID, *mode = &old.ID, old.Mode
 	}
-	path, err := c.orgPath("/integrations/claude/sign-in")
+	path, err := c.accountPath("/integrations/claude/sign-in")
 	if err != nil {
 		return err
 	}
 	var start struct{ URL, State string }
 	if err := c.call(http.MethodPost, path, struct {
-		Scope     string  `json:"scope"`
-		TeamID    *string `json:"teamId,omitempty"`
-		Mode      string  `json:"mode"`
-		ReplaceID *string `json:"replaceId,omitempty"`
-	}{apiScope, teamID, *mode, replaceID}, &start); err != nil {
+		Mode      string            `json:"mode"`
+		ReplaceID *string           `json:"replaceId,omitempty"`
+		Tags      map[string]string `json:"tags,omitempty"`
+	}{*mode, replaceID, tags}, &start); err != nil {
 		return err
 	}
 	fmt.Fprintf(c.stderr, "Open this URL, sign in, then paste the code shown:\n%s\n", start.URL)
@@ -322,23 +306,21 @@ func cmdIntegrationSignIn(c *cli, args []string) error {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return err
 	}
-	return c.done(raw, "Connected claude as %s (%s, %s).", res.Account, label, *mode)
+	return c.done(raw, "Connected claude as %s (%s).", res.Account, *mode)
 }
 
 func cmdIntegrationReplace(c *cli, args []string) error {
 	fs := c.flags("integration replace")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
 	fromFile := fs.String("from-file", "", "read the token from file `F` (- = stdin)")
 	pos, err := c.parse(fs, args, 1, 1)
 	if err != nil {
 		return err
 	}
-	v, err := c.findIntegration(pos[0], s)
+	v, err := c.findIntegration(pos[0])
 	if err != nil {
 		return err
 	}
-	path, err := c.orgPath("/integrations/" + v.ID + "/token")
+	path, err := c.accountPath("/integrations/" + v.ID + "/token")
 	if err != nil {
 		return err
 	}
@@ -359,13 +341,11 @@ func cmdIntegrationReplace(c *cli, args []string) error {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return err
 	}
-	return c.done(raw, "Replaced the %s token (%s), now %s.", v.Kind, v.scopeLabel(), res.Account)
+	return c.done(raw, "Replaced the %s token, now %s.", v.Kind, res.Account)
 }
 
 func cmdIntegrationMode(c *cli, args []string) error {
 	fs := c.flags("integration mode")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
 	pos, err := c.parse(fs, args, 2, 2)
 	if err != nil {
 		return err
@@ -374,11 +354,11 @@ func cmdIntegrationMode(c *cli, args []string) error {
 	if err := checkMode(mode); err != nil {
 		return err
 	}
-	v, err := c.findIntegration(pos[0], s)
+	v, err := c.findIntegration(pos[0])
 	if err != nil {
 		return err
 	}
-	path, err := c.orgPath("/integrations/" + v.ID)
+	path, err := c.accountPath("/integrations/" + v.ID)
 	if err != nil {
 		return err
 	}
@@ -390,25 +370,23 @@ func cmdIntegrationMode(c *cli, args []string) error {
 	if v.Mode == "vm" && mode == "proxy" && v.WasInVM {
 		fmt.Fprintln(c.stderr, rotateHint)
 	}
-	return c.done(nil, "Set %s (%s) to %s.", v.Kind, v.scopeLabel(), mode)
+	return c.done(nil, "Set %s to %s.", v.Kind, mode)
 }
 
 func cmdIntegrationDisconnect(c *cli, args []string) error {
 	fs := c.flags("integration disconnect")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
 	pos, err := c.parse(fs, args, 1, 1)
 	if err != nil {
 		return err
 	}
-	v, err := c.findIntegration(pos[0], s)
+	v, err := c.findIntegration(pos[0])
 	if err != nil {
 		return err
 	}
-	if err := c.confirm(fmt.Sprintf("Disconnect %s (%s)?", v.Kind, v.scopeLabel())); err != nil {
+	if err := c.confirm(fmt.Sprintf("Disconnect %s?", v.Kind)); err != nil {
 		return err
 	}
-	path, err := c.orgPath("/integrations/" + v.ID)
+	path, err := c.accountPath("/integrations/" + v.ID)
 	if err != nil {
 		return err
 	}
@@ -418,5 +396,5 @@ func cmdIntegrationDisconnect(c *cli, args []string) error {
 	if v.WasInVM {
 		fmt.Fprintln(c.stderr, rotateHint)
 	}
-	return c.done(nil, "Disconnected %s (%s).", v.Kind, v.scopeLabel())
+	return c.done(nil, "Disconnected %s.", v.Kind)
 }

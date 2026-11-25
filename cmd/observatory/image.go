@@ -28,11 +28,11 @@ type imageJSON struct {
 	Name           string            `json:"name"`
 	Description    string            `json:"description"`
 	Ref            string            `json:"ref"`
-	Scope          string            `json:"scope"`
-	OwnerName      string            `json:"ownerName"`
 	Platform       bool              `json:"platform"`
 	RecipeRevision *int              `json:"recipeRevision"`
 	Tags           map[string]string `json:"tags"`
+	VersionTags    map[string]string `json:"versionTags"`
+	CreatedBy      string            `json:"createdBy"`
 	LatestDigest   string            `json:"latestDigest"`
 	SizeBytes      int64             `json:"sizeBytes"`
 	LastBuildState string            `json:"lastBuildState"`
@@ -102,22 +102,19 @@ type buildJSON struct {
 }
 
 type recipeRefBody struct {
-	Kind   string  `json:"kind"`
-	Scope  string  `json:"scope"`
-	TeamID *string `json:"teamId,omitempty"`
-	Name   string  `json:"name"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
 }
 
 func imageCommands() []command {
 	return []command{
 		{"image list", "", "list images", cmdImageList},
 		{"image show", "<ref>", "show an image", cmdImageShow},
-		{"image create", "<name> [--scope S] [--team T] [--description D]", "create an image", cmdImageCreate},
+		{"image create", "<name> [--description D] [--tag k=v]...", "create an image", cmdImageCreate},
 		{"image update", "<ref> [--name N] [--description D]", "rename an image or change its description", cmdImageUpdate},
 		{"image delete", "<ref>", "delete an image and its versions", cmdImageDelete},
-		{"image visibility", "<ref> --scope private|team|org [--team T]", "change who can see an image", cmdImageVisibility},
 		{"image recipe pull", "<ref> <dir>", "download the recipe into a directory", cmdRecipePull},
-		{"image recipe push", "<ref> <dir> [--ref secret:SCOPE/NAME]... [--ref integration:SCOPE/KIND]...", "upload a directory as the next recipe revision", cmdRecipePush},
+		{"image recipe push", "<ref> <dir> [--ref secret:NAME]... [--ref integration:KIND]...", "upload a directory as the next recipe revision", cmdRecipePush},
 		{"image build", "<ref> [--follow]", "build the current recipe", cmdImageBuild},
 		{"image auto", "<ref> [--schedule off|daily|weekly] [--on-base-change=true|false] [--approve]", "rebuild an image automatically", cmdImageAuto},
 		{"image source", "<ref> [github <owner/repo[@ref][:path]> | --none]", "set or clear the GitHub source of an image recipe", cmdImageSource},
@@ -130,9 +127,9 @@ func imageCommands() []command {
 		{"image tag delete", "<ref> <tag>", "remove a tag", cmdImageTagDelete},
 		{"image versions", "<ref>", "list the versions of an image", cmdImageVersions},
 		{"image versions delete", "<ref> <digest>", "delete a version and its tags", cmdImageVersionDelete},
-		{"image default set", "<org|user|team:T> <ref>", "set the default image for a level", cmdDefaultSet},
-		{"image default show", "<org|user|team:T>", "show the default image for a level", cmdDefaultShow},
-		{"image default clear", "<org|user|team:T>", "clear the default image of a level", cmdDefaultClear},
+		{"image default set", "<ref>", "set the account's default image", cmdDefaultSet},
+		{"image default show", "", "show the account's default image", cmdDefaultShow},
+		{"image default clear", "", "clear the account's default image", cmdDefaultClear},
 		{"image builders", "", "list running builder VMs (admins)", cmdImageBuilders},
 	}
 }
@@ -144,11 +141,11 @@ func shortDigest(d string) string {
 	return orDash(d)
 }
 
-func (i imageJSON) visibility() string {
+func (c *cli) imageCreator(i imageJSON) string {
 	if i.Platform {
 		return "platform"
 	}
-	return scopeLabel(i.Scope, i.OwnerName)
+	return c.userName(i.CreatedBy)
 }
 
 // automation describes the automatic rebuild settings, e.g. "weekly, on base change".
@@ -178,7 +175,7 @@ func revLabel(r *int) string {
 
 func (c *cli) imageList() ([]imageJSON, error) {
 	var l []imageJSON
-	path, err := c.orgPath("/images")
+	path, err := c.accountPath("/images")
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +203,7 @@ func (c *cli) findImage(key string) (img imageJSON, tag, digest string, err erro
 	var hits []imageJSON
 	for _, i := range l {
 		switch {
-		case i.ID == name || i.Ref == name:
+		case i.ID == name || i.Ref == name || i.Platform && name == "platform/"+i.Name:
 			return i, tag, digest, nil
 		case i.Name == name && !i.Platform:
 			hits = append(hits, i)
@@ -225,13 +222,15 @@ func (c *cli) findImage(key string) (img imageJSON, tag, digest string, err erro
 	return img, "", "", usagef("image %q is ambiguous: %s", name, strings.Join(refs, ", "))
 }
 
-func (c *cli) imagePath(id, rest string) (string, error) { return c.orgPath("/images/" + id + rest) }
+func (c *cli) imagePath(id, rest string) (string, error) {
+	return c.accountPath("/images/" + id + rest)
+}
 
 func cmdImageList(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("image list"), args, 0, 0); err != nil {
 		return err
 	}
-	path, err := c.orgPath("/images")
+	path, err := c.accountPath("/images")
 	if err != nil {
 		return err
 	}
@@ -249,9 +248,9 @@ func cmdImageList(c *cli, args []string) error {
 		if im.SizeBytes > 0 {
 			size = humanBytes(im.SizeBytes)
 		}
-		rows[i] = []string{im.Ref, im.visibility(), revLabel(im.RecipeRevision), shortDigest(im.LatestDigest), size, orDash(im.LastBuildState)}
+		rows[i] = []string{im.Ref, c.imageCreator(im), revLabel(im.RecipeRevision), shortDigest(im.LatestDigest), size, orDash(im.LastBuildState)}
 	}
-	return c.emit(raw, []string{"image", "visibility", "recipe", "latest", "size", "last build"}, rows)
+	return c.emit(raw, []string{"image", "created by", "recipe", "latest", "size", "last build"}, rows)
 }
 
 func cmdImageShow(c *cli, args []string) error {
@@ -274,15 +273,15 @@ func cmdImageShow(c *cli, args []string) error {
 	if err := json.Unmarshal(raw, &img); err != nil {
 		return err
 	}
-	tags := make([]string, 0, len(img.Tags))
-	for t, d := range img.Tags {
+	tags := make([]string, 0, len(img.VersionTags))
+	for t, d := range img.VersionTags {
 		tags = append(tags, t+"="+shortDigest(d))
 	}
 	sort.Strings(tags)
 	pairs := [][2]string{
-		{"ID", img.ID}, {"Ref", img.Ref}, {"Description", orDash(img.Description)}, {"Visibility", img.visibility()},
+		{"ID", img.ID}, {"Ref", img.Ref}, {"Description", orDash(img.Description)}, {"Created by", c.imageCreator(img)},
 		{"Recipe", revLabel(img.RecipeRevision)}, {"Latest", orDash(img.LatestDigest)}, {"Size", humanBytes(img.SizeBytes)},
-		{"Tags", orDash(strings.Join(tags, ", "))}, {"Last build", orDash(img.LastBuildState)},
+		{"Version tags", orDash(strings.Join(tags, ", "))}, {"Tags", tagsLabel(img.Tags)}, {"Last build", orDash(img.LastBuildState)},
 	}
 	if img.PushError != "" {
 		pairs = append(pairs, [2]string{"Push error", img.PushError})
@@ -302,28 +301,22 @@ func cmdImageShow(c *cli, args []string) error {
 
 func cmdImageCreate(c *cli, args []string) error {
 	fs := c.flags("image create")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
 	desc := fs.String("description", "", "description")
+	tags := addTagFlag(fs)
 	pos, err := c.parse(fs, args, 1, 1)
 	if err != nil {
 		return err
 	}
-	scope, teamID, err := c.resolveScope(s)
-	if err != nil {
-		return err
-	}
-	path, err := c.orgPath("/images")
+	path, err := c.accountPath("/images")
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
 	err = c.call(http.MethodPost, path, struct {
-		Name        string  `json:"name"`
-		Description string  `json:"description"`
-		Scope       string  `json:"scope"`
-		TeamID      *string `json:"teamId,omitempty"`
-	}{pos[0], *desc, scope, teamID}, &raw)
+		Name        string            `json:"name"`
+		Description string            `json:"description"`
+		Tags        map[string]string `json:"tags,omitempty"`
+	}{pos[0], *desc, tags}, &raw)
 	if err != nil {
 		return err
 	}
@@ -388,47 +381,6 @@ func cmdImageDelete(c *cli, args []string) error {
 		return err
 	}
 	return c.done(nil, "Image %s deleted.", img.Ref)
-}
-
-func cmdImageVisibility(c *cli, args []string) error {
-	fs := c.flags("image visibility")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
-	pos, err := c.parse(fs, args, 1, 1)
-	if err != nil {
-		return err
-	}
-	scope, teamID, err := c.resolveScope(s)
-	if err != nil {
-		return err
-	}
-	img, _, _, err := c.findImage(pos[0])
-	if err != nil {
-		return err
-	}
-	path, err := c.imagePath(img.ID, "")
-	if err != nil {
-		return err
-	}
-	body := struct {
-		Scope                 string  `json:"scope"`
-		TeamID                *string `json:"teamId,omitempty"`
-		ConfirmDeleteVersions bool    `json:"confirmDeleteVersions,omitempty"`
-	}{Scope: scope, TeamID: teamID}
-	var raw json.RawMessage
-	err = c.call(http.MethodPatch, path, body, &raw)
-	var ae *apiError
-	if errors.As(err, &ae) && ae.Status == http.StatusConflict && ae.Code == "widen_deletes_versions" {
-		if err := c.confirm(ae.Msg + ". Continue?"); err != nil {
-			return err
-		}
-		body.ConfirmDeleteVersions = true
-		err = c.call(http.MethodPatch, path, body, &raw)
-	}
-	if err != nil {
-		return err
-	}
-	return c.done(raw, "Image %s is now visible to %s.", img.Name, scopeLabel(scope, s.team))
 }
 
 // rawCall sends body as is and returns the 2xx response; the caller closes it.
@@ -525,50 +477,30 @@ func cmdRecipePull(c *cli, args []string) error {
 	}
 	fmt.Fprintf(c.stdout, "Pulled revision %d (%d files) to %s.\n", *rev.Revision, len(rev.Files), pos[1])
 	for _, r := range rev.Refs {
-		scope := r.Scope
-		if r.TeamID != nil {
-			scope = "team:" + *r.TeamID
-		}
-		fmt.Fprintf(c.stdout, "  --ref %s:%s/%s\n", r.Kind, scope, r.Name)
+		fmt.Fprintf(c.stdout, "  --ref %s:%s\n", r.Kind, r.Name)
 	}
 	return nil
 }
 
-func (c *cli) parseRecipeRef(s string) (recipeRefBody, error) {
-	kind, rest, _ := strings.Cut(s, ":")
-	scope, name, ok := strings.Cut(rest, "/")
-	if !ok || name == "" || (kind != "secret" && kind != "integration") {
-		return recipeRefBody{}, usagef("--ref %q: use secret:<scope>/<NAME> or integration:<scope>/<kind>", s)
+func parseRecipeRef(s string) (recipeRefBody, error) {
+	kind, name, _ := strings.Cut(s, ":")
+	if name == "" || (kind != "secret" && kind != "integration") {
+		return recipeRefBody{}, usagef("--ref %q: use secret:<NAME> or integration:<kind>", s)
 	}
-	var sf scopeFlags
-	switch {
-	case scope == "org":
-		sf = scopeFlags{"org", ""}
-	case scope == "private" || scope == "user" || scope == "me":
-		sf = scopeFlags{"private", ""}
-	case strings.HasPrefix(scope, "team:") && len(scope) > 5:
-		sf = scopeFlags{"team", scope[5:]}
-	default:
-		return recipeRefBody{}, usagef("--ref %q: scope must be org, private or team:<team>", s)
-	}
-	apiScope, teamID, err := c.resolveScope(sf)
-	if err != nil {
-		return recipeRefBody{}, err
-	}
-	return recipeRefBody{kind, apiScope, teamID, name}, nil
+	return recipeRefBody{kind, name}, nil
 }
 
 func cmdRecipePush(c *cli, args []string) error {
 	fs := c.flags("image recipe push")
 	var refFlags stringList
-	fs.Var(&refFlags, "ref", "secret or integration the build may use, `KIND:SCOPE/NAME` (repeatable)")
+	fs.Var(&refFlags, "ref", "secret or integration of the image's account the build may use, `KIND:NAME` (repeatable)")
 	pos, err := c.parse(fs, args, 2, 2)
 	if err != nil {
 		return err
 	}
 	refs := []recipeRefBody{}
 	for _, s := range refFlags {
-		r, err := c.parseRecipeRef(s)
+		r, err := parseRecipeRef(s)
 		if err != nil {
 			return err
 		}
@@ -1006,7 +938,7 @@ func cmdImageBuilders(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("image builders"), args, 0, 0); err != nil {
 		return err
 	}
-	path, err := c.orgPath("/builder-vms")
+	path, err := c.accountPath("/builder-vms")
 	if err != nil {
 		return err
 	}
@@ -1025,49 +957,26 @@ func cmdImageBuilders(c *cli, args []string) error {
 	return c.emit(raw, []string{"name", "state", "node", "size"}, rows)
 }
 
-func (c *cli) defaultPath(level string) (string, error) {
-	switch team, isTeam := strings.CutPrefix(level, "team:"); {
-	case level == "org":
-		return "/image-defaults/org", nil
-	case level == "user" || level == "private" || level == "me":
-		return "/image-defaults/user", nil
-	case isTeam && team != "":
-		t, err := c.findTeam(team)
-		if err != nil {
-			return "", err
-		}
-		return "/image-defaults/team/" + t.ID, nil
-	}
-	return "", usagef("level must be org, user or team:<team>")
-}
-
 func cmdDefaultSet(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("image default set"), args, 2, 2)
+	pos, err := c.parse(c.flags("image default set"), args, 1, 1)
 	if err != nil {
 		return err
 	}
-	rest, err := c.defaultPath(pos[0])
+	path, err := c.accountPath("/image-default")
 	if err != nil {
 		return err
 	}
-	if err := c.simpleCall(http.MethodPut, rest, struct {
-		Ref string `json:"ref"`
-	}{pos[1]}); err != nil {
+	if err := c.call(http.MethodPut, path, map[string]string{"ref": pos[0]}, nil); err != nil {
 		return err
 	}
-	return c.done(nil, "Default image for %s set to %s.", pos[0], pos[1])
+	return c.done(nil, "Default image set to %s.", pos[0])
 }
 
 func cmdDefaultShow(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("image default show"), args, 1, 1)
-	if err != nil {
+	if _, err := c.parse(c.flags("image default show"), args, 0, 0); err != nil {
 		return err
 	}
-	rest, err := c.defaultPath(pos[0])
-	if err != nil {
-		return err
-	}
-	path, err := c.orgPath(rest)
+	path, err := c.accountPath("/image-default")
 	if err != nil {
 		return err
 	}
@@ -1099,18 +1008,17 @@ func cmdDefaultShow(c *cli, args []string) error {
 }
 
 func cmdDefaultClear(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("image default clear"), args, 1, 1)
+	if _, err := c.parse(c.flags("image default clear"), args, 0, 0); err != nil {
+		return err
+	}
+	path, err := c.accountPath("/image-default")
 	if err != nil {
 		return err
 	}
-	rest, err := c.defaultPath(pos[0])
-	if err != nil {
+	if err := c.call(http.MethodDelete, path, nil, nil); err != nil {
 		return err
 	}
-	if err := c.simpleCall(http.MethodDelete, rest, nil); err != nil {
-		return err
-	}
-	return c.done(nil, "Default image for %s cleared.", pos[0])
+	return c.done(nil, "Default image cleared.")
 }
 
 type ignoreRule struct {

@@ -9,31 +9,26 @@ import (
 )
 
 type envVarJSON struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`
-	Scope     string    `json:"scope"`
-	TeamID    string    `json:"teamId,omitempty"`
-	TeamName  string    `json:"teamName,omitempty"`
-	Value     *string   `json:"value,omitempty"`
-	Hosts     []string  `json:"hosts"`
-	UpdatedAt time.Time `json:"updatedAt"`
-	UpdatedBy ref       `json:"updatedBy"`
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Kind      string            `json:"kind"`
+	Tags      map[string]string `json:"tags"`
+	Value     *string           `json:"value,omitempty"`
+	Hosts     []string          `json:"hosts"`
+	UpdatedAt time.Time         `json:"updatedAt"`
+	UpdatedBy ref               `json:"updatedBy"`
 }
-
-func (v envVarJSON) scopeLabel() string { return scopeLabel(v.Scope, v.TeamName) }
 
 func varCommands() []command {
 	return []command{
-		{"var list", "[--scope private|team|org] [--team T]", "list variables and secrets", cmdVarList},
-		{"var set", "<name> [--secret] [--host H]... [--scope S] [--team T] [--value V | --from-file F]", "create or update a variable (secrets from stdin or --from-file)", cmdVarSet},
-		{"var move", "<name> [--scope S] [--team T] --to private|team|org [--to-team T]", "move a variable to another scope", cmdVarMove},
-		{"var delete", "<name> [--scope S] [--team T]", "delete a variable", cmdVarDelete},
+		{"var list", "", "list variables and secrets", cmdVarList},
+		{"var set", "<name> [--secret] [--host H]... [--tag k=v]... [--value V | --from-file F]", "create or update a variable (secrets from stdin or --from-file)", cmdVarSet},
+		{"var delete", "<name>", "delete a variable", cmdVarDelete},
 	}
 }
 
 func (c *cli) varList() ([]envVarJSON, json.RawMessage, error) {
-	path, err := c.orgPath("/env")
+	path, err := c.accountPath("/env")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -48,32 +43,23 @@ func (c *cli) varList() ([]envVarJSON, json.RawMessage, error) {
 	return l.Vars, raw, nil
 }
 
-func matchesScope(v envVarJSON, apiScope string, teamID *string) bool {
-	return v.Scope == apiScope && (teamID == nil || v.TeamID == *teamID)
-}
-
-func (c *cli) lookupVar(name, apiScope string, teamID *string) (envVarJSON, bool, error) {
+func (c *cli) lookupVar(name string) (envVarJSON, bool, error) {
 	l, _, err := c.varList()
 	if err != nil {
 		return envVarJSON{}, false, err
 	}
 	for _, v := range l {
-		if v.Name == name && matchesScope(v, apiScope, teamID) {
+		if v.Name == name {
 			return v, true, nil
 		}
 	}
 	return envVarJSON{}, false, nil
 }
 
-func (c *cli) findVar(name string, s scopeFlags) (envVarJSON, error) {
-	apiScope, teamID, err := c.resolveScope(s)
-	if err != nil {
-		return envVarJSON{}, err
-	}
-	v, ok, err := c.lookupVar(name, apiScope, teamID)
+func (c *cli) findVar(name string) (envVarJSON, error) {
+	v, ok, err := c.lookupVar(name)
 	if err == nil && !ok {
-		label := scopeLabel(apiScope, s.team)
-		err = notFoundf("variable %s not found (%s)", name, label)
+		err = notFoundf("variable %s not found", name)
 	}
 	return v, err
 }
@@ -90,37 +76,18 @@ func varValueCell(v envVarJSON) string {
 }
 
 func cmdVarList(c *cli, args []string) error {
-	fs := c.flags("var list")
-	var s scopeFlags
-	fs.StringVar(&s.scope, "scope", "", "only this scope: private|team|org")
-	fs.StringVar(&s.team, "team", "", "only this team `NAME|ID`")
-	if _, err := c.parse(fs, args, 0, 0); err != nil {
+	if _, err := c.parse(c.flags("var list"), args, 0, 0); err != nil {
 		return err
-	}
-	filter := s.scope != "" || s.team != ""
-	var apiScope string
-	var teamID *string
-	if filter {
-		if s.scope == "" {
-			s.scope = "team"
-		}
-		var err error
-		if apiScope, teamID, err = c.resolveScope(s); err != nil {
-			return err
-		}
 	}
 	l, raw, err := c.varList()
 	if err != nil {
 		return err
 	}
-	var rows [][]string
-	for _, v := range l {
-		if filter && !matchesScope(v, apiScope, teamID) {
-			continue
-		}
-		rows = append(rows, []string{v.Name, v.Kind, v.scopeLabel(), varValueCell(v), ago(c.now(), v.UpdatedAt)})
+	rows := make([][]string, len(l))
+	for i, v := range l {
+		rows[i] = []string{v.Name, v.Kind, varValueCell(v), ago(c.now(), v.UpdatedAt)}
 	}
-	return c.emit(raw, []string{"name", "kind", "scope", "value", "updated"}, rows)
+	return c.emit(raw, []string{"name", "kind", "value", "updated"}, rows)
 }
 
 type stringList []string
@@ -131,8 +98,7 @@ func (l *stringList) Set(s string) error { *l = append(*l, s); return nil }
 
 func cmdVarSet(c *cli, args []string) error {
 	fs := c.flags("var set")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
+	tags := addTagFlag(fs)
 	secret := fs.Bool("secret", false, "store as a secret (value from stdin or --from-file)")
 	var hosts stringList
 	fs.Var(&hosts, "host", "only inject for requests to this `HOST` (repeatable)")
@@ -151,11 +117,7 @@ func cmdVarSet(c *cli, args []string) error {
 	case valueSet && *fromFile != "":
 		return usagef("--value cannot be combined with --from-file")
 	}
-	apiScope, teamID, err := c.resolveScope(s)
-	if err != nil {
-		return err
-	}
-	old, exists, err := c.lookupVar(name, apiScope, teamID)
+	old, exists, err := c.lookupVar(name)
 	if err != nil {
 		return err
 	}
@@ -172,12 +134,13 @@ func cmdVarSet(c *cli, args []string) error {
 	if *secret {
 		kind = "secret"
 	}
-	label := scopeLabel(apiScope, s.team)
 	var raw json.RawMessage
 	var path string
 	if exists {
-		label = old.scopeLabel()
-		if path, err = c.orgPath("/env/" + old.ID); err != nil {
+		if len(tags) > 0 {
+			return usagef("%s exists: change its tags with observatory tag set var %s", name, name)
+		}
+		if path, err = c.accountPath("/env/" + old.ID); err != nil {
 			return err
 		}
 		body := struct {
@@ -190,83 +153,41 @@ func cmdVarSet(c *cli, args []string) error {
 		}
 		err = c.call(http.MethodPatch, path, body, nil)
 	} else {
-		if path, err = c.orgPath("/env"); err != nil {
+		if path, err = c.accountPath("/env"); err != nil {
 			return err
 		}
 		err = c.call(http.MethodPost, path, struct {
-			Name   string   `json:"name"`
-			Value  string   `json:"value"`
-			Kind   string   `json:"kind"`
-			Scope  string   `json:"scope"`
-			TeamID *string  `json:"teamId,omitempty"`
-			Hosts  []string `json:"hosts"`
-		}{name, value, kind, apiScope, teamID, append([]string{}, hosts...)}, &raw)
+			Name  string            `json:"name"`
+			Value string            `json:"value"`
+			Kind  string            `json:"kind"`
+			Hosts []string          `json:"hosts"`
+			Tags  map[string]string `json:"tags,omitempty"`
+		}{name, value, kind, append([]string{}, hosts...), tags}, &raw)
 	}
 	if err != nil {
 		return err
 	}
-	return c.done(raw, "Set %s (%s).", name, label)
-}
-
-func cmdVarMove(c *cli, args []string) error {
-	fs := c.flags("var move")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
-	var to scopeFlags
-	fs.StringVar(&to.scope, "to", "", "target scope: private|team|org")
-	fs.StringVar(&to.team, "to-team", "", "target team `NAME|ID` (implies --to team)")
-	pos, err := c.parse(fs, args, 1, 1)
-	if err != nil {
-		return err
-	}
-	switch {
-	case to.scope == "" && to.team == "":
-		return usagef("--to is required")
-	case to.scope == "":
-		to.scope = "team"
-	}
-	v, err := c.findVar(pos[0], s)
-	if err != nil {
-		return err
-	}
-	apiScope, teamID, err := c.resolveScope(to)
-	if err != nil {
-		return err
-	}
-	path, err := c.orgPath("/env/" + v.ID + "/move")
-	if err != nil {
-		return err
-	}
-	if err := c.call(http.MethodPost, path, struct {
-		Scope  string  `json:"scope"`
-		TeamID *string `json:"teamId,omitempty"`
-	}{apiScope, teamID}, nil); err != nil {
-		return err
-	}
-	return c.done(nil, "Moved %s to %s.", v.Name, scopeLabel(apiScope, to.team))
+	return c.done(raw, "Set %s.", name)
 }
 
 func cmdVarDelete(c *cli, args []string) error {
-	fs := c.flags("var delete")
-	var s scopeFlags
-	addScopeFlags(fs, &s, "scope")
-	pos, err := c.parse(fs, args, 1, 1)
+	pos, err := c.parse(c.flags("var delete"), args, 1, 1)
 	if err != nil {
 		return err
 	}
-	v, err := c.findVar(pos[0], s)
+	v, err := c.findVar(pos[0])
 	if err != nil {
 		return err
 	}
-	if err := c.confirm(fmt.Sprintf("Delete %s (%s)?", v.Name, v.scopeLabel())); err != nil {
+	if err := c.confirm(fmt.Sprintf("Delete %s?", v.Name)); err != nil {
 		return err
 	}
-	path, err := c.orgPath("/env/" + v.ID)
+	path, err := c.accountPath("/env/" + v.ID)
 	if err != nil {
 		return err
 	}
 	if err := c.call(http.MethodDelete, path, nil, nil); err != nil {
 		return err
 	}
-	return c.done(nil, "Deleted %s (%s).", v.Name, v.scopeLabel())
+	return c.done(nil, "Deleted %s.", v.Name)
 }

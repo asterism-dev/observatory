@@ -80,7 +80,7 @@ func newTestCLI(t *testing.T, h *fakeHub) (c *cli, stdout, stderr *bytes.Buffer)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
-	for _, k := range []string{"OBSERVATORY_HUB", "OBSERVATORY_ORG", "OBSERVATORY_TOKEN"} {
+	for _, k := range []string{"OBSERVATORY_HUB", "OBSERVATORY_ORG", "OBSERVATORY_ACCOUNT", "OBSERVATORY_TOKEN"} {
 		t.Setenv(k, "")
 	}
 	stdout, stderr = new(bytes.Buffer), new(bytes.Buffer)
@@ -117,7 +117,8 @@ func newTestCLI(t *testing.T, h *fakeHub) (c *cli, stdout, stderr *bytes.Buffer)
 	return c, stdout, stderr
 }
 
-const meOneOrgBody = `{"user":{"id":"u1","email":"ada@example.com","name":"Ada Lovelace","platformAdmin":false},"orgs":[{"id":"o1","name":"orga","personal":false,"role":"owner"}]}`
+const meOneOrgBody = `{"user":{"id":"u1","email":"ada@example.com","name":"Ada Lovelace","platformAdmin":false},"orgs":[{"id":"o1","name":"orga","personal":false,"role":"owner"}],` +
+	`"accounts":[{"id":"a1","orgId":"o1","name":"default","platform":false,"role":"admin","permissions":[]}]}`
 
 func meOneOrg(h *fakeHub) { h.on("GET /api/me", 200, meOneOrgBody) }
 

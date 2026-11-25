@@ -1,12 +1,13 @@
-ID:          i-app
-Ref:         backend/app
-Description: Web app
-Visibility:  team backend
-Recipe:      r3
-Latest:      sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-Size:        150.0 MiB
-Tags:        latest=sha256:aaaaaaaaaaaa, v1=sha256:bbbbbbbbbbbb
-Last build:  succeeded
-Automatic:   weekly, on base change, revision r3 needs approval (image auto --approve)
-Auto error:  automatic rebuild failed: secret org/NPM_TOKEN no longer exists
-Created:     4 h ago
+ID:           i-app
+Ref:          default/app
+Description:  Web app
+Created by:   Grace Hopper
+Recipe:       r3
+Latest:       sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Size:         150.0 MiB
+Version tags: latest=sha256:aaaaaaaaaaaa, v1=sha256:bbbbbbbbbbbb
+Tags:         team=web
+Last build:   succeeded
+Automatic:    weekly, on base change, revision r3 needs approval (image auto --approve)
+Auto error:   automatic rebuild failed: secret NPM_TOKEN no longer exists
+Created:      4 h ago

@@ -9,14 +9,14 @@ const (
 	netN1       = `{"id":"n1","name":"front","subnet":"10.1.0.0/24","vmCount":2,"canUse":true,"canDelete":true}`
 	netN2       = `{"id":"n2","name":"back","subnet":"10.2.0.0/24","vmCount":0,"canUse":true,"canDelete":false}`
 	vmOnN1      = `{"id":"v1","name":"dev","state":"running","networks":[{"id":"n1","name":"front","ip":"10.1.0.2"}]}`
-	netPutRoute = "PUT /api/orgs/o1/vms/v1/networks"
+	netPutRoute = "PUT /api/accounts/a1/vms/v1/networks"
 )
 
 func networkHub(t *testing.T) (*fakeHub, *cli, func() string, func() string) {
 	h := newFakeHub(t)
 	meOneOrg(h)
-	h.on("GET /api/orgs/o1/vms", 200, `{"vms":[`+vmOnN1+`],"nodes":[]}`)
-	h.on("GET /api/orgs/o1/networks", 200, `[`+netN1+`,`+netN2+`]`)
+	h.on("GET /api/accounts/a1/vms", 200, `{"vms":[`+vmOnN1+`],"nodes":[]}`)
+	h.on("GET /api/accounts/a1/networks", 200, `[`+netN1+`,`+netN2+`]`)
 	c, out, errb := newTestCLI(t, h)
 	return h, c, out.String, errb.String
 }
@@ -62,7 +62,7 @@ func TestNetworkAttachDetachJSONPrintsVM(t *testing.T) {
 
 func TestNetworkDetachKeepsOthers(t *testing.T) {
 	h, c, _, errb := networkHub(t)
-	h.on("GET /api/orgs/o1/vms", 200, `{"vms":[{"id":"v1","name":"dev","networks":[{"id":"n1"},{"id":"n2"}]}],"nodes":[]}`)
+	h.on("GET /api/accounts/a1/vms", 200, `{"vms":[{"id":"v1","name":"dev","networks":[{"id":"n1"},{"id":"n2"}]}],"nodes":[]}`)
 	h.on(netPutRoute, 200, vmOnN1)
 	if code := run(c, []string{"network", "detach", "front", "dev"}); code != 0 {
 		t.Fatal(code, errb())
@@ -84,14 +84,14 @@ func TestNetworkDetachNotAttached(t *testing.T) {
 
 func TestNetworkCreateBody(t *testing.T) {
 	h, c, _, errb := networkHub(t)
-	h.on("POST /api/orgs/o1/networks", 201, netN2)
+	h.on("POST /api/accounts/a1/networks", 201, netN2)
 	if code := run(c, []string{"network", "create", "back", "--subnet", "10.2.0.0/24"}); code != 0 {
 		t.Fatal(code, errb())
 	}
 	if code := run(c, []string{"network", "create", "back"}); code != 0 {
 		t.Fatal(code, errb())
 	}
-	calls := h.calls("POST /api/orgs/o1/networks")
+	calls := h.calls("POST /api/accounts/a1/networks")
 	if calls[0].Body != `{"name":"back","subnet":"10.2.0.0/24"}` || calls[1].Body != `{"name":"back","subnet":""}` {
 		t.Errorf("bodies %s %s", calls[0].Body, calls[1].Body)
 	}
@@ -99,11 +99,11 @@ func TestNetworkCreateBody(t *testing.T) {
 
 func TestNetworkDeleteConfirms(t *testing.T) {
 	h, c, _, errb := networkHub(t)
-	h.on("DELETE /api/orgs/o1/networks/n1", 204, "")
+	h.on("DELETE /api/accounts/a1/networks/n1", 204, "")
 	if code := run(c, []string{"network", "delete", "front"}); code != 2 {
 		t.Fatal(code, errb())
 	}
-	if len(h.calls("DELETE /api/orgs/o1/networks/n1")) != 0 {
+	if len(h.calls("DELETE /api/accounts/a1/networks/n1")) != 0 {
 		t.Fatal("DELETE without confirmation")
 	}
 	if code := run(c, []string{"network", "delete", "front", "--yes"}); code != 0 {

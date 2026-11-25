@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 )
@@ -151,6 +152,15 @@ type orgJSON struct {
 	Role     string `json:"role"`
 }
 
+type accountJSON struct {
+	ID          string   `json:"id"`
+	OrgID       string   `json:"orgId"`
+	Name        string   `json:"name"`
+	Platform    bool     `json:"platform"`
+	Role        string   `json:"role"`
+	Permissions []string `json:"permissions"`
+}
+
 type meJSON struct {
 	User struct {
 		ID            string `json:"id"`
@@ -158,7 +168,8 @@ type meJSON struct {
 		Name          string `json:"name"`
 		PlatformAdmin bool   `json:"platformAdmin"`
 	} `json:"user"`
-	Orgs []orgJSON `json:"orgs"`
+	Orgs     []orgJSON     `json:"orgs"`
+	Accounts []accountJSON `json:"accounts"`
 }
 
 func (c *cli) me(raw *json.RawMessage) (meJSON, error) {
@@ -174,6 +185,17 @@ func (c *cli) me(raw *json.RawMessage) (meJSON, error) {
 		return me, err
 	}
 	return me, nil
+}
+
+func (c *cli) cachedMe() (meJSON, error) {
+	if c.meCache != nil {
+		return *c.meCache, nil
+	}
+	me, err := c.me(nil)
+	if err == nil {
+		c.meCache = &me
+	}
+	return me, err
 }
 
 func findOrg(orgs []orgJSON, key string) (orgJSON, error) {
@@ -198,12 +220,31 @@ func findOrg(orgs []orgJSON, key string) (orgJSON, error) {
 	return orgJSON{}, usagef("several orgs are named %q, pass the ID: %s", key, strings.Join(ids, ", "))
 }
 
-// pickOrg applies --org > OBSERVATORY_ORG > config > the only org.
+func accountByID(accounts []accountJSON, id string) (accountJSON, bool) {
+	i := slices.IndexFunc(accounts, func(a accountJSON) bool { return a.ID == id })
+	if i < 0 {
+		return accountJSON{}, false
+	}
+	return accounts[i], true
+}
+
+// selection lists the {org, account} keys of --org/--account, the environment and the config, highest precedence first.
+func (c *cli) selection() [][2]string {
+	return [][2]string{{c.g.org, c.g.account}, {c.getenv("OBSERVATORY_ORG"), c.getenv("OBSERVATORY_ACCOUNT")}, {c.cfg.Org, c.cfg.Account}}
+}
+
+// pickOrg applies --org > OBSERVATORY_ORG > config, where an account ID at a level implies its org, then the personal org, then the only org.
 func (c *cli) pickOrg(me meJSON) (orgJSON, error) {
-	for _, key := range []string{c.g.org, c.getenv("OBSERVATORY_ORG"), c.cfg.Org} {
-		if key != "" {
-			return findOrg(me.Orgs, key)
+	for _, l := range c.selection() {
+		if l[0] != "" {
+			return findOrg(me.Orgs, l[0])
 		}
+		if a, ok := accountByID(me.Accounts, l[1]); ok && a.OrgID != "" {
+			return findOrg(me.Orgs, a.OrgID)
+		}
+	}
+	if i := slices.IndexFunc(me.Orgs, func(o orgJSON) bool { return o.Personal }); i >= 0 {
+		return me.Orgs[i], nil
 	}
 	switch len(me.Orgs) {
 	case 0:
@@ -218,11 +259,59 @@ func (c *cli) pickOrg(me meJSON) (orgJSON, error) {
 	return orgJSON{}, usagef("several orgs; pass --org or run observatory org use <org>: %s", strings.Join(names, ", "))
 }
 
+// pickAccount applies --account > OBSERVATORY_ACCOUNT > config > the org's default account; an org chosen at a
+// higher level than any account means that org's default.
+func (c *cli) pickAccount(me meJSON) (accountJSON, error) {
+	org, orgErr := c.pickOrg(me)
+	for _, l := range c.selection() {
+		if l[1] == "" {
+			if l[0] != "" {
+				break
+			}
+			continue
+		}
+		if a, ok := accountByID(me.Accounts, l[1]); ok {
+			if l[0] != "" && a.OrgID != org.ID {
+				return accountJSON{}, usagef("account %s is not in org %s", l[1], l[0])
+			}
+			return a, nil
+		}
+		if orgErr != nil {
+			return accountJSON{}, orgErr
+		}
+		for _, a := range me.Accounts {
+			if a.OrgID == org.ID && a.Name == l[1] {
+				return a, nil
+			}
+		}
+		return accountJSON{}, notFoundf("account %q not found in org %s", l[1], org.Name)
+	}
+	if orgErr != nil {
+		return accountJSON{}, orgErr
+	}
+	var first *accountJSON
+	for i, a := range me.Accounts {
+		if a.OrgID != org.ID {
+			continue
+		}
+		if a.Name == "default" {
+			return a, nil
+		}
+		if first == nil {
+			first = &me.Accounts[i]
+		}
+	}
+	if first == nil {
+		return accountJSON{}, fmt.Errorf("you have no account in org %s; ask an org admin to bind you to one", org.Name)
+	}
+	return *first, nil
+}
+
 func (c *cli) currentOrg() (orgJSON, error) {
 	if c.org != nil {
 		return *c.org, nil
 	}
-	me, err := c.me(nil)
+	me, err := c.cachedMe()
 	if err != nil {
 		return orgJSON{}, err
 	}
@@ -230,14 +319,39 @@ func (c *cli) currentOrg() (orgJSON, error) {
 	if err != nil {
 		return o, err
 	}
-	c.org, c.userID = &o, me.User.ID
+	c.org = &o
 	return o, nil
 }
 
+func (c *cli) currentAccount() (accountJSON, error) {
+	if c.account != nil {
+		return *c.account, nil
+	}
+	me, err := c.cachedMe()
+	if err != nil {
+		return accountJSON{}, err
+	}
+	a, err := c.pickAccount(me)
+	if err != nil {
+		return a, err
+	}
+	c.account = &a
+	return a, nil
+}
+
+// orgPath addresses org administration; resources live in accounts (accountPath).
 func (c *cli) orgPath(rest string) (string, error) {
 	o, err := c.currentOrg()
 	if err != nil {
 		return "", err
 	}
 	return "/api/orgs/" + o.ID + rest, nil
+}
+
+func (c *cli) accountPath(rest string) (string, error) {
+	a, err := c.currentAccount()
+	if err != nil {
+		return "", err
+	}
+	return "/api/accounts/" + a.ID + rest, nil
 }

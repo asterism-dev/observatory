@@ -15,7 +15,7 @@ const (
 
 func snapHub(t *testing.T) (*fakeHub, *cli, func() string, func() string) {
 	h, c, out, errb := vmHub(t, oneNode)
-	h.on("GET /api/orgs/o1/vms/v1/snapshots", 200, `[`+snapA+`,`+snapB+`]`)
+	h.on("GET /api/accounts/a1/vms/v1/snapshots", 200, `[`+snapA+`,`+snapB+`]`)
 	return h, c, out, errb
 }
 
@@ -40,9 +40,9 @@ func TestSnapshotCreateWait(t *testing.T) {
 		{"error", "node disconnected mid-snapshot", 1},
 	} {
 		h, c, _, errb := vmHub(t, oneNode)
-		h.on("POST /api/orgs/o1/vms/v1/snapshots", 201, snapState("creating", ""))
+		h.on("POST /api/accounts/a1/vms/v1/snapshots", 201, snapState("creating", ""))
 		var n atomic.Int32
-		h.onFunc("GET /api/orgs/o1/vms/v1/snapshots", func(w http.ResponseWriter, r *http.Request) {
+		h.onFunc("GET /api/accounts/a1/vms/v1/snapshots", func(w http.ResponseWriter, r *http.Request) {
 			if n.Add(1) == 1 {
 				w.Write([]byte("[" + snapState("creating", "") + "]"))
 				return
@@ -52,7 +52,7 @@ func TestSnapshotCreateWait(t *testing.T) {
 		if code := run(c, []string{"snapshot", "create", "dev", "snap", "--memory", "--wait"}); code != tc.code {
 			t.Fatal(code, errb())
 		}
-		if got := h.calls("POST /api/orgs/o1/vms/v1/snapshots")[0].Body; got != `{"name":"snap","memory":true}` {
+		if got := h.calls("POST /api/accounts/a1/vms/v1/snapshots")[0].Body; got != `{"name":"snap","memory":true}` {
 			t.Errorf("body %s", got)
 		}
 		if !strings.Contains(errb(), tc.errText) {
@@ -63,7 +63,7 @@ func TestSnapshotCreateWait(t *testing.T) {
 
 func TestSnapshotRestoreConfirmsAndBody(t *testing.T) {
 	h, c, _, errb := snapHub(t)
-	const post = "POST /api/orgs/o1/vms/v1/snapshots/s1/restore"
+	const post = "POST /api/accounts/a1/vms/v1/snapshots/s1/restore"
 	h.on(post, 200, vmDev)
 	if code := run(c, []string{"snapshot", "restore", "dev", "clean"}); code != 2 {
 		t.Fatal(code, errb())
@@ -85,9 +85,9 @@ func TestSnapshotRestoreWait(t *testing.T) {
 		s := strings.Replace(vmDev, `"state":"running"`, `"state":"`+state+`"`, 1)
 		return strings.Replace(s, `"disks":[]`, `"disks":[],"restoring":`+strconv.FormatBool(restoring), 1)
 	}
-	h.on("POST /api/orgs/o1/vms/v1/snapshots/s1/restore", 200, vm(true, "running"))
+	h.on("POST /api/accounts/a1/vms/v1/snapshots/s1/restore", 200, vm(true, "running"))
 	var n atomic.Int32
-	h.onFunc("GET /api/orgs/o1/vms/v1", func(w http.ResponseWriter, r *http.Request) {
+	h.onFunc("GET /api/accounts/a1/vms/v1", func(w http.ResponseWriter, r *http.Request) {
 		switch n.Add(1) {
 		case 1, 2:
 			w.Write([]byte(vm(true, "running")))
@@ -109,10 +109,10 @@ func TestSnapshotRestoreWaitFromSuspended(t *testing.T) {
 	h := newFakeHub(t)
 	meOneOrg(h)
 	suspended := strings.Replace(vmDev, `"state":"running"`, `"state":"suspended"`, 1)
-	h.on("GET /api/orgs/o1/vms", 200, `{"vms":[`+suspended+`],"nodes":[]}`)
-	h.on("GET /api/orgs/o1/vms/v1/snapshots", 200, `[`+snapA+`]`)
-	h.on("POST /api/orgs/o1/vms/v1/snapshots/s1/restore", 200, suspended)
-	h.on("GET /api/orgs/o1/vms/v1", 200, vmDev)
+	h.on("GET /api/accounts/a1/vms", 200, `{"vms":[`+suspended+`],"nodes":[]}`)
+	h.on("GET /api/accounts/a1/vms/v1/snapshots", 200, `[`+snapA+`]`)
+	h.on("POST /api/accounts/a1/vms/v1/snapshots/s1/restore", 200, suspended)
+	h.on("GET /api/accounts/a1/vms/v1", 200, vmDev)
 	c, _, errb := newTestCLI(t, h)
 	if code := run(c, []string{"snapshot", "restore", "dev", "clean", "-y", "--restart", "--wait", "--timeout", "1s"}); code != 0 {
 		t.Fatal(code, errb.String())
@@ -121,8 +121,8 @@ func TestSnapshotRestoreWaitFromSuspended(t *testing.T) {
 
 func TestSnapshotRestoreWaitError(t *testing.T) {
 	h, c, _, errb := snapHub(t)
-	h.on("POST /api/orgs/o1/vms/v1/snapshots/s1/restore", 200, vmDev)
-	h.on("GET /api/orgs/o1/vms/v1", 200, strings.Replace(vmDev, `"state":"running"`, `"state":"error","error":"restore failed"`, 1))
+	h.on("POST /api/accounts/a1/vms/v1/snapshots/s1/restore", 200, vmDev)
+	h.on("GET /api/accounts/a1/vms/v1", 200, strings.Replace(vmDev, `"state":"running"`, `"state":"error","error":"restore failed"`, 1))
 	if code := run(c, []string{"snapshot", "restore", "dev", "clean", "-y", "--wait"}); code != 1 || !strings.Contains(errb(), "restore failed") {
 		t.Fatal(code, errb())
 	}
@@ -131,23 +131,23 @@ func TestSnapshotRestoreWaitError(t *testing.T) {
 func TestSnapshotForkWait(t *testing.T) {
 	h, c, _, errb := snapHub(t)
 	nv := strings.NewReplacer(`"id":"v1"`, `"id":"v9"`, `"name":"dev"`, `"name":"dev2"`)
-	h.on("POST /api/orgs/o1/vms/v1/snapshots/s1/fork", 201, strings.Replace(nv.Replace(vmDev), `"state":"running"`, `"state":"creating"`, 1))
-	h.on("GET /api/orgs/o1/vms/v9", 200, nv.Replace(vmDev))
+	h.on("POST /api/accounts/a1/vms/v1/snapshots/s1/fork", 201, strings.Replace(nv.Replace(vmDev), `"state":"running"`, `"state":"creating"`, 1))
+	h.on("GET /api/accounts/a1/vms/v9", 200, nv.Replace(vmDev))
 	if code := run(c, []string{"snapshot", "fork", "dev", "clean", "dev2", "--wait"}); code != 0 {
 		t.Fatal(code, errb())
 	}
-	if got := h.calls("POST /api/orgs/o1/vms/v1/snapshots/s1/fork")[0].Body; got != `{"name":"dev2","memory":false}` {
+	if got := h.calls("POST /api/accounts/a1/vms/v1/snapshots/s1/fork")[0].Body; got != `{"name":"dev2","memory":false}` {
 		t.Errorf("body %s", got)
 	}
-	if len(h.calls("GET /api/orgs/o1/vms/v9")) == 0 {
+	if len(h.calls("GET /api/accounts/a1/vms/v9")) == 0 {
 		t.Error("new VM not polled")
 	}
 }
 
 func TestSnapshotDeleteConfirms(t *testing.T) {
 	h, c, _, _ := snapHub(t)
-	h.on("DELETE /api/orgs/o1/vms/v1/snapshots/s1", 204, "")
-	if code := run(c, []string{"snapshot", "delete", "dev", "clean"}); code != 2 || len(h.calls("DELETE /api/orgs/o1/vms/v1/snapshots/s1")) != 0 {
+	h.on("DELETE /api/accounts/a1/vms/v1/snapshots/s1", 204, "")
+	if code := run(c, []string{"snapshot", "delete", "dev", "clean"}); code != 2 || len(h.calls("DELETE /api/accounts/a1/vms/v1/snapshots/s1")) != 0 {
 		t.Fatal(code)
 	}
 	if code := run(c, []string{"snapshot", "delete", "dev", "clean", "--yes"}); code != 0 {

@@ -8,16 +8,17 @@ import (
 )
 
 type networkJSON struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Subnet  string `json:"subnet"`
-	VMCount int    `json:"vmCount"`
+	ID      string            `json:"id"`
+	Name    string            `json:"name"`
+	Subnet  string            `json:"subnet"`
+	VMCount int               `json:"vmCount"`
+	Tags    map[string]string `json:"tags"`
 }
 
 func networkCommands() []command {
 	return []command{
 		{"network list", "", "list networks", cmdNetworkList},
-		{"network create", "<name> [--subnet CIDR]", "create a network", cmdNetworkCreate},
+		{"network create", "<name> [--subnet CIDR] [--tag k=v]...", "create a network", cmdNetworkCreate},
 		{"network delete", "<net>", "delete a network", cmdNetworkDelete},
 		{"network attach", "<net> <vm> [--restart]", "attach a VM to a network", cmdNetworkAttach},
 		{"network detach", "<net> <vm> [--restart]", "detach a VM from a network", cmdNetworkDetach},
@@ -27,7 +28,7 @@ func networkCommands() []command {
 func (c *cli) networkList() ([]networkJSON, json.RawMessage, error) {
 	var l []networkJSON
 	var raw json.RawMessage
-	path, err := c.orgPath("/networks")
+	path, err := c.accountPath("/networks")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -74,19 +75,21 @@ func cmdNetworkList(c *cli, args []string) error {
 func cmdNetworkCreate(c *cli, args []string) error {
 	fs := c.flags("network create")
 	subnet := fs.String("subnet", "", "subnet `CIDR` (default: automatic)")
+	tags := addTagFlag(fs)
 	pos, err := c.parse(fs, args, 1, 1)
 	if err != nil {
 		return err
 	}
-	path, err := c.orgPath("/networks")
+	path, err := c.accountPath("/networks")
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
 	err = c.call(http.MethodPost, path, struct {
-		Name   string `json:"name"`
-		Subnet string `json:"subnet"`
-	}{pos[0], *subnet}, &raw)
+		Name   string            `json:"name"`
+		Subnet string            `json:"subnet"`
+		Tags   map[string]string `json:"tags,omitempty"`
+	}{pos[0], *subnet, tags}, &raw)
 	if err != nil {
 		return err
 	}
@@ -109,7 +112,7 @@ func cmdNetworkDelete(c *cli, args []string) error {
 	if err := c.confirm(fmt.Sprintf("Delete network %s?", n.Name)); err != nil {
 		return err
 	}
-	path, err := c.orgPath("/networks/" + n.ID)
+	path, err := c.accountPath("/networks/" + n.ID)
 	if err != nil {
 		return err
 	}

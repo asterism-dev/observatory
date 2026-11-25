@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -189,11 +190,142 @@ func cmdOrgUse(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	c.cfg.Org = o.ID
+	// The org's default account applies from now on, not one chosen in another org.
+	c.cfg.Org, c.cfg.Account = o.ID, ""
 	if err := saveConfig(c.cfgDir, c.cfg); err != nil {
 		return err
 	}
 	return c.done(nil, "Default org is now %s.", o.Name)
+}
+
+func orgName(me meJSON, id string) string {
+	if i := slices.IndexFunc(me.Orgs, func(o orgJSON) bool { return o.ID == id }); i >= 0 {
+		return me.Orgs[i].Name
+	}
+	return "platform"
+}
+
+func cmdAccountList(c *cli, args []string) error {
+	if _, err := c.parse(c.flags("account list"), args, 0, 0); err != nil {
+		return err
+	}
+	me, err := c.cachedMe()
+	if err != nil {
+		return err
+	}
+	cur, _ := c.pickAccount(me)
+	rows := make([][]string, len(me.Accounts))
+	for i, a := range me.Accounts {
+		mark := ""
+		if a.ID == cur.ID {
+			mark = "*"
+		}
+		rows[i] = []string{mark, a.Name, orgName(me, a.OrgID), a.ID, a.Role}
+	}
+	raw, err := json.Marshal(me.Accounts)
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, []string{"", "name", "org", "id", "role"}, rows)
+}
+
+func cmdAccountUse(c *cli, args []string) error {
+	pos, err := c.parse(c.flags("account use"), args, 1, 1)
+	if err != nil {
+		return err
+	}
+	me, err := c.cachedMe()
+	if err != nil {
+		return err
+	}
+	c.g.account = pos[0]
+	a, err := c.pickAccount(me)
+	if err != nil {
+		return err
+	}
+	c.cfg.Account = a.ID
+	if a.OrgID != "" {
+		c.cfg.Org = a.OrgID
+	}
+	if err := saveConfig(c.cfgDir, c.cfg); err != nil {
+		return err
+	}
+	return c.done(nil, "Default account is now %s (%s).", a.Name, orgName(me, a.OrgID))
+}
+
+func cmdAccountShow(c *cli, args []string) error {
+	if _, err := c.parse(c.flags("account show"), args, 0, 0); err != nil {
+		return err
+	}
+	a, err := c.currentAccount()
+	if err != nil {
+		return err
+	}
+	me, err := c.cachedMe()
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	return c.emitKV(raw, [][2]string{
+		{"name", a.Name}, {"id", a.ID}, {"org", orgName(me, a.OrgID)}, {"role", orDash(a.Role)},
+		{"permissions", strings.Join(a.Permissions, ", ")},
+	})
+}
+
+func cmdAccountCreate(c *cli, args []string) error {
+	pos, err := c.parse(c.flags("account create"), args, 1, 1)
+	if err != nil {
+		return err
+	}
+	path, err := c.orgPath("/accounts")
+	if err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	if err := c.call(http.MethodPost, path, map[string]string{"name": pos[0]}, &raw); err != nil {
+		return err
+	}
+	var a ref
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return err
+	}
+	return c.done(raw, "Account %s created (%s).", a.Name, a.ID)
+}
+
+func cmdAccountRename(c *cli, args []string) error {
+	pos, err := c.parse(c.flags("account rename"), args, 2, 2)
+	if err != nil {
+		return err
+	}
+	a, err := c.findOrgAccount(pos[0])
+	if err != nil {
+		return err
+	}
+	if err := c.simpleCall(http.MethodPatch, "/accounts/"+a.ID, map[string]string{"name": pos[1]}); err != nil {
+		return err
+	}
+	return c.done(nil, "Account %s renamed to %s.", a.Name, pos[1])
+}
+
+func cmdAccountDelete(c *cli, args []string) error {
+	pos, err := c.parse(c.flags("account delete"), args, 1, 1)
+	if err != nil {
+		return err
+	}
+	a, err := c.findOrgAccount(pos[0])
+	if err != nil {
+		return err
+	}
+	if err := c.confirm(fmt.Sprintf("Delete account %s?", a.Name)); err != nil {
+		return err
+	}
+	if err := c.simpleCall(http.MethodDelete, "/accounts/"+a.ID, nil); err != nil {
+		return err
+	}
+	return c.done(nil, "Account %s deleted.", a.Name)
 }
 
 func cmdOrgShow(c *cli, args []string) error {

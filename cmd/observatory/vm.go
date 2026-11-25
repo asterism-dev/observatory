@@ -11,23 +11,22 @@ import (
 )
 
 type vmJSON struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	State       string `json:"state"`
-	Power       string `json:"power"`
-	StopMode    string `json:"stopMode"`
-	Error       string `json:"error"`
-	IP          string `json:"ip"`
-	MgmtIP      string `json:"mgmtIP"`
-	DNSName     string `json:"dnsName"`
-	Image       string `json:"image"`
-	ImageRef    string `json:"imageRef"`
-	ImageDigest string `json:"imageDigest"` // the version; Image ends with what the node pulled, an index's amd64 child
-	Owner       struct {
-		Kind, ID, Name string
-	} `json:"owner"`
-	Node     ref `json:"node"`
-	Networks []struct {
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	State       string            `json:"state"`
+	Power       string            `json:"power"`
+	StopMode    string            `json:"stopMode"`
+	Error       string            `json:"error"`
+	IP          string            `json:"ip"`
+	MgmtIP      string            `json:"mgmtIP"`
+	DNSName     string            `json:"dnsName"`
+	Image       string            `json:"image"`
+	ImageRef    string            `json:"imageRef"`
+	ImageDigest string            `json:"imageDigest"` // the version; Image ends with what the node pulled, an index's amd64 child
+	CreatedBy   ref               `json:"createdBy"`
+	Tags        map[string]string `json:"tags"`
+	Node        ref               `json:"node"`
+	Networks    []struct {
 		ID      string `json:"id"`
 		Name    string `json:"name"`
 		IP      string `json:"ip"`
@@ -62,7 +61,7 @@ func vmCommands() []command {
 	return []command{
 		{"vm list", "[--deleted]", "list VMs (--deleted: deleted VMs)", cmdVMListCmd},
 		{"vm show", "<vm>", "show a VM", cmdVMShow},
-		{"vm create", "<name> [flags]", "create a VM", cmdVMCreate},
+		{"vm create", "<name> [--tag k=v]... [flags]", "create a VM", cmdVMCreate},
 		power("vm start", "start a stopped VM", "running"),
 		power("vm resume", "resume a paused or hibernated VM", "running"),
 		power("vm pause", "pause a running VM", "paused"),
@@ -81,7 +80,7 @@ func vmCommands() []command {
 func (c *cli) vmList() (vmList, json.RawMessage, error) {
 	var l vmList
 	var raw json.RawMessage
-	path, err := c.orgPath("/vms")
+	path, err := c.accountPath("/vms")
 	if err != nil {
 		return l, nil, err
 	}
@@ -111,7 +110,7 @@ func (c *cli) findVM(key string) (vmJSON, error) {
 	return l.VMs[i], nil
 }
 
-func (c *cli) vmPath(id, rest string) (string, error) { return c.orgPath("/vms/" + id + rest) }
+func (c *cli) vmPath(id, rest string) (string, error) { return c.accountPath("/vms/" + id + rest) }
 
 func (c *cli) waitVMState(id string, want ...string) (json.RawMessage, error) {
 	path, err := c.vmPath(id, "")
@@ -177,12 +176,12 @@ func cmdVMListCmd(c *cli, args []string) error {
 		if v.LegacyRuntime {
 			state += " (recreate)"
 		}
-		rows[i] = []string{v.Name, state, c.ownerLabel(v.Owner.Kind, v.Owner.ID, v.Owner.Name), v.Node.Name, v.size(), orDash(v.IP)}
+		rows[i] = []string{v.Name, state, v.CreatedBy.Name, v.Node.Name, v.size(), orDash(v.IP)}
 		if withDeleteAt {
 			rows[i] = append(rows[i], c.deleteAtLabel(v.DeleteAt))
 		}
 	}
-	cols := []string{"name", "state", "owner", "node", "size", "ip"}
+	cols := []string{"name", "state", "created by", "node", "size", "ip"}
 	if withDeleteAt {
 		cols = append(cols, "delete at")
 	}
@@ -248,7 +247,7 @@ func cmdVMShow(c *cli, args []string) error {
 		state += " - old guest runtime, recreate this VM"
 	}
 	return c.emitKV(raw, [][2]string{
-		{"name", v.Name}, {"state", state}, {"owner", c.ownerLabel(v.Owner.Kind, v.Owner.ID, v.Owner.Name)}, {"node", v.Node.Name},
+		{"name", v.Name}, {"state", state}, {"created by", v.CreatedBy.Name}, {"tags", tagsLabel(v.Tags)}, {"node", v.Node.Name},
 		{"size", v.size()}, {"dns", v.DNSName}, {"ip", orDash(v.IP)},
 		{"networks", orDash(strings.Join(nets, ", "))}, {"disks", orDash(strings.Join(disks, ", "))},
 		{"auto-suspend", suspend}, {"delete at", c.deleteAtLabel(v.DeleteAt)}, {"image", image}, {"digest", digest}, {"created", ago(c.now(), v.CreatedAt)},
@@ -258,22 +257,18 @@ func cmdVMShow(c *cli, args []string) error {
 func cmdVMCreate(c *cli, args []string) error {
 	fs := c.flags("vm create")
 	node := fs.String("node", "", "node `NAME|ID` (default: the only node)")
-	team := fs.String("team", "", "team `NAME|ID` to own the VM (default: you)")
 	cpus := fs.Int("cpus", 2, "vCPUs")
 	memory := fs.String("memory", "4G", "memory, e.g. 4G or 512M")
 	disk := fs.Int("disk", 20, "disk size in GB")
-	image := fs.String("image", "", "image `REF` (default: the owner's default image)")
+	image := fs.String("image", "", "image `REF` (default: the account's default image)")
 	deleteAfter := fs.String("delete-after", "", "delete the VM automatically after `30m|1h|2d` or at an RFC 3339 time")
 	wait := fs.Bool("wait", false, "wait until the VM is running")
+	tags := addTagFlag(fs)
 	pos, err := c.parse(fs, args, 1, 1)
 	if err != nil {
 		return err
 	}
 	memMB, err := parseMemory(*memory)
-	if err != nil {
-		return err
-	}
-	_, teamID, err := c.resolveScope(scopeFlags{"private", *team})
 	if err != nil {
 		return err
 	}
@@ -298,29 +293,21 @@ func cmdVMCreate(c *cli, args []string) error {
 		}
 		return usagef("several nodes; pass --node: %s", strings.Join(names, ", "))
 	}
-	type owner struct {
-		Kind   string  `json:"kind"`
-		TeamID *string `json:"teamId,omitempty"`
-	}
-	o := owner{"user", nil}
-	if teamID != nil {
-		o = owner{"team", teamID}
-	}
-	path, err := c.orgPath("/vms")
+	path, err := c.accountPath("/vms")
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
 	err = c.call(http.MethodPost, path, struct {
-		Name        string `json:"name"`
-		Owner       owner  `json:"owner"`
-		NodeID      string `json:"nodeId"`
-		CPUs        int    `json:"cpus"`
-		MemoryMB    int    `json:"memoryMB"`
-		DiskGB      int    `json:"diskGB"`
-		Image       string `json:"image,omitempty"`
-		DeleteAfter string `json:"deleteAfter,omitempty"`
-	}{pos[0], o, nodeID, *cpus, memMB, *disk, *image, *deleteAfter}, &raw)
+		Name        string            `json:"name"`
+		NodeID      string            `json:"nodeId"`
+		CPUs        int               `json:"cpus"`
+		MemoryMB    int               `json:"memoryMB"`
+		DiskGB      int               `json:"diskGB"`
+		Image       string            `json:"image,omitempty"`
+		DeleteAfter string            `json:"deleteAfter,omitempty"`
+		Tags        map[string]string `json:"tags,omitempty"`
+	}{pos[0], nodeID, *cpus, memMB, *disk, *image, *deleteAfter, tags}, &raw)
 	if err != nil {
 		return err
 	}
@@ -575,10 +562,8 @@ func cmdVMIntegrations(c *cli, args []string) error {
 	}
 	var l struct {
 		Integrations []struct {
-			Kind     string `json:"kind"`
-			Scope    string `json:"scope"`
-			TeamName string `json:"teamName"`
-			Mode     string `json:"mode"`
+			Kind string `json:"kind"`
+			Mode string `json:"mode"`
 		} `json:"integrations"`
 	}
 	_, raw, err := c.vmGet(pos[0], "/integrations", &l)
@@ -587,11 +572,7 @@ func cmdVMIntegrations(c *cli, args []string) error {
 	}
 	rows := make([][]string, len(l.Integrations))
 	for i, g := range l.Integrations {
-		scope := "–"
-		if g.Scope != "" {
-			scope = scopeLabel(g.Scope, g.TeamName)
-		}
-		rows[i] = []string{g.Kind, scope, orDash(g.Mode)}
+		rows[i] = []string{g.Kind, orDash(g.Mode)}
 	}
-	return c.emit(raw, []string{"kind", "scope", "mode"}, rows)
+	return c.emit(raw, []string{"kind", "mode"}, rows)
 }

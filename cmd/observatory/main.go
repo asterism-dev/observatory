@@ -21,9 +21,9 @@ import (
 )
 
 type globals struct {
-	hub, org  string
-	json, yes bool
-	timeout   time.Duration
+	hub, org, account string
+	json, yes         bool
+	timeout           time.Duration
 }
 
 type cli struct {
@@ -46,7 +46,9 @@ type cli struct {
 	cfgDir         string
 	cfg            config
 	org            *orgJSON
-	userID         string
+	account        *accountJSON
+	meCache        *meJSON
+	memberCache    []memberJSON
 	warnedExpiry   bool
 	progressWhat   string
 	lastProgress   string
@@ -94,7 +96,13 @@ func commands() []command {
 		{"org create", "<name>", "create an org", cmdOrgCreate},
 		{"org rename", "<name>", "rename the current org", cmdOrgRename},
 		{"org audit", "[flags]", "show the org's audit log", cmdOrgAudit},
-	}, vmCommands(), connectCommands(), deviceCommands(), snapshotCommands(), diskCommands(), networkCommands(), varCommands(), integrationCommands(), imageCommands(), nodeCommands(), orgCommands())
+		{"account list", "", "list your accounts", cmdAccountList},
+		{"account use", "<account>", "set the default account (and its org)", cmdAccountUse},
+		{"account show", "", "show the current account and your permissions in it", cmdAccountShow},
+		{"account create", "<name>", "create an account in the org", cmdAccountCreate},
+		{"account rename", "<account> <name>", "rename an account of the org", cmdAccountRename},
+		{"account delete", "<account>", "delete an empty account of the org", cmdAccountDelete},
+	}, vmCommands(), connectCommands(), deviceCommands(), snapshotCommands(), diskCommands(), networkCommands(), varCommands(), integrationCommands(), imageCommands(), nodeCommands(), tagCommands(), orgCommands())
 }
 
 func main() {
@@ -143,6 +151,7 @@ func run(c *cli, args []string) int {
 		fmt.Fprintf(c.stderr, "observatory: %v\n", err)
 		return 1
 	}
+	c.org, c.account, c.meCache, c.memberCache = nil, nil, nil, nil
 	err = cmd.fn(c, rest)
 	if err == nil && cmd.path != "update" && cmd.path != "version" && cmd.path != "help" {
 		c.updateHint()
@@ -201,7 +210,7 @@ func (c *cli) help(w io.Writer, noun string) {
 		}
 	}
 	tw.Flush()
-	fmt.Fprintln(w, "\nglobal flags: --hub URL, --org NAME|ID, --json, --yes/-y, --timeout DURATION (default 5m), --help")
+	fmt.Fprintln(w, "\nglobal flags: --hub URL, --org NAME|ID, --account NAME|ID, --json, --yes/-y, --timeout DURATION (default 5m), --help")
 }
 
 func cmdHelp(c *cli, args []string) error {
@@ -217,6 +226,7 @@ func (c *cli) flags(path string) *flag.FlagSet {
 	fs.SetOutput(c.stderr)
 	fs.StringVar(&c.g.hub, "hub", c.hub(), "hub `URL`")
 	fs.StringVar(&c.g.org, "org", c.g.org, "org `NAME|ID`")
+	fs.StringVar(&c.g.account, "account", c.g.account, "account `NAME|ID`")
 	fs.BoolVar(&c.g.json, "json", false, "print the API's JSON")
 	fs.BoolVar(&c.g.yes, "yes", false, "confirm without asking")
 	fs.BoolVar(&c.g.yes, "y", false, "short for --yes")
