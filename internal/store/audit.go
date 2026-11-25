@@ -105,6 +105,7 @@ const (
 	ActionDashboardUpdate     = "dashboard:update"
 	ActionDashboardDelete     = "dashboard:delete"
 	ActionLogsRead            = "logs:read"
+	ActionAccountsMigrated    = "accounts:migrated"
 )
 
 type AuditEntry struct {

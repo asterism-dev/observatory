@@ -54,7 +54,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := db.Migrate(ctx, cfg.DatabaseURL); err != nil {
+	if err := db.Migrate(ctx, cfg.DatabaseURL, db.Hook{After: 34, Run: accounts.Materialize}); err != nil {
 		return err
 	}
 	pool, err := db.Open(ctx, cfg.DatabaseURL)
