@@ -134,7 +134,7 @@ func (s *Store) AcceptInvite(ctx context.Context, token string, userID uuid.UUID
 		bindings := inv.Bindings
 		if len(bindings) == 0 {
 			var def uuid.UUID
-			if err := tx.q.QueryRow(ctx, "SELECT id FROM accounts WHERE org_id = $1 AND team_id IS NULL AND name = 'default'", inv.OrgID).Scan(&def); err != nil {
+			if err := tx.q.QueryRow(ctx, "SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'", inv.OrgID).Scan(&def); err != nil {
 				return err
 			}
 			bindings = []InviteBinding{{Account: def, Builtin: "member"}}

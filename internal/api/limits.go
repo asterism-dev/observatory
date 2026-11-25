@@ -7,7 +7,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -64,7 +63,7 @@ func limitDetails(l store.Limits) map[string]any {
 
 func (h *api) getLimits(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjLimits, "limit:read") {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/limits", "limit:read") {
 		return
 	}
 	ls, err := h.store.Limits(r.Context(), m.Org.ID)
@@ -80,7 +79,7 @@ func (h *api) commitLimits(w http.ResponseWriter, r *http.Request, org uuid.UUID
 		if err := tx.SetLimits(r.Context(), org, scope, l); err != nil {
 			return err
 		}
-		e := auditEntry(r, &org, store.ActionLimitSet, authz.ObjLimits+"/"+scope, store.ResultAllowed)
+		e := auditEntry(r, &org, store.ActionLimitSet, "org/limits"+"/"+scope, store.ResultAllowed)
 		e.Details = limitDetails(l)
 		return tx.Audit(r.Context(), e)
 	}) {

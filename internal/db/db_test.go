@@ -3,9 +3,12 @@ package db_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/asterism-dev/observatory/internal/accounts"
@@ -77,8 +80,8 @@ func TestMigrateResumesAfterFailedHook(t *testing.T) {
 	if err := db.Migrate(ctx, url, hook); err != nil {
 		t.Fatal(err)
 	}
-	if v := version(t, pool); v != 38 || calls != 2 {
-		t.Fatalf("version %d, hook calls %d; want 38, 2", v, calls)
+	if v := version(t, pool); v != 39 || calls != 2 {
+		t.Fatalf("version %d, hook calls %d; want 39, 2", v, calls)
 	}
 }
 
@@ -112,7 +115,85 @@ func TestImageDefaultsPerAccountMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err := pool.QueryRow(ctx, `SELECT count(DISTINCT account_id) FROM image_defaults WHERE scope = 'org' AND team_id IS NULL`).Scan(&n); err != nil || n != 3 {
+	if err := pool.QueryRow(ctx, `SELECT count(DISTINCT account_id) FROM image_defaults`).Scan(&n); err != nil || n != 3 {
 		t.Fatalf("defaults kept: %d %v", n, err)
+	}
+}
+
+func TestMigrateFromOldModel(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.NewAt(t, 34)
+	id := func(sql string, args ...any) uuid.UUID {
+		t.Helper()
+		var v uuid.UUID
+		if err := pool.QueryRow(ctx, sql, args...).Scan(&v); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		return v
+	}
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	owner := id(`INSERT INTO users (subject, email, name) VALUES ('o', 'o@x.io', 'o') RETURNING id`)
+	member := id(`INSERT INTO users (subject, email, name) VALUES ('m', 'm@x.io', 'm') RETURNING id`)
+	org := id(`INSERT INTO orgs (name) VALUES ('acme') RETURNING id`)
+	exec(`INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'owner'), ($1, $3, 'member')`, org, owner, member)
+	team := id(`INSERT INTO teams (org_id, name) VALUES ($1, 'ml') RETURNING id`, org)
+	exec(`INSERT INTO team_members (team_id, user_id, admin) VALUES ($1, $2, false)`, team, member)
+	def := id(`SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'`, org)
+	ml := id(`SELECT id FROM accounts WHERE team_id = $1`, team)
+	node := id(`INSERT INTO nodes (org_id, name) VALUES ($1, 'n') RETURNING id`, org)
+	vm := id(`INSERT INTO vms (org_id, node_id, team_id, name, cpus, memory_mb, disk_gb) VALUES ($1, $2, $3, 'tv', 1, 512, 5) RETURNING id`, org, node, team)
+	role := id(`INSERT INTO roles (org_id, name) VALUES ($1, 'ops') RETURNING id`, org)
+	exec(`INSERT INTO role_rules (role_id, position, effect, object, action) VALUES ($1, 0, 'allow', 'org/vms/*', 'vm:power')`, role)
+	exec(`INSERT INTO role_bindings (org_id, subject, role_id) VALUES ($1, 'team:' || $2::text, $3)`, org, team, role)
+	env := func(scope string, user *uuid.UUID) uuid.UUID {
+		return id(`INSERT INTO env_vars (org_id, kind, scope, user_id, name, nonce, ciphertext, created_by, updated_by)
+			VALUES ($1, 'secret', $2, $3, 'TOKEN', '\x00', '\x00', $4, $4) RETURNING id`, org, scope, user, owner)
+	}
+	orgEnv, memberEnv := env("org", nil), env("user", &member)
+
+	if err := db.Migrate(ctx, pool.Config().ConnString(), db.Hook{After: 34, Run: accounts.Materialize}); err != nil {
+		t.Fatal(err)
+	}
+	if v := version(t, pool); v != 39 {
+		t.Fatalf("version %d, want 39", v)
+	}
+
+	type binding struct {
+		acc, user uuid.UUID
+		grant     string
+	}
+	rows, _ := pool.Query(ctx, `SELECT account_id, user_id, coalesce(builtin, role_id::text) FROM account_bindings`)
+	got, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (b binding, err error) {
+		err = r.Scan(&b.acc, &b.user, &b.grant)
+		return
+	})
+	want := []binding{{def, member, "member"}, {ml, member, "member"}, {def, member, role.String()}, {ml, member, role.String()}}
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("bindings = %+v %v, want %+v", got, err, want)
+	}
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			t.Errorf("missing binding %+v", w)
+		}
+	}
+	var vmAcc uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT account_id FROM vms WHERE id = $1`, vm).Scan(&vmAcc); err != nil || vmAcc != ml {
+		t.Errorf("team VM account = %v %v, want %v", vmAcc, err, ml)
+	}
+	var orgName, memberName string
+	if err := pool.QueryRow(ctx, `SELECT (SELECT name FROM env_vars WHERE id = $1), (SELECT name FROM env_vars WHERE id = $2)`, orgEnv, memberEnv).Scan(&orgName, &memberName); err != nil {
+		t.Fatal(err)
+	}
+	if memberName != "TOKEN" || orgName != "TOKEN_ORG" {
+		t.Errorf("env names: org %q, member %q", orgName, memberName)
+	}
+	var gone bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('teams') IS NULL AND to_regclass('role_bindings') IS NULL`).Scan(&gone); err != nil || !gone {
+		t.Errorf("old tables still there: %v", err)
 	}
 }

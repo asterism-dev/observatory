@@ -88,9 +88,10 @@ func TestDiskNamesLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := mustCreateDisk(t, e, e.disk("data", nil, 1))
-	if _, err := e.s.CreateDisk(ctx, e.disk("data", &e.team.ID, 1)); !errors.Is(err, store.ErrConflict) {
+	if _, err := e.s.CreateDisk(ctx, e.disk("data", nil, 1)); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate: %v", err)
 	}
+	mustCreateDisk(t, e, e.disk("data", &e.team.ID, 1))
 	if _, err := e.s.CreateDisk(ctx, store.Disk{OrgID: other.ID, AccountID: otherAcc, Name: "data", SizeGB: 1, CreatedBy: e.user}); err != nil {
 		t.Fatalf("other org: %v", err)
 	}

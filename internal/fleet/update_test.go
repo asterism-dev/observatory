@@ -140,7 +140,7 @@ func TestRegisterStoresHypervisor(t *testing.T) {
 
 func TestUpdateRunHappyPath(t *testing.T) {
 	e, ns := updEnv(t, "n1", "n2")
-	v1, v2 := e.vm(e.org.ID, ns[0].ID, "a", &e.owner, nil), e.vm(e.org.ID, ns[1].ID, "b", &e.owner, nil)
+	v1, v2 := e.vm(e.org.ID, ns[0].ID, "a", nil), e.vm(e.org.ID, ns[1].ID, "b", nil)
 	run := e.start(ns...)
 	if run.State != "running" || run.StartedBy != e.owner || len(run.Nodes) != 2 || run.Nodes[0].ID != ns[0].ID {
 		t.Fatalf("run %+v", run)
@@ -195,7 +195,7 @@ func TestUpdateIgnoresOldVersionReconnect(t *testing.T) {
 
 func TestUpdateWaitsForVMStatusesAfterReconnect(t *testing.T) {
 	e, ns := updEnv(t, "n1")
-	v := e.vm(e.org.ID, ns[0].ID, "a", &e.owner, nil)
+	v := e.vm(e.org.ID, ns[0].ID, "a", nil)
 	if err := e.s.SetVMStatus(context.Background(), ns[0].ID, running(v)); err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func TestUpdateWaitsForVMStatusesAfterReconnect(t *testing.T) {
 func TestUpdateJudgesOnlyStatesWrittenOnNewConnection(t *testing.T) {
 	e, ns := updEnv(t, "n1")
 	fleet.SetVMErrorGrace(e.f, 50*time.Millisecond)
-	v := e.vm(e.org.ID, ns[0].ID, "web", &e.owner, nil)
+	v := e.vm(e.org.ID, ns[0].ID, "web", nil)
 	if err := e.s.SetVMStatus(context.Background(), ns[0].ID, running(v)); err != nil {
 		t.Fatal(err)
 	}
@@ -240,8 +240,8 @@ func TestUpdateJudgesOnlyStatesWrittenOnNewConnection(t *testing.T) {
 
 func TestStatusSeenOnlyWhenStored(t *testing.T) {
 	e, ns := updEnv(t, "n1")
-	bad := e.vm(e.org.ID, ns[0].ID, "bad", &e.owner, nil)
-	good := e.vm(e.org.ID, ns[0].ID, "good", &e.owner, nil)
+	bad := e.vm(e.org.ID, ns[0].ID, "bad", nil)
+	good := e.vm(e.org.ID, ns[0].ID, "good", nil)
 	// Postgres rejects NUL bytes in text, so this status write fails.
 	ns[0].conn.send(proto.Message{Type: "status", Status: &proto.VMStatus{ID: bad.ID.String(), State: proto.StateError, Error: "a\x00b"}})
 	ns[0].conn.send(proto.Message{Type: "status", Status: &proto.VMStatus{ID: good.ID.String(), State: proto.StateRunning}})
@@ -286,7 +286,7 @@ func TestUpdateFailsOnEmptyReport(t *testing.T) {
 func TestUpdateFailsOnVMError(t *testing.T) {
 	e, ns := updEnv(t, "n1")
 	fleet.SetVMErrorGrace(e.f, 50*time.Millisecond)
-	v := e.vm(e.org.ID, ns[0].ID, "web", &e.owner, nil)
+	v := e.vm(e.org.ID, ns[0].ID, "web", nil)
 	e.start(ns...)
 	ns[0].conn.awaitUpdate()
 	e.back(ns[0], version.Version, proto.VMStatus{ID: v.ID.String(), State: proto.StateError, Error: "boom"})
@@ -300,7 +300,7 @@ func TestUpdateFailsOnVMError(t *testing.T) {
 func TestUpdateToleratesTransientVMError(t *testing.T) {
 	e, ns := updEnv(t, "n1")
 	fleet.SetVMErrorGrace(e.f, time.Second)
-	v := e.vm(e.org.ID, ns[0].ID, "web", &e.owner, nil)
+	v := e.vm(e.org.ID, ns[0].ID, "web", nil)
 	e.start(ns...)
 	ns[0].conn.awaitUpdate()
 	e.back(ns[0], version.Version, proto.VMStatus{ID: v.ID.String(), State: proto.StateError, Error: "storage not ready"})
@@ -317,7 +317,7 @@ func TestUpdateToleratesTransientVMError(t *testing.T) {
 func TestUpdateTimeoutNamesLastVMError(t *testing.T) {
 	e, ns := updEnv(t, "n1")
 	fleet.SetUpdateTimeouts(e.f, 2*time.Second, 50*time.Millisecond, 10*time.Millisecond)
-	v := e.vm(e.org.ID, ns[0].ID, "web", &e.owner, nil)
+	v := e.vm(e.org.ID, ns[0].ID, "web", nil)
 	e.start(ns...)
 	ns[0].conn.awaitUpdate()
 	e.back(ns[0], version.Version, proto.VMStatus{ID: v.ID.String(), State: proto.StateError, Error: "storage unreachable"})
@@ -339,7 +339,7 @@ func TestUpdateTimesOut(t *testing.T) {
 func TestUpdateTimesOutWaitingForVMs(t *testing.T) {
 	e, ns := updEnv(t, "n1")
 	fleet.SetUpdateTimeouts(e.f, 2*time.Second, 50*time.Millisecond, 10*time.Millisecond)
-	e.vm(e.org.ID, ns[0].ID, "web", &e.owner, nil)
+	e.vm(e.org.ID, ns[0].ID, "web", nil)
 	e.start(ns...)
 	ns[0].conn.awaitUpdate()
 	e.back(ns[0], version.Version)
@@ -476,8 +476,8 @@ func (e *env) power(v store.VM, p proto.Power) {
 
 func TestUpdateSettlesVMsByPower(t *testing.T) {
 	e, ns := updEnv(t, "n1")
-	stopped, paused := e.vm(e.org.ID, ns[0].ID, "stopped", &e.owner, nil), e.vm(e.org.ID, ns[0].ID, "paused", &e.owner, nil)
-	hib, hibStopped := e.vm(e.org.ID, ns[0].ID, "hib", &e.owner, nil), e.vm(e.org.ID, ns[0].ID, "hib-stopped", &e.owner, nil)
+	stopped, paused := e.vm(e.org.ID, ns[0].ID, "stopped", nil), e.vm(e.org.ID, ns[0].ID, "paused", nil)
+	hib, hibStopped := e.vm(e.org.ID, ns[0].ID, "hib", nil), e.vm(e.org.ID, ns[0].ID, "hib-stopped", nil)
 	e.power(paused, proto.PowerPaused)
 	e.power(hib, proto.PowerHibernated)
 	e.power(hibStopped, proto.PowerHibernated)
@@ -497,7 +497,7 @@ func TestUpdateSettlesVMsByPower(t *testing.T) {
 func TestUpdateWaitsForVMInItsPowerState(t *testing.T) {
 	e, ns := updEnv(t, "n1")
 	fleet.SetUpdateTimeouts(e.f, 2*time.Second, 50*time.Millisecond, 10*time.Millisecond)
-	v := e.vm(e.org.ID, ns[0].ID, "paused", &e.owner, nil)
+	v := e.vm(e.org.ID, ns[0].ID, "paused", nil)
 	e.power(v, proto.PowerPaused)
 	e.start(ns...)
 	ns[0].conn.awaitUpdate()
@@ -509,7 +509,7 @@ func TestUpdateWaitsForVMInItsPowerState(t *testing.T) {
 
 func TestUpdateIgnoresVMDeletedMidUpdate(t *testing.T) {
 	e, ns := updEnv(t, "n1")
-	v := e.vm(e.org.ID, ns[0].ID, "web", &e.owner, nil)
+	v := e.vm(e.org.ID, ns[0].ID, "web", nil)
 	e.start(ns...)
 	ns[0].conn.awaitUpdate()
 	e.back(ns[0], version.Version)
@@ -536,7 +536,7 @@ func TestUpdateCancelDuringLastNodeEndsDone(t *testing.T) {
 
 func TestUpdateSurvivesReconnectDuringVMWait(t *testing.T) {
 	e, ns := updEnv(t, "n1")
-	v := e.vm(e.org.ID, ns[0].ID, "web", &e.owner, nil)
+	v := e.vm(e.org.ID, ns[0].ID, "web", nil)
 	e.start(ns...)
 	ns[0].conn.awaitUpdate()
 	e.back(ns[0], version.Version)

@@ -415,7 +415,7 @@ func TestVMIntegrationsLine(t *testing.T) {
 	e.addMember(org, carol, store.RoleMember)
 	e.bindRule(org, acc, bob, "allow", "compute:vm:read")
 	node := e.enrolledNode(ownerTok, org, "n1")
-	vm := struct{ ID string }{e.legacyVM(org, alice.ID, node, "v")}
+	vm := struct{ ID string }{e.vmBy(org, alice.ID, node, "v")}
 	id := e.connect(ownerTok, org, githubBody(""))
 	path := vmsPath(acc) + "/" + vm.ID + "/integrations"
 
@@ -443,7 +443,7 @@ func TestVMEgressInfoCountsIntegrations(t *testing.T) {
 	alice, ownerTok := e.user("alice")
 	org := e.createOrg(ownerTok, "Acme")
 	node := e.enrolledNode(ownerTok, org, "n1")
-	vm := struct{ ID string }{e.legacyVM(org, alice.ID, node, "v")}
+	vm := struct{ ID string }{e.vmBy(org, alice.ID, node, "v")}
 	id := e.connect(ownerTok, org, githubBody(""))
 	type info struct {
 		Secrets int

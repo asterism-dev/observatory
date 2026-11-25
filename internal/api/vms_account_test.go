@@ -73,13 +73,12 @@ func TestCreateVMInAccount(t *testing.T) {
 		t.Fatalf("created: %+v", v)
 	}
 	var account, createdBy uuid.UUID
-	var owned bool
-	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by, user_id IS NOT NULL OR team_id IS NOT NULL FROM vms WHERE id = $1`, v.ID).
-		Scan(&account, &createdBy, &owned); err != nil {
+	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by FROM vms WHERE id = $1`, v.ID).
+		Scan(&account, &createdBy); err != nil {
 		t.Fatal(err)
 	}
-	if account != ml || createdBy != bob.ID || owned {
-		t.Fatalf("row: account %s createdBy %s owned %v", account, createdBy, owned)
+	if account != ml || createdBy != bob.ID {
+		t.Fatalf("row: account %s createdBy %s", account, createdBy)
 	}
 	if got := e.listVMs(carolTok, ml); len(got.VMs) != 1 || got.VMs[0].ID != v.ID || got.VMs[0].CanPower {
 		t.Fatalf("viewer list: %+v", got)
@@ -213,41 +212,19 @@ func TestForkIntoAccount(t *testing.T) {
 	var f struct{ ID, AccountID string }
 	decode(t, rec, &f)
 	var account, createdBy uuid.UUID
-	var owned bool
-	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by, user_id IS NOT NULL OR team_id IS NOT NULL FROM vms WHERE id = $1`, f.ID).
-		Scan(&account, &createdBy, &owned); err != nil {
+	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by FROM vms WHERE id = $1`, f.ID).
+		Scan(&account, &createdBy); err != nil {
 		t.Fatal(err)
 	}
-	if f.AccountID != ml.String() || account != ml || createdBy != bob.ID || owned {
-		t.Fatalf("fork row: %+v account %s createdBy %s owned %v", f, account, createdBy, owned)
+	if f.AccountID != ml.String() || account != ml || createdBy != bob.ID {
+		t.Fatalf("fork row: %+v account %s createdBy %s", f, account, createdBy)
 	}
 }
 
-// createTeam makes an old-model team, whose account the triggers create, for legacy team-scoped fixtures.
-func (e *env) createTeam(_ string, org uuid.UUID, name string) uuid.UUID {
+// vmBy is a VM of org's default account created by owner behind the API.
+func (e *env) vmBy(org uuid.UUID, owner uuid.UUID, node, name string) string {
 	e.t.Helper()
-	var team uuid.UUID
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO teams (org_id, name) VALUES ($1, $2) RETURNING id`, org, name).Scan(&team); err != nil {
-		e.t.Fatal(err)
-	}
-	e.reload()
-	e.reloadIAM()
-	return team
-}
-
-func (e *env) teamAccount(team uuid.UUID) uuid.UUID {
-	e.t.Helper()
-	var acc uuid.UUID
-	if err := e.pool.QueryRow(context.Background(), `SELECT id FROM accounts WHERE team_id = $1`, team).Scan(&acc); err != nil {
-		e.t.Fatal(err)
-	}
-	return acc
-}
-
-// legacyVM is a VM with an old-model user owner, for the env and integration views that move to accounts later.
-func (e *env) legacyVM(org uuid.UUID, owner uuid.UUID, node, name string) string {
-	e.t.Helper()
-	v, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, AccountID: e.orgAccount(org), NodeID: uuid.MustParse(node), UserID: &owner,
+	v, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, AccountID: e.orgAccount(org), NodeID: uuid.MustParse(node),
 		Name: name, CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: owner})
 	if err != nil {
 		e.t.Fatal(err)

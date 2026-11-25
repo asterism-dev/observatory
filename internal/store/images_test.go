@@ -14,7 +14,7 @@ import (
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
-func newImageEnv(t *testing.T) (*store.Store, store.Org, uuid.UUID, store.Team) {
+func newImageEnv(t *testing.T) (*store.Store, store.Org, uuid.UUID, store.Account) {
 	t.Helper()
 	s, u, org, team := newEnvStore(t)
 	return s, org, u.User.ID, team
@@ -35,15 +35,11 @@ func TestImageNameUniquePerAccount(t *testing.T) {
 	s := store.New(pool).WithMasterKey(testKey(1))
 	a := login(t, s, "a").User.ID
 	org := mustCreateOrg(t, s, "I", a)
-	team, err := s.CreateTeam(ctx, org.ID, "core")
+	team, err := s.CreateAccount(ctx, org.ID, "core", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	def := defaultAccount(t, s, org.ID)
-	var core uuid.UUID
-	if err := pool.QueryRow(ctx, "SELECT id FROM accounts WHERE team_id = $1", team.ID).Scan(&core); err != nil {
-		t.Fatal(err)
-	}
+	def, core := defaultAccount(t, s, org.ID), team.ID
 	for _, acc := range []uuid.UUID{def, core} {
 		if _, err := s.CreateImage(ctx, store.Image{OrgID: org.ID, AccountID: acc, Name: "tools", Tags: map[string]string{"k": "v"}, CreatedBy: a}); err != nil {
 			t.Fatalf("%s: %v", acc, err)
@@ -93,7 +89,7 @@ func TestRecipeRevisionsIncrement(t *testing.T) {
 			t.Fatalf("revision %d: got %d, %v", want, n, err)
 		}
 	}
-	cur, _ := s.Image(ctx, org.ID, img.ID)
+	cur, _ := s.AnyImage(ctx, img.ID)
 	if cur.RecipeRevision == nil || *cur.RecipeRevision != 2 {
 		t.Fatalf("current: %v", cur.RecipeRevision)
 	}
@@ -336,12 +332,7 @@ func TestOrgImageUsageCountsSharedLayersOnce(t *testing.T) {
 func TestLimitsImageStorage(t *testing.T) {
 	ctx := context.Background()
 	s, org, user, team := newImageEnv(t)
-	snap, err := s.AccountSnapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	teamAcc, _ := snap.OfTeam(team.ID)
-	teamScope := store.AccountScope(teamAcc)
+	teamScope := store.AccountScope(team.ID)
 	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{ImageStorageGB: ip(10)}); err != nil {
 		t.Fatal(err)
 	}
@@ -439,14 +430,14 @@ func TestImageSourceRoundTrip(t *testing.T) {
 	if err := s.SetImageSource(ctx, img.ID, want, user); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := s.Image(ctx, org.ID, img.ID)
+	got, _ := s.AnyImage(ctx, img.ID)
 	if got.Source != want || got.AutoBy == nil || *got.AutoBy != user || got.AutoError != "" {
 		t.Fatalf("got %+v", got)
 	}
 	if err := s.SetImageSource(ctx, img.ID, store.ImageSource{}, user); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.Image(ctx, org.ID, img.ID)
+	got, _ = s.AnyImage(ctx, img.ID)
 	if got.Source != (store.ImageSource{}) {
 		t.Fatalf("not cleared: %+v", got.Source)
 	}
@@ -467,14 +458,14 @@ func TestSetImageSourceDropsForeignApproval(t *testing.T) {
 	if err := s.SetImageSource(ctx, img.ID, src, a); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := s.Image(ctx, org.ID, img.ID)
+	got, _ := s.AnyImage(ctx, img.ID)
 	if got.AutoRevision == nil || got.AutoApprovedAt == nil {
 		t.Fatalf("same user lost approval: %+v", got)
 	}
 	if err := s.SetImageSource(ctx, img.ID, src, b); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.Image(ctx, org.ID, img.ID)
+	got, _ = s.AnyImage(ctx, img.ID)
 	if got.AutoRevision != nil || got.AutoApprovedAt != nil || got.AutoBy == nil || *got.AutoBy != b {
 		t.Fatalf("foreign approval kept: %+v", got)
 	}

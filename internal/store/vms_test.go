@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -20,7 +19,7 @@ type vmEnv struct {
 	pool *pgxpool.Pool
 	org  store.Org
 	user uuid.UUID
-	team store.Team
+	team store.Account
 	node store.Node
 	// acc is the org's default account, teamAcc the team's account.
 	acc, teamAcc uuid.UUID
@@ -33,7 +32,10 @@ func newVMEnv(t *testing.T) vmEnv {
 	s := store.New(pool)
 	a := login(t, s, "a")
 	org, _ := s.CreateOrg(ctx, "A", a.User.ID)
-	team, _ := s.CreateTeam(ctx, org.ID, "core")
+	team, err := s.CreateAccount(ctx, org.ID, "core", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	node, tok, err := s.CreateNode(ctx, store.Node{OrgID: org.ID, Name: "n1", CreatedBy: a.User.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -45,9 +47,7 @@ func newVMEnv(t *testing.T) vmEnv {
 	if err := pool.QueryRow(ctx, "SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'", org.ID).Scan(&e.acc); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT id FROM accounts WHERE team_id = $1", team.ID).Scan(&e.teamAcc); err != nil {
-		t.Fatal(err)
-	}
+	e.teamAcc = team.ID
 	return e
 }
 
@@ -110,7 +110,7 @@ func TestVMLimitsPerAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stored uuid.UUID
-	if err := e.pool.QueryRow(ctx, "SELECT account_id FROM limits WHERE scope = $1", "account:"+ml.String()).Scan(&stored); err != nil || stored != ml {
+	if err := e.pool.QueryRow(ctx, "SELECT account_id FROM limits WHERE account_id = $1", ml).Scan(&stored); err != nil || stored != ml {
 		t.Fatalf("account limit row: %v %v", stored, err)
 	}
 	if err := e.s.SetLimits(ctx, e.org.ID, "account:"+uuid.NewString(), store.Limits{VMCount: ip(1)}); !errors.Is(err, store.ErrNotFound) {
@@ -125,7 +125,7 @@ func TestVMLimitsPerAccount(t *testing.T) {
 		}
 	}
 	v, err := e.s.CreateVM(ctx, inML("m1"))
-	if err != nil || v.AccountID != ml || v.UserID != nil || v.TeamID != nil || v.CreatedBy != e.user {
+	if err != nil || v.AccountID != ml || v.CreatedBy != e.user {
 		t.Fatalf("ml vm: %+v %v", v, err)
 	}
 	var le *store.LimitError
@@ -244,7 +244,7 @@ func TestVMLifecycleAndNodeScoping(t *testing.T) {
 	if err := e.s.DeleteVM(ctx, e.org.ID, vm.ID, nil, store.DeleteReasonUser); err != nil {
 		t.Fatal(err)
 	}
-	if vms, _ := e.s.VMs(ctx, e.org.ID); len(vms) != 0 {
+	if vms, _ := e.s.AccountVMs(ctx, e.acc); len(vms) != 0 {
 		t.Fatalf("left: %+v", vms)
 	}
 }
@@ -256,7 +256,7 @@ func TestVMOwnerRemovalKeepsVM(t *testing.T) {
 	b := login(t, e.s, "b")
 	execSQL(t, e.pool, `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')`, e.org.ID, b.User.ID)
 	v := e.vm("bvm", nil, 1, 1, 1)
-	v.UserID = &b.User.ID
+	v.CreatedBy = b.User.ID
 	vm, err := e.s.CreateVM(ctx, v)
 	if err != nil {
 		t.Fatal(err)
@@ -266,35 +266,6 @@ func TestVMOwnerRemovalKeepsVM(t *testing.T) {
 	}
 	if _, err := e.s.VM(ctx, e.org.ID, vm.ID); err != nil {
 		t.Fatalf("vm gone: %v", err)
-	}
-}
-
-func TestPolicySnapshotLoadsVMs(t *testing.T) {
-	ctx := context.Background()
-	e := newVMEnv(t)
-	uv, teamv := e.vm("u", nil, 1, 1, 1), e.vm("t", &e.team.ID, 1, 1, 1)
-	uv.UserID, teamv.TeamID = &e.user, &e.team.ID
-	u, err := e.s.CreateVM(ctx, uv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tv, err := e.s.CreateVM(ctx, teamv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := e.s.PolicySnapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[uuid.UUID]authz.VMRef{}
-	for _, v := range p.VMs {
-		got[v.ID] = v
-	}
-	if r := got[u.ID]; r.OrgID != e.org.ID || r.UserID == nil || *r.UserID != e.user || r.TeamID != nil {
-		t.Errorf("user vm: %+v", r)
-	}
-	if r := got[tv.ID]; r.OrgID != e.org.ID || r.TeamID == nil || *r.TeamID != e.team.ID || r.UserID != nil {
-		t.Errorf("team vm: %+v", r)
 	}
 }
 

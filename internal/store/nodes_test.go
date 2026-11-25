@@ -105,7 +105,7 @@ func TestDeleteNodeWithVM(t *testing.T) {
 	a := login(t, s, "a")
 	org, _ := s.CreateOrg(ctx, "A", a.User.ID)
 	n, _, _ := s.CreateNode(ctx, store.Node{OrgID: org.ID, Name: "n", CreatedBy: a.User.ID})
-	if _, err := pool.Exec(ctx, "INSERT INTO vms (org_id, node_id, user_id, name, cpus, memory_mb, disk_gb) VALUES ($1, $2, $3, 'v', 1, 512, 5)", org.ID, n.ID, a.User.ID); err != nil {
+	if _, err := pool.Exec(ctx, "INSERT INTO vms (org_id, node_id, account_id, name, cpus, memory_mb, disk_gb) VALUES ($1, $2, $3, 'v', 1, 512, 5)", org.ID, n.ID, n.AccountID); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.DeleteNode(ctx, n.AccountID, n.ID); !errors.Is(err, store.ErrConflict) {

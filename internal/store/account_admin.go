@@ -22,12 +22,12 @@ var (
 
 // OrgAccounts lists the accounts of org by name.
 func (s *Store) OrgAccounts(ctx context.Context, org uuid.UUID) ([]Account, error) {
-	rows, err := s.q.Query(ctx, "SELECT id, org_id, team_id, name, platform FROM accounts WHERE org_id = $1 ORDER BY name, id", org)
+	rows, err := s.q.Query(ctx, "SELECT id, org_id, name, platform FROM accounts WHERE org_id = $1 ORDER BY name, id", org)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (a Account, err error) {
-		err = r.Scan(&a.ID, &a.OrgID, &a.TeamID, &a.Name, &a.Platform)
+		err = r.Scan(&a.ID, &a.OrgID, &a.Name, &a.Platform)
 		return
 	})
 }
@@ -43,7 +43,7 @@ func (s *Store) CreateAccount(ctx context.Context, org uuid.UUID, name string, s
 			return err
 		}
 		_, err = tx.q.Exec(ctx, `INSERT INTO account_shares (owner_account_id, grantees, effect, actions, resources)
-			SELECT id, ARRAY[$2::uuid], 'allow', $3, $4 FROM accounts WHERE org_id = $1 AND team_id IS NULL AND name = 'default'`,
+			SELECT id, ARRAY[$2::uuid], 'allow', $3, $4 FROM accounts WHERE org_id = $1 AND name = 'default'`,
 			org, a.ID, shared, []string{"obs:*:${account}:*"})
 		return err
 	})

@@ -333,8 +333,8 @@ func TestStoragePortsExhausted(t *testing.T) {
 	vm := mustStoppedVM(t, e, "v", nil)
 	d := mustCreateDisk(t, e, e.disk("d", nil, 1))
 	execSQL(t, e.pool, `
-		WITH fill AS (INSERT INTO disks (org_id, user_id, name, size_gb, created_by)
-			SELECT $1, $2, 'fill-' || p, 1, $2 FROM generate_series($3::int, $4::int) p RETURNING id, name)
+		WITH fill AS (INSERT INTO disks (org_id, account_id, name, size_gb, created_by)
+			SELECT $1, (SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'), 'fill-' || p, 1, $2 FROM generate_series($3::int, $4::int) p RETURNING id, name)
 		INSERT INTO disk_exports (disk_id, node_id, port, key_id, nonce, sealed)
 		SELECT id, $5, substr(name, 6)::int, 'k', '', '' FROM fill`,
 		e.org.ID, e.user, netaddr.StoragePortFirst, netaddr.StoragePortLast, e.node.ID)

@@ -23,7 +23,6 @@ type VM struct {
 	ID, OrgID, NodeID  uuid.UUID
 	AccountID          uuid.UUID
 	Tags               map[string]string
-	UserID, TeamID     *uuid.UUID // the old owner model; VMs created in an account have neither
 	Name               string
 	CPUs, MemoryMB     int
 	DiskGB             int
@@ -56,10 +55,10 @@ const (
 	VMKindBuilder = "builder"
 )
 
-const vmColumns = "id, org_id, node_id, user_id, team_id, name, cpus, memory_mb, disk_gb, power, coalesce(stop_mode, ''), generation, provisioned, state, error, ip, mgmt_ip, coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, auto_suspend_minutes, wake_seq, image, restore_state, legacy_runtime, coalesce(image_ref, ''), coalesce(image_digest, ''), image_id, coalesce(image_source, ''), kind, delete_at, coalesce(account_id, '00000000-0000-0000-0000-000000000000'::uuid), tags"
+const vmColumns = "id, org_id, node_id, name, cpus, memory_mb, disk_gb, power, coalesce(stop_mode, ''), generation, provisioned, state, error, ip, mgmt_ip, coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, auto_suspend_minutes, wake_seq, image, restore_state, legacy_runtime, coalesce(image_ref, ''), coalesce(image_digest, ''), image_id, coalesce(image_source, ''), kind, delete_at, account_id, tags"
 
 func scanVM(row pgx.Row) (v VM, err error) {
-	err = row.Scan(&v.ID, &v.OrgID, &v.NodeID, &v.UserID, &v.TeamID, &v.Name, &v.CPUs, &v.MemoryMB, &v.DiskGB,
+	err = row.Scan(&v.ID, &v.OrgID, &v.NodeID, &v.Name, &v.CPUs, &v.MemoryMB, &v.DiskGB,
 		&v.Power, &v.StopMode, &v.Generation, &v.Provisioned, &v.State, &v.Error, &v.IP, &v.MgmtIP, &v.CreatedBy, &v.CreatedAt, &v.AutoSuspendMinutes, &v.WakeSeq, &v.Image, &v.RestoreState, &v.LegacyRuntime, &v.ImageRef, &v.ImageDigest, &v.ImageID, &v.ImageSource, &v.Kind, &v.DeleteAt, &v.AccountID, &v.Tags)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
@@ -105,16 +104,12 @@ func (u Limits) plus(a Limits) Limits {
 		SnapshotCount: add(u.SnapshotCount, a.SnapshotCount)}
 }
 
-// ownerAccount is the account the old model's ownership implies: the team's, else the org's default account.
-func (s *Store) ownerAccount(ctx context.Context, orgID uuid.UUID, teamID *uuid.UUID) (uuid.UUID, error) {
-	var acc *uuid.UUID
-	if err := s.q.QueryRow(ctx, "SELECT account_for($1, $2, false)", orgID, teamID).Scan(&acc); err != nil {
-		return uuid.Nil, err
+func (s *Store) defaultAccount(ctx context.Context, orgID uuid.UUID) (acc uuid.UUID, err error) {
+	err = s.q.QueryRow(ctx, "SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'", orgID).Scan(&acc)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
 	}
-	if acc == nil {
-		return uuid.Nil, ErrNotFound
-	}
-	return *acc, nil
+	return
 }
 
 // checkAccountLimits checks that the account belongs to the org and that adding add stays within the org and account limits.
@@ -122,12 +117,11 @@ func (s *Store) checkAccountLimits(ctx context.Context, orgID, account uuid.UUID
 	var org, acc Limits
 	var hasOrg, hasAcc bool
 	err := s.q.QueryRow(ctx, `
-		SELECT o.vcpu, o.ram_mb, o.disk_gb, o.vm_count, o.snapshot_count, o.scope IS NOT NULL,
-			a.vcpu, a.ram_mb, a.disk_gb, a.vm_count, a.snapshot_count, a.scope IS NOT NULL
+		SELECT o.vcpu, o.ram_mb, o.disk_gb, o.vm_count, o.snapshot_count, o.org_id IS NOT NULL,
+			a.vcpu, a.ram_mb, a.disk_gb, a.vm_count, a.snapshot_count, a.org_id IS NOT NULL
 		FROM accounts acc
-		LEFT JOIN limits o ON o.org_id = acc.org_id AND o.scope = 'org'
-		-- Migrated team limits keep their team scope but name the account.
-		LEFT JOIN LATERAL (SELECT * FROM limits l WHERE l.org_id = acc.org_id AND l.account_id = acc.id ORDER BY l.scope LIKE 'account:%' DESC LIMIT 1) a ON true
+		LEFT JOIN limits o ON o.org_id = acc.org_id AND o.account_id IS NULL
+		LEFT JOIN limits a ON a.account_id = acc.id
 		WHERE acc.id = $1 AND acc.org_id = $2`, account, orgID).
 		Scan(&org.VCPU, &org.RAMMB, &org.DiskGB, &org.VMCount, &org.SnapshotCount, &hasOrg, &acc.VCPU, &acc.RAMMB, &acc.DiskGB, &acc.VMCount, &acc.SnapshotCount, &hasAcc)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -173,10 +167,9 @@ func (s *Store) CreateVM(ctx context.Context, v VM) (VM, error) {
 		if !enrolled {
 			return ErrNotEnrolled
 		}
-		// Builder VMs still name a team or user.
 		if v.AccountID == uuid.Nil {
 			var err error
-			if v.AccountID, err = tx.ownerAccount(ctx, v.OrgID, v.TeamID); err != nil {
+			if v.AccountID, err = tx.defaultAccount(ctx, v.OrgID); err != nil {
 				return err
 			}
 		}
@@ -191,20 +184,15 @@ func (s *Store) CreateVM(ctx context.Context, v VM) (VM, error) {
 			v.Tags = map[string]string{}
 		}
 		out, err = scanVM(tx.q.QueryRow(ctx, `
-			INSERT INTO vms (org_id, node_id, user_id, team_id, name, cpus, memory_mb, disk_gb, created_by, mgmt_ip, image_ref, image_digest, image_id, image_source, kind, delete_at, account_id, tags)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''), nullif($12, ''), $13, nullif($14, ''), coalesce(nullif($15, ''), 'vm'), $16, $17, $18) RETURNING `+vmColumns,
-			v.OrgID, v.NodeID, v.UserID, v.TeamID, v.Name, v.CPUs, v.MemoryMB, v.DiskGB, v.CreatedBy, mgmtIP, v.ImageRef, v.ImageDigest, v.ImageID, v.ImageSource, v.Kind, v.DeleteAt, v.AccountID, v.Tags))
+			INSERT INTO vms (org_id, node_id, name, cpus, memory_mb, disk_gb, created_by, mgmt_ip, image_ref, image_digest, image_id, image_source, kind, delete_at, account_id, tags)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, nullif($9, ''), nullif($10, ''), $11, nullif($12, ''), coalesce(nullif($13, ''), 'vm'), $14, $15, $16) RETURNING `+vmColumns,
+			v.OrgID, v.NodeID, v.Name, v.CPUs, v.MemoryMB, v.DiskGB, v.CreatedBy, mgmtIP, v.ImageRef, v.ImageDigest, v.ImageID, v.ImageSource, v.Kind, v.DeleteAt, v.AccountID, v.Tags))
 		if isUniqueViolation(err) {
 			return ErrConflict
 		}
 		return err
 	})
 	return out, err
-}
-
-// VMs leaves out builder VMs.
-func (s *Store) VMs(ctx context.Context, org uuid.UUID) ([]VM, error) {
-	return collectVMs(s.q.Query(ctx, "SELECT "+vmColumns+" FROM vms WHERE org_id = $1 AND kind = 'vm' ORDER BY name", org))
 }
 
 func (s *Store) BuilderVMs(ctx context.Context, org uuid.UUID) ([]VM, error) {
@@ -291,8 +279,8 @@ func (s *Store) DeleteVM(ctx context.Context, org, id uuid.UUID, by *uuid.UUID, 
 			return err
 		}
 		if _, err := tx.q.Exec(ctx, `
-			INSERT INTO vm_history (id, org_id, account_id, user_id, team_id, node_id, name, cpus, memory_mb, disk_gb, image_ref, created_by, created_at, deleted_by, reason)
-			SELECT id, org_id, account_id, user_id, team_id, node_id, name, cpus, memory_mb, disk_gb, coalesce(image_ref, ''), created_by, created_at, $2, $3
+			INSERT INTO vm_history (id, org_id, account_id, node_id, name, cpus, memory_mb, disk_gb, image_ref, created_by, created_at, deleted_by, reason)
+			SELECT id, org_id, account_id, node_id, name, cpus, memory_mb, disk_gb, coalesce(image_ref, ''), created_by, created_at, $2, $3
 			FROM vms WHERE id = $1 AND kind = 'vm'`, id, by, reason); err != nil {
 			return err
 		}

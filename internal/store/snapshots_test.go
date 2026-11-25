@@ -471,7 +471,7 @@ func TestForkVM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.AccountID != vm.AccountID || f.UserID != nil || f.TeamID != nil || f.CreatedBy != e.user || f.NodeID != vm.NodeID || f.CPUs != vm.CPUs || f.MemoryMB != vm.MemoryMB || f.DiskGB != vm.DiskGB ||
+	if f.AccountID != vm.AccountID || f.CreatedBy != e.user || f.NodeID != vm.NodeID || f.CPUs != vm.CPUs || f.MemoryMB != vm.MemoryMB || f.DiskGB != vm.DiskGB ||
 		!f.MgmtIP.IsValid() || f.MgmtIP == vm.MgmtIP || f.Name != "f" {
 		t.Fatalf("fork: %+v (source %+v)", f, vm)
 	}

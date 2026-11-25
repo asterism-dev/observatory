@@ -41,12 +41,10 @@ const (
 	buildLogCapMarker = "\n--- log limit reached, further output dropped ---\n"
 )
 
-// Image of the platform has a nil org in the database; OrgID is then the zero uuid. Scope and OwnerID are the old model's, kept for team deletion until it goes.
+// Image of the platform has a nil org in the database; OrgID is then the zero uuid.
 type Image struct {
 	ID, OrgID, AccountID uuid.UUID
 	Tags                 map[string]string
-	Scope                EnvScope
-	OwnerID              *uuid.UUID
 	Name                 string
 	Description          string
 	RecipeRevision       *int
@@ -136,11 +134,11 @@ type ImageDefault struct {
 	Tag, Digest      string
 }
 
-const imageCols = "id, coalesce(org_id, '00000000-0000-0000-0000-000000000000'::uuid), coalesce(account_id, '00000000-0000-0000-0000-000000000000'::uuid), tags, scope, coalesce(team_id, user_id), name, description, recipe_revision, platform, push_error, coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, " +
+const imageCols = "id, coalesce(org_id, '00000000-0000-0000-0000-000000000000'::uuid), account_id, tags, name, description, recipe_revision, platform, push_error, coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, " +
 	"auto_schedule, auto_on_base_change, auto_by, auto_revision, auto_approved_at, auto_error, auto_last_at, auto_checked_at, source_repo, source_ref, source_path"
 
 func scanImage(r pgx.Row) (v Image, err error) {
-	err = r.Scan(&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Scope, &v.OwnerID, &v.Name, &v.Description, &v.RecipeRevision, &v.Platform, &v.PushError, &v.CreatedBy, &v.CreatedAt,
+	err = r.Scan(&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Name, &v.Description, &v.RecipeRevision, &v.Platform, &v.PushError, &v.CreatedBy, &v.CreatedAt,
 		&v.AutoSchedule, &v.AutoOnBaseChange, &v.AutoBy, &v.AutoRevision, &v.AutoApprovedAt, &v.AutoError, &v.AutoLastAt, &v.AutoCheckedAt, &v.Source.Repo, &v.Source.Ref, &v.Source.Path)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
@@ -156,17 +154,12 @@ func (s *Store) CreateImage(ctx context.Context, v Image) (Image, error) {
 		v.Tags = map[string]string{}
 	}
 	v, err := scanImage(s.q.QueryRow(ctx, `
-		INSERT INTO images (org_id, account_id, tags, scope, name, description, created_by) VALUES ($1, $2, $3, 'org', $4, $5, $6)
+		INSERT INTO images (org_id, account_id, tags, name, description, created_by) VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING `+imageCols, v.OrgID, v.AccountID, v.Tags, v.Name, v.Description, v.CreatedBy))
 	if isUniqueViolation(err) {
 		return Image{}, ErrImageExists
 	}
 	return v, err
-}
-
-// Image returns an image of the org or the platform image.
-func (s *Store) Image(ctx context.Context, org, id uuid.UUID) (Image, error) {
-	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE (org_id = $1 OR platform) AND id = $2", org, id))
 }
 
 func (s *Store) AccountImage(ctx context.Context, account, id uuid.UUID) (Image, error) {
@@ -200,8 +193,8 @@ func (s *Store) PlatformImage(ctx context.Context) (Image, error) {
 			return err
 		}
 		img, err = scanImage(tx.q.QueryRow(ctx, `
-			INSERT INTO images (scope, name, description, platform)
-			SELECT 'org', 'standard', 'Standard image (ghcr.io/asterism-dev/observatory-guest), version chosen by the node', true
+			INSERT INTO images (account_id, name, description, platform)
+			SELECT (SELECT id FROM accounts WHERE platform), 'standard', 'Standard image (ghcr.io/asterism-dev/observatory-guest), version chosen by the node', true
 			WHERE NOT EXISTS (SELECT 1 FROM images WHERE platform) RETURNING `+imageCols))
 		if errors.Is(err, ErrNotFound) {
 			img, err = scanImage(tx.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE platform"))
@@ -783,7 +776,7 @@ func (s *Store) BuildLog(ctx context.Context, build uuid.UUID) ([]byte, error) {
 
 func (s *Store) SetImageDefault(ctx context.Context, d ImageDefault) error {
 	_, err := s.q.Exec(ctx, `
-		INSERT INTO image_defaults (org_id, account_id, scope, image_id, tag, digest) VALUES ($1, $2, 'org', $3, $4, $5)
+		INSERT INTO image_defaults (org_id, account_id, image_id, tag, digest) VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (account_id) DO UPDATE SET image_id = EXCLUDED.image_id, tag = EXCLUDED.tag, digest = EXCLUDED.digest`,
 		d.OrgID, d.AccountID, d.ImageID, d.Tag, d.Digest)
 	return err
@@ -816,9 +809,8 @@ func (s *Store) ImageStorageUse(ctx context.Context, account uuid.UUID, extra ..
 	var org uuid.UUID
 	var orgLimit, accLimit *int
 	err := s.q.QueryRow(ctx, `
-		SELECT acc.org_id, (SELECT image_storage_gb FROM limits WHERE org_id = acc.org_id AND scope = 'org'),
-			-- Migrated team limits keep their team scope but name the account.
-			(SELECT image_storage_gb FROM limits WHERE org_id = acc.org_id AND account_id = acc.id ORDER BY scope LIKE 'account:%' DESC LIMIT 1)
+		SELECT acc.org_id, (SELECT image_storage_gb FROM limits WHERE org_id = acc.org_id AND account_id IS NULL),
+			(SELECT image_storage_gb FROM limits WHERE account_id = acc.id)
 		FROM accounts acc WHERE acc.id = $1 AND NOT acc.platform`, account).Scan(&org, &orgLimit, &accLimit)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

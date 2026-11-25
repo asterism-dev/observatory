@@ -53,12 +53,12 @@ func TestRecipeSeesOnlyImageAccount(t *testing.T) {
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(aliceTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
-	team := e.createTeam(aliceTok, org, "core")
+	team := e.newAccount(org, "core")
 	e.connect(aliceTok, org, claudeSetupBody())
 	e.createEnv(aliceTok, org, `{"name":"A_SECRET","value":"alice-only","kind":"secret"}`)
 
 	e.bindAccount(e.orgAccount(org), bob, "member")
-	e.bindAccount(e.teamAccount(team), bob, "member")
+	e.bindAccount(team, bob, "member")
 	teamImg := e.createImage(bobTok, org, `{"name":"t","teamId":"`+team.String()+`"}`)
 	if rec := e.putRecipe(bobTok, org, teamImg, recipeTar(t, dockerfile), `[{"kind":"secret","name":"A_SECRET"}]`); rec.Code != 422 {
 		t.Fatalf("secret of another account: %d %s", rec.Code, rec.Body)

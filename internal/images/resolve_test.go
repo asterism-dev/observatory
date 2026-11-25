@@ -59,7 +59,7 @@ func newFixture(t *testing.T) *fixture {
 	if f.org, err = s.CreateOrg(ctx, "O", f.user); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateTeam(ctx, f.org.ID, "ml"); err != nil {
+	if _, err := s.CreateAccount(ctx, f.org.ID, "ml", nil); err != nil {
 		t.Fatal(err)
 	}
 	snap, err := s.IAMSnapshot(ctx)

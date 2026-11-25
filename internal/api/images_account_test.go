@@ -167,7 +167,7 @@ func TestRegistryTokenPerAccount(t *testing.T) {
 			t.Errorf("%s on %s: %v, want %v", c.user, c.image, got, c.want)
 		}
 	}
-	e.exec(`INSERT INTO limits (org_id, scope, account_id, image_storage_gb) VALUES ($1, $2, $3, 0)`, org, store.AccountScope(ml), ml)
+	e.exec(`INSERT INTO limits (org_id, account_id, image_storage_gb) VALUES ($1, $2, 0)`, org, ml)
 	if _, got := grant(t, h, "observatory", cred["bob"], repoScope(mlImg, "pull,push")); !slices.Equal(got["i/"+mlImg.String()], []string{"pull"}) {
 		t.Fatalf("over the account limit: %v", got)
 	}

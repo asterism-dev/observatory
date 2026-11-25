@@ -70,7 +70,7 @@ func (s *Store) CreateNode(ctx context.Context, n Node) (Node, string, error) {
 		n.Tags = map[string]string{}
 	}
 	if n.AccountID == uuid.Nil {
-		if n.AccountID, err = s.ownerAccount(ctx, n.OrgID, nil); err != nil {
+		if n.AccountID, err = s.defaultAccount(ctx, n.OrgID); err != nil {
 			return Node{}, "", err
 		}
 	}

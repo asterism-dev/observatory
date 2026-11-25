@@ -29,14 +29,12 @@ var ErrInvalidQuotaProject = errors.New("invalid quota project")
 // AccountRef names an oauth account; an integration's first account shares its id.
 type AccountRef struct{ OrgID, ID uuid.UUID }
 
-// Integration is the metadata of a connected provider account (Scope and OwnerID: old model, for image recipes); the token and placeholder never leave the store this way.
+// Integration is the metadata of a connected provider account; the token and placeholder never leave the store this way.
 type Integration struct {
 	ID, OrgID, AccountID               uuid.UUID
 	Tags                               map[string]string
 	Kind                               integrations.Kind
 	Source                             integrations.Source
-	Scope                              EnvScope
-	OwnerID                            *uuid.UUID
 	Mode                               integrations.Mode
 	Account, ScopesInfo                string
 	ProviderExpiresAt, AccessExpiresAt *time.Time
@@ -68,20 +66,20 @@ func (IntegrationSecret) String() string               { return "IntegrationSecr
 func (IntegrationSecret) GoString() string             { return "store.IntegrationSecret{redacted}" }
 func (IntegrationSecret) MarshalJSON() ([]byte, error) { return []byte(`"redacted"`), nil }
 func (r ResolvedIntegration) String() string {
-	return fmt.Sprintf("ResolvedIntegration{%s %s %s}", r.ID, r.Kind, r.Scope)
+	return fmt.Sprintf("ResolvedIntegration{%s %s %s}", r.ID, r.Kind, r.AccountID)
 }
 func (r ResolvedIntegration) GoString() string           { return r.String() }
 func (ResolvedIntegration) MarshalJSON() ([]byte, error) { return []byte(`"redacted"`), nil }
 
 // A Claude integration shows its active account's source, account, expiry and status.
-const integrationCols = `i.id, i.org_id, coalesce(i.account_id, '00000000-0000-0000-0000-000000000000'::uuid), i.tags, i.kind, coalesce(a.source, i.source), i.scope, coalesce(i.team_id, i.user_id), i.mode, coalesce(a.account, i.account),
+const integrationCols = `i.id, i.org_id, i.account_id, i.tags, i.kind, coalesce(a.source, i.source), i.mode, coalesce(a.account, i.account),
 	i.scopes_info, i.provider_expires_at, coalesce(a.access_expires_at, i.access_expires_at), coalesce(a.status, i.status), coalesce(a.last_error, i.last_error),
 	i.was_in_vm, i.created_by, i.updated_by, i.created_at, i.updated_at, i.last_switch_at, i.last_switch_from, i.last_switch_to, i.auto_switch, i.quota_project`
 
 const integrationFrom = " FROM integrations i LEFT JOIN integration_accounts a ON a.integration_id = i.id AND a.active "
 
 func scanIntegration(r pgx.Row, extra ...any) (v Integration, err error) {
-	dest := append([]any{&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Kind, &v.Source, &v.Scope, &v.OwnerID, &v.Mode, &v.Account, &v.ScopesInfo, &v.ProviderExpiresAt,
+	dest := append([]any{&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Kind, &v.Source, &v.Mode, &v.Account, &v.ScopesInfo, &v.ProviderExpiresAt,
 		&v.AccessExpiresAt, &v.Status, &v.LastError, &v.WasInVM, &v.CreatedBy, &v.UpdatedBy, &v.CreatedAt, &v.UpdatedAt,
 		&v.LastSwitchAt, &v.LastSwitchFrom, &v.LastSwitchTo, &v.AutoSwitch, &v.QuotaProject}, extra...)
 	err = r.Scan(dest...)
@@ -126,7 +124,7 @@ func (s *Store) Integrations(ctx context.Context, account uuid.UUID) ([]Integrat
 	return s.integrations(ctx, "i.account_id = $1", account)
 }
 
-// ImageIntegrations lists the integrations of image's account that are not owned by anyone but user, which its recipe may still name by old-model scope.
+// ImageIntegrations lists the integrations of image's account that are not owned by anyone but user, which its recipe may name.
 func (s *Store) ImageIntegrations(ctx context.Context, image, user uuid.UUID) ([]Integration, error) {
 	return s.integrations(ctx, "i.account_id = (SELECT account_id FROM images WHERE id = $1) AND coalesce(i.tags->>'obs:owner', $2::text) = $2::text", image, user)
 }
@@ -216,11 +214,10 @@ func (s *Store) CreateIntegration(ctx context.Context, v Integration, sec Integr
 		} else if nonce, ct, rnonce, rct, err = sealIntegration(key, v.OrgID, v.ID, sec); err != nil {
 			return err
 		}
-		v.Scope, v.OwnerID = EnvScopeOrg, nil
 		err = tx.q.QueryRow(ctx, `
-			INSERT INTO integrations (id, org_id, account_id, tags, kind, source, scope, mode, account, scopes_info, provider_expires_at,
+			INSERT INTO integrations (id, org_id, account_id, tags, kind, source, mode, account, scopes_info, provider_expires_at,
 			  nonce, ciphertext, refresh_nonce, refresh_ciphertext, access_expires_at, placeholder, was_in_vm, created_by, updated_by, quota_project)
-			VALUES ($1, $2, $3, $4, $5, $6, 'org', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $7 = 'vm', $17, $17, $18)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $7 = 'vm', $17, $17, $18)
 			RETURNING status, last_error, was_in_vm, created_at, updated_at`,
 			v.ID, v.OrgID, v.AccountID, v.Tags, v.Kind, source, v.Mode, account, v.ScopesInfo, v.ProviderExpiresAt,
 			nonce, ct, rnonce, rct, accessExpiresAt, placeholder, v.CreatedBy, v.QuotaProject).Scan(&v.Status, &v.LastError, &v.WasInVM, &v.CreatedAt, &v.UpdatedAt)

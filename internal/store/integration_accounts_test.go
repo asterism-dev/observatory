@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 
+	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/seal"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -65,16 +66,26 @@ func mustAccounts(t *testing.T, s *store.Store, v store.Integration) []store.Int
 
 func TestMigrationMovesClaudeTokenToAccount(t *testing.T) {
 	ctx := context.Background()
-	s, pool, uid, org, _ := newIntegrationStore(t)
-	// Creates the org key while the schema is current.
-	mustCreateEnv(t, s, store.EnvVar{OrgID: org.ID, Kind: store.EnvSecret, Name: "K", CreatedBy: uid, UpdatedBy: uid}, "v")
+	pool := dbtest.NewAt(t, 26)
+	s := store.New(pool).WithMasterKey(testKey(1))
+	var uid uuid.UUID
+	var org store.Org
+	if err := pool.QueryRow(ctx, `INSERT INTO users (subject, email, name) VALUES ('u', 'u@x.io', 'u') RETURNING id`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO orgs (name) VALUES ('I') RETURNING id`).Scan(&org.ID); err != nil {
+		t.Fatal(err)
+	}
+	orgKey := testKey(2)
+	wn, wrapped, err := seal.Seal(testKey(1), orgKey[:], org.ID[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, pool, `INSERT INTO org_keys (org_id, master_key_id, nonce, wrapped) VALUES ($1, $2, $3, $4)`, org.ID, testKey(1).ID(), wn, wrapped)
 	conn := stdlib.OpenDB(*pool.Config().ConnConfig)
 	defer conn.Close()
 	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("../db/migrations"))
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := provider.DownTo(ctx, 26); err != nil {
 		t.Fatal(err)
 	}
 	claudeID, ghID := uuid.New(), uuid.New()
@@ -88,7 +99,8 @@ func TestMigrationMovesClaudeTokenToAccount(t *testing.T) {
 		claudeID, org.ID, uid, n, ct, rn, rct, exp)
 	execSQL(t, pool, `INSERT INTO integrations (id, org_id, kind, source, scope, account, nonce, ciphertext, placeholder, created_by, updated_by)
 		VALUES ($1, $2, 'github', 'pat', 'org', 'octo', $3, $4, 'obsph_g', $5, $5)`, ghID, org.ID, gn, gct, uid)
-	if _, err := provider.Up(ctx); err != nil {
+	// 00039 can't go down, so the round trips stay below it.
+	if _, err := provider.UpTo(ctx, 38); err != nil {
 		t.Fatal(err)
 	}
 
@@ -124,7 +136,7 @@ func TestMigrationMovesClaudeTokenToAccount(t *testing.T) {
 	if _, err := provider.DownTo(ctx, 26); err != nil {
 		t.Fatalf("down: %v", err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
+	if _, err := provider.UpTo(ctx, 38); err != nil {
 		t.Fatalf("up again: %v", err)
 	}
 	if tok, err := s.IntegrationToken(ctx, cl); err != nil || tok != dummyAccess {

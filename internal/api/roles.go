@@ -7,7 +7,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
@@ -34,7 +33,7 @@ func toRoleJSON(r store.PolicyRole) roleJSON {
 
 func (h *api) listRoles(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjRoles, "role:read") {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/roles", "role:read") {
 		return
 	}
 	roles, err := h.store.Roles(r.Context(), m.Org.ID)
@@ -85,7 +84,7 @@ func readRoleBody(w http.ResponseWriter, r *http.Request) (store.PolicyRole, boo
 
 func (h *api) createRole(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjRoles, "role:write") {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/roles", "role:write") {
 		return
 	}
 	role, ok := readRoleBody(w, r)
@@ -99,7 +98,7 @@ func (h *api) createRole(w http.ResponseWriter, r *http.Request) {
 		if role, err = tx.CreateRole(r.Context(), role); err != nil {
 			return err
 		}
-		ae := auditEntry(r, &m.Org.ID, store.ActionRoleCreate, authz.RoleObject(role.ID), store.ResultAllowed)
+		ae := auditEntry(r, &m.Org.ID, store.ActionRoleCreate, "org/roles/"+role.ID.String(), store.ResultAllowed)
 		ae.Details = map[string]any{"name": role.Name}
 		return tx.Audit(r.Context(), ae)
 	}) {
@@ -110,7 +109,7 @@ func (h *api) createRole(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) updateRole(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjRoles, "role:write") {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/roles", "role:write") {
 		return
 	}
 	id, ok := pathID(w, r, "role")
@@ -123,7 +122,7 @@ func (h *api) updateRole(w http.ResponseWriter, r *http.Request) {
 	}
 	role.ID, role.OrgID = id, m.Org.ID
 	p, _ := auth.PrincipalFrom(r.Context())
-	obj := authz.RoleObject(id)
+	obj := "org/roles/" + id.String()
 	var denied error
 	if !h.commit(w, r, func(tx *store.Store) error {
 		ctx := r.Context()
@@ -172,7 +171,7 @@ func (h *api) updateRole(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) deleteRole(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjRoles, "role:write") {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/roles", "role:write") {
 		return
 	}
 	id, ok := pathID(w, r, "role")
@@ -196,10 +195,10 @@ func (h *api) deleteRole(w http.ResponseWriter, r *http.Request) {
 		if err := tx.DeleteRole(r.Context(), m.Org.ID, id); err != nil {
 			return err
 		}
-		return tx.Audit(r.Context(), auditEntry(r, &m.Org.ID, store.ActionRoleDelete, authz.RoleObject(id), store.ResultAllowed))
+		return tx.Audit(r.Context(), auditEntry(r, &m.Org.ID, store.ActionRoleDelete, "org/roles/"+id.String(), store.ResultAllowed))
 	}) {
 		if denied != nil {
-			h.auditDenied(r, m.Org.ID, authz.RoleObject(id), store.ActionRoleDelete)
+			h.auditDenied(r, m.Org.ID, "org/roles/"+id.String(), store.ActionRoleDelete)
 		}
 		return
 	}

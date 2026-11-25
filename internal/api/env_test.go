@@ -53,18 +53,12 @@ func (e *env) listEnv(tok string, org uuid.UUID) envListJSON {
 	return got
 }
 
-// legacyEnv is a secret with an old-model team or user owner, which image recipes reference until images move to accounts.
-func (e *env) legacyEnv(org uuid.UUID, by uuid.UUID, scope store.EnvScope, owner uuid.UUID, name string) {
+// accountEnv is a secret of acc created behind the API.
+func (e *env) accountEnv(org, acc, by uuid.UUID, name string) {
 	e.t.Helper()
-	acc, col := e.orgAccount(org), "user_id"
-	if scope == store.EnvScopeTeam {
-		acc, col = e.teamAccount(owner), "team_id"
-	}
-	v, err := e.store.CreateEnvVar(context.Background(), store.EnvVar{OrgID: org, AccountID: acc, Kind: store.EnvSecret, Name: name, CreatedBy: by}, "v")
-	if err != nil {
+	if _, err := e.store.CreateEnvVar(context.Background(), store.EnvVar{OrgID: org, AccountID: acc, Kind: store.EnvSecret, Name: name, CreatedBy: by}, "v"); err != nil {
 		e.t.Fatal(err)
 	}
-	e.exec("UPDATE env_vars SET scope = $1, "+col+" = $2 WHERE id = $3", scope, owner, v.ID)
 }
 
 // resolve is the env a VM of org's default account boots with.
@@ -449,7 +443,7 @@ func TestVMEgressInfo(t *testing.T) {
 	org := e.createOrg(ownerTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
 	node := e.enrolledNode(ownerTok, org, "n1")
-	vm := struct{ ID string }{e.legacyVM(org, alice.ID, node, "v")}
+	vm := struct{ ID string }{e.vmBy(org, alice.ID, node, "v")}
 	id := e.createEnv(ownerTok, org, `{"name":"GH_TOKEN","value":"`+boundValue+`","kind":"secret","hosts":["api.github.com"]}`)
 	vmID := uuid.MustParse(vm.ID)
 	ctx := context.Background()

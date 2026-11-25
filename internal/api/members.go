@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
@@ -47,7 +46,7 @@ func privileged(role store.Role) bool { return role == store.RoleOwner || role =
 
 func (h *api) listMembers(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, "member:read") {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/members", "member:read") {
 		return
 	}
 	ms, err := h.store.Members(r.Context(), m.Org.ID)
@@ -71,7 +70,7 @@ func (h *api) listMembers(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) setMemberRole(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberSetRole) {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/members", store.ActionMemberSetRole) {
 		return
 	}
 	target, ok := pathID(w, r, "user")
@@ -111,7 +110,7 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 	action := store.ActionMemberLeave
 	if !leaving {
 		action = store.ActionMemberRemove
-		if !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberRemove) {
+		if !h.authorizeOrgRole(w, r, m, "org/members", store.ActionMemberRemove) {
 			return
 		}
 	}
@@ -148,7 +147,7 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 		return tx.Audit(r.Context(), auditEntry(r, &m.Org.ID, action, "org/members/"+target.String(), store.ResultAllowed))
 	}) {
 		if removeErr != nil {
-			h.auditDenied(r, m.Org.ID, authz.ObjMembers, store.ActionMemberSetRole)
+			h.auditDenied(r, m.Org.ID, "org/members", store.ActionMemberSetRole)
 		}
 		return
 	}
@@ -158,7 +157,7 @@ func (h *api) removeMember(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) listInvites(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/members", store.ActionMemberInvite) {
 		return
 	}
 	invs, err := h.store.Invites(r.Context(), m.Org.ID)
@@ -207,14 +206,14 @@ func readInvite(w http.ResponseWriter, r *http.Request) (store.Role, []store.Inv
 
 func (h *api) createInvite(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/members", store.ActionMemberInvite) {
 		return
 	}
 	role, bindings, ok := readInvite(w, r)
 	if !ok {
 		return
 	}
-	if privileged(role) && !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberSetRole) {
+	if privileged(role) && !h.authorizeOrgRole(w, r, m, "org/members", store.ActionMemberSetRole) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
@@ -267,7 +266,7 @@ func checkInviteBindings(ctx context.Context, tx *store.Store, org, inviter uuid
 
 func (h *api) revokeInvite(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjMembers, store.ActionMemberInvite) {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/members", store.ActionMemberInvite) {
 		return
 	}
 	id, ok := pathID(w, r, "id")
@@ -303,13 +302,13 @@ func (h *api) acceptInvite(w http.ResponseWriter, r *http.Request) {
 		if acceptErr = checkInviter(r.Context(), tx, inv); acceptErr != nil {
 			return acceptErr
 		}
-		e := auditEntry(r, &org.ID, store.ActionInviteAccept, authz.ObjMembers, store.ResultAllowed)
+		e := auditEntry(r, &org.ID, store.ActionInviteAccept, "org/members", store.ResultAllowed)
 		e.Details = map[string]any{"role": inv.Role}
 		return tx.Audit(r.Context(), e)
 	}) {
 		// The rejected attempt is audited outside the rolled-back transaction; the token never goes into the log.
 		if errors.Is(acceptErr, store.ErrInviteInvalid) || errors.Is(acceptErr, store.ErrAlreadyMember) {
-			e := auditEntry(r, nil, store.ActionInviteAccept, authz.ObjMembers, store.ResultFailed)
+			e := auditEntry(r, nil, store.ActionInviteAccept, "org/members", store.ResultFailed)
 			e.Details = map[string]any{"reason": acceptErr.Error()}
 			if err := h.store.Audit(r.Context(), e); err != nil {
 				slog.Error("audit failed invite accept", "user", p.User.ID, "err", err)

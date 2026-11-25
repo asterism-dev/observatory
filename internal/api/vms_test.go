@@ -684,18 +684,18 @@ func TestCreateTeamVMUsesItsAccountDefault(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	team := e.createTeam(tok, org, "core")
+	team := e.newAccount(org, "core")
 	e.addVersion(e.createImage(tok, org, `{"name":"base"}`), 1, "latest")
 	teamImg := e.createImage(tok, org, `{"name":"shared","teamId":"`+team.String()+`"}`)
 	d := e.addVersion(teamImg, 2, "latest")
 	if rec := e.send("PUT", "/api/accounts/"+e.orgAccount(org).String()+"/image-default", tok, `{"ref":"base"}`); rec.Code != 204 {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
-	if rec := e.send("PUT", "/api/accounts/"+e.teamAccount(team).String()+"/image-default", tok, `{"ref":"shared"}`); rec.Code != 204 {
+	if rec := e.send("PUT", "/api/accounts/"+team.String()+"/image-default", tok, `{"ref":"shared"}`); rec.Code != 204 {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
-	e.moveNode(node, e.teamAccount(team))
-	got := e.createVM(tok, e.teamAccount(team), vmBody("a", node))
+	e.moveNode(node, team)
+	got := e.createVM(tok, team, vmBody("a", node))
 	v := e.vmImage(org, got.ID)
 	if got.ImageSource != "account-default" || v.ImageRef != "core/shared@"+d || v.ImageDigest != d || *v.ImageID != teamImg {
 		t.Fatalf("json %+v, stored %+v", got, v)

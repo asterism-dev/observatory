@@ -33,6 +33,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/asterism-dev/observatory/internal/accounts"
 	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/fleet"
 	"github.com/asterism-dev/observatory/internal/iam"
@@ -103,9 +104,14 @@ func (e *env) node(org uuid.UUID, name string) (store.Node, string) {
 	return n, cred
 }
 
-func (e *env) vm(org, node uuid.UUID, name string, user, team *uuid.UUID) store.VM {
+// vm creates a VM in account, or in org's default account when account is nil.
+func (e *env) vm(org, node uuid.UUID, name string, account *uuid.UUID) store.VM {
 	e.t.Helper()
-	v, err := e.s.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, UserID: user, TeamID: team, Name: name, CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: e.owner})
+	var acc uuid.UUID
+	if account != nil {
+		acc = *account
+	}
+	v, err := e.s.CreateVM(context.Background(), store.VM{OrgID: org, AccountID: acc, NodeID: node, Name: name, CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: e.owner})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -307,9 +313,9 @@ func TestDesiredOnlyOwnNodeAndForeignStatusIgnored(t *testing.T) {
 	a, cred := e.node(e.org.ID, "a")
 	a2, _ := e.node(e.org.ID, "a2")
 	b, _ := e.node(other.ID, "b")
-	mine := e.vm(e.org.ID, a.ID, "mine", &e.owner, nil)
-	sibling := e.vm(e.org.ID, a2.ID, "sibling", &e.owner, nil)
-	foreign := e.vm(other.ID, b.ID, "foreign", &e.owner, nil)
+	mine := e.vm(e.org.ID, a.ID, "mine", nil)
+	sibling := e.vm(e.org.ID, a2.ID, "sibling", nil)
+	foreign := e.vm(other.ID, b.ID, "foreign", nil)
 
 	if _, err := e.s.SetAutoSuspend(ctx, e.org.ID, mine.ID, 15); err != nil {
 		t.Fatal(err)
@@ -422,7 +428,7 @@ func TestRemovedMemberKeyDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 	bobKey := e.sshKey(bob)
-	e.vm(e.org.ID, n.ID, "bob-vm", &bob, nil)
+	e.vm(e.org.ID, n.ID, "bob-vm", nil)
 	node := e.connect(cred)
 	if keys := node.desired().Desired[0].Boot.SSHPublicKeys; !slices.Equal(keys, []string{bobKey}) {
 		t.Fatalf("keys = %v", keys)
@@ -442,7 +448,7 @@ func TestDeletedVariableDropped(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	gone := e.envVar("GONE", "g")
 	e.envVar("KEPT", "k")
 
@@ -466,7 +472,7 @@ func TestDesiredRetriedAfterBuildFailure(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	node := e.connect(cred)
 	first := node.desired()
 	// Sealed under another master key, the variable makes building the list fail until it is deleted.
@@ -488,8 +494,8 @@ func TestVMDeletedWhileOfflineAbsentOnReconnect(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	keep := e.vm(e.org.ID, n.ID, "keep", &e.owner, nil)
-	drop := e.vm(e.org.ID, n.ID, "drop", &e.owner, nil)
+	keep := e.vm(e.org.ID, n.ID, "keep", nil)
+	drop := e.vm(e.org.ID, n.ID, "drop", nil)
 
 	node := e.connect(cred)
 	if got := ids(node.desired()); len(got) != 2 {
@@ -557,7 +563,7 @@ func TestNoSecretsInLogs(t *testing.T) {
 
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	key := e.sshKey(e.owner)
 	e.envVar("TOKEN", "s3cr3t-value")
 
@@ -592,18 +598,15 @@ func TestBootEnvOfVMAccountOnly(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	team, err := e.s.CreateTeam(ctx, e.org.ID, "core")
-	if err != nil {
-		t.Fatal(err)
-	}
+	team := e.account("core")
 	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Kind: store.EnvSecret, Name: "DEFAULT", CreatedBy: e.owner, UpdatedBy: e.owner}, "default-only"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: e.teamAccount(team.ID), Kind: store.EnvSecret, Name: "TEAM", CreatedBy: e.owner, UpdatedBy: e.owner}, "shared"); err != nil {
+	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: team, Kind: store.EnvSecret, Name: "TEAM", CreatedBy: e.owner, UpdatedBy: e.owner}, "shared"); err != nil {
 		t.Fatal(err)
 	}
-	teamVM := e.vm(e.org.ID, n.ID, "team-vm", nil, &team.ID)
-	userVM := e.vm(e.org.ID, n.ID, "user-vm", &e.owner, nil)
+	teamVM := e.vm(e.org.ID, n.ID, "team-vm", &team)
+	userVM := e.vm(e.org.ID, n.ID, "user-vm", nil)
 
 	for _, d := range e.connect(cred).desired().Desired {
 		switch d.Spec.ID {
@@ -643,7 +646,7 @@ func TestBootSkipsForeignSubscription(t *testing.T) {
 	}
 	claude := e.integration(integrations.Claude, integrations.SourceSetupToken, integrations.ModeProxy, store.IntegrationSecret{Token: claudeTok1})
 	github := e.integration(integrations.GitHub, integrations.SourcePAT, integrations.ModeProxy, store.IntegrationSecret{Token: intToken})
-	aliceVM := e.vm(e.org.ID, n.ID, "alice-vm", nil, nil)
+	aliceVM := e.vm(e.org.ID, n.ID, "alice-vm", nil)
 	bobVM, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org.ID, NodeID: n.ID, Name: "bob-vm", CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: bob.User.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -673,7 +676,7 @@ func TestDesiredCarriesNICs(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	if !v.MgmtIP.IsValid() {
 		t.Fatal("vm has no management address")
 	}
@@ -732,7 +735,7 @@ func TestDesiredCarriesNICs(t *testing.T) {
 func TestUnderlayOnRegister(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	_, pub, err := wgkey.Generate()
 	if err != nil {
 		t.Fatal(err)
@@ -902,8 +905,8 @@ func TestDesiredCarriesAttachments(t *testing.T) {
 	}
 	n, cred := e.node(e.org.ID, "n")
 	b, bcred := e.node(other.ID, "b")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
-	e.vm(other.ID, b.ID, "foreign", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
+	e.vm(other.ID, b.ID, "foreign", nil)
 	d := e.readyDisk(v, "data")
 
 	m := e.connect(cred).desired()
@@ -925,7 +928,7 @@ func TestDesiredCarriesAttachments(t *testing.T) {
 func TestReleaseSeqMarkedOnlyForListsWithoutDisk(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	d := e.readyDisk(v, "data")
 
 	node := e.connect(cred)
@@ -952,7 +955,7 @@ func TestReleaseSeqMarkedOnlyForListsWithoutDisk(t *testing.T) {
 func TestStaleDisksMessageDoesNotRelease(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	d := e.readyDisk(v, "data")
 
 	node := e.connect(cred)
@@ -973,7 +976,7 @@ func TestStaleDisksMessageDoesNotRelease(t *testing.T) {
 func TestStaleRegisterDoesNotRelease(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	d := e.readyDisk(v, "data")
 
 	node := e.connect(cred)
@@ -1018,7 +1021,7 @@ func TestSeqStartsAboveRecordedReleaseSeqs(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	d := e.readyDisk(v, "data")
 	future := time.Now().Add(time.Hour).UnixNano()
 	if _, err := e.pool.Exec(ctx, "UPDATE disk_exports SET releasing = true, release_seq = $2 WHERE disk_id = $1", d.ID, future); err != nil {
@@ -1046,8 +1049,8 @@ func TestDiskErrorsFromStatus(t *testing.T) {
 	}
 	n, cred := e.node(e.org.ID, "n")
 	b, _ := e.node(other.ID, "b")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
-	foreign := e.vm(other.ID, b.ID, "foreign", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
+	foreign := e.vm(other.ID, b.ID, "foreign", nil)
 	id := uuid.NewString()
 
 	node := e.connect(cred)
@@ -1071,8 +1074,8 @@ func TestDiskErrorsDroppedWithVMOrNode(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	gone := e.vm(e.org.ID, n.ID, "gone", &e.owner, nil)
-	kept := e.vm(e.org.ID, n.ID, "kept", &e.owner, nil)
+	gone := e.vm(e.org.ID, n.ID, "gone", nil)
+	kept := e.vm(e.org.ID, n.ID, "kept", nil)
 	node := e.connect(cred)
 	node.desired()
 	for _, vm := range []store.VM{gone, kept} {
@@ -1125,7 +1128,7 @@ func desiredVM(t *testing.T, m proto.Message, id uuid.UUID) *proto.DesiredVM {
 func TestDesiredCarriesSnapshots(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	creating := e.snapshot(v, "creating")
 	ready := e.snapshot(v, "ready")
 	e.reportSnapshot(v, ready.ID, "")
@@ -1143,7 +1146,7 @@ func TestDesiredRestoreReady(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	sn := e.snapshot(v, "s")
 	e.reportSnapshot(v, sn.ID, "")
 	if _, err := e.s.RequestRestore(ctx, e.org.ID, v.ID, sn.ID, false, true); err != nil {
@@ -1177,7 +1180,7 @@ func TestDesiredSkipsForkUntilDisksReady(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	e.readyDisk(v, "data")
 	sn := e.snapshot(v, "s")
 	e.reportSnapshot(v, sn.ID, "")
@@ -1214,7 +1217,7 @@ func TestDesiredSkipsForkUntilDisksReady(t *testing.T) {
 func TestStatusSnapshotNotifies(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	sn := e.snapshot(v, "s")
 	node := e.connect(cred)
 	if refs := node.desired().Desired[0].Snapshots; len(refs) != 1 || refs[0].Complete {
@@ -1230,7 +1233,7 @@ func TestStatusSnapshotNotifies(t *testing.T) {
 func TestSweepSnapshotsFailsStaleAndNotifies(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	e.readyDisk(v, "data")
 	sn := e.snapshot(v, "s")
 	e.reportSnapshot(v, sn.ID, "")
@@ -1252,7 +1255,7 @@ func TestSweepSnapshotsFailsStaleAndNotifies(t *testing.T) {
 func TestDisconnectFailsSnapshotWaitingForCopies(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	e.readyDisk(v, "data")
 	sn := e.snapshot(v, "s")
 	node := e.connect(cred)
@@ -1292,7 +1295,7 @@ const ghValue = "ghp_0123456789abcdef"
 func TestDesiredEgressPlaceholder(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	e.privateVar(e.org.ID, e.owner, "GH_TOKEN", ghValue, "api.github.com")
 
 	d := e.connect(cred).desired().Desired[0]
@@ -1323,7 +1326,7 @@ func TestDesiredEgressPlaceholder(t *testing.T) {
 func TestDesiredNoEgressWithoutBound(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	e.privateVar(e.org.ID, e.owner, "PLAIN", ghValue)
 
 	d := e.connect(cred).desired().Desired[0]
@@ -1333,18 +1336,11 @@ func TestDesiredNoEgressWithoutBound(t *testing.T) {
 }
 
 func TestDesiredTeamVMNoPrivateBound(t *testing.T) {
-	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	team, err := e.s.CreateTeam(ctx, e.org.ID, "core")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.SetTeamMember(ctx, e.org.ID, team.ID, e.owner, true); err != nil {
-		t.Fatal(err)
-	}
+	team := e.account("core", e.owner)
 	e.privateVar(e.org.ID, e.owner, "GH_TOKEN", ghValue, "api.github.com")
-	e.vm(e.org.ID, n.ID, "team-vm", nil, &team.ID)
+	e.vm(e.org.ID, n.ID, "team-vm", &team)
 
 	d := e.connect(cred).desired().Desired[0]
 	if _, ok := d.Boot.Env["GH_TOKEN"]; ok || d.Egress != nil {
@@ -1356,7 +1352,7 @@ func TestDesiredOtherOrgNoValues(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	nA, credA := e.node(e.org.ID, "a")
-	e.vm(e.org.ID, nA.ID, "vm-a", &e.owner, nil)
+	e.vm(e.org.ID, nA.ID, "vm-a", nil)
 	e.privateVar(e.org.ID, e.owner, "GH_TOKEN", ghValue, "api.github.com")
 	orgB, err := e.s.CreateOrg(ctx, "B", e.owner)
 	if err != nil {
@@ -1366,7 +1362,7 @@ func TestDesiredOtherOrgNoValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	nB, credB := e.node(orgB.ID, "b")
-	e.vm(orgB.ID, nB.ID, "vm-b", &e.owner, nil)
+	e.vm(orgB.ID, nB.ID, "vm-b", nil)
 
 	placeholder := e.connect(credA).desired().Desired[0].Boot.Env["GH_TOKEN"]
 	if placeholder == "" {
@@ -1387,7 +1383,7 @@ func TestValueChangePushesSameGeneration(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	v := e.privateVar(e.org.ID, e.owner, "GH_TOKEN", ghValue, "api.github.com")
 
 	node := e.connect(cred)
@@ -1409,7 +1405,7 @@ func TestValueChangePushesSameGeneration(t *testing.T) {
 func TestSweepEgressCAsNotifies(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	e.privateVar(e.org.ID, e.owner, "GH_TOKEN", ghValue, "api.github.com")
 
 	node := e.connect(cred)
@@ -1431,7 +1427,7 @@ func TestUnbindDropsEgressCAs(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	vm := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	vm := e.vm(e.org.ID, n.ID, "vm", nil)
 	v := e.privateVar(e.org.ID, e.owner, "GH_TOKEN", ghValue, "api.github.com")
 
 	node := e.connect(cred)
@@ -1462,7 +1458,7 @@ func hostRange(from, n int) []string {
 func TestDesiredEgressCAOverManySecrets(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	e.privateVar(e.org.ID, e.owner, "A_TOKEN", ghValue, hostRange(0, 6)...)
 	e.privateVar(e.org.ID, e.owner, "B_TOKEN", ghValue, hostRange(6, 6)...)
 
@@ -1485,7 +1481,7 @@ func TestDesiredEgressCAOverManySecrets(t *testing.T) {
 func TestDesiredEgressTooManyHostsKeepsVM(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	for i := range 11 {
 		e.privateVar(e.org.ID, e.owner, fmt.Sprintf("T%d", i), ghValue, hostRange(i*10, 10)...)
 	}
@@ -1498,8 +1494,8 @@ func TestDesiredEgressTooManyHostsKeepsVM(t *testing.T) {
 func TestDesiredEgressFailureKeepsOtherVMs(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	broken := e.vm(e.org.ID, n.ID, "broken", &e.owner, nil)
-	ok := e.vm(e.org.ID, n.ID, "ok", &e.owner, nil)
+	broken := e.vm(e.org.ID, n.ID, "broken", nil)
+	ok := e.vm(e.org.ID, n.ID, "ok", nil)
 	e.privateVar(e.org.ID, e.owner, "GH_TOKEN", ghValue, "api.github.com")
 
 	node := e.connect(cred)
@@ -1552,22 +1548,29 @@ func (e *env) defaultAccount(org uuid.UUID) uuid.UUID {
 	return acc
 }
 
-func (e *env) teamAccount(team uuid.UUID) uuid.UUID {
+// account creates an account of e.org that uses the default account's shared resources, with admins bound.
+func (e *env) account(name string, admins ...uuid.UUID) uuid.UUID {
 	e.t.Helper()
-	var acc uuid.UUID
-	if err := e.pool.QueryRow(context.Background(), "SELECT id FROM accounts WHERE team_id = $1", team).Scan(&acc); err != nil {
+	ctx := context.Background()
+	acc, err := e.s.CreateAccount(ctx, e.org.ID, name, accounts.SharedFromDefault)
+	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := e.iam.Reload(context.Background()); err != nil {
+	for _, u := range admins {
+		if _, err := e.s.CreateAccountBinding(ctx, store.AccountBinding{AccountID: acc.ID, UserID: u, Builtin: "admin"}); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	if err := e.iam.Reload(ctx); err != nil {
 		e.t.Fatal(err)
 	}
-	return acc
+	return acc.ID
 }
 
 func TestDesiredIntegrationProxy(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	e.integration(integrations.GitHub, integrations.SourcePAT, integrations.ModeProxy, store.IntegrationSecret{Token: intToken})
 
 	d := e.connect(cred).desired().Desired[0]
@@ -1597,7 +1600,7 @@ func TestDesiredIntegrationProxy(t *testing.T) {
 func TestDesiredIntegrationVMMode(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	exp := time.Now().Add(time.Hour).Truncate(time.Second)
 	e.integration(integrations.Claude, integrations.SourceOAuth, integrations.ModeVM, store.IntegrationSecret{Token: intToken, Refresh: intRefresh, AccessExpiresAt: &exp})
 
@@ -1611,18 +1614,11 @@ func TestDesiredIntegrationVMMode(t *testing.T) {
 }
 
 func TestDesiredTeamVMNoPrivateIntegration(t *testing.T) {
-	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	team, err := e.s.CreateTeam(ctx, e.org.ID, "core")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.SetTeamMember(ctx, e.org.ID, team.ID, e.owner, true); err != nil {
-		t.Fatal(err)
-	}
+	team := e.account("core", e.owner)
 	e.integration(integrations.GitHub, integrations.SourcePAT, integrations.ModeProxy, store.IntegrationSecret{Token: intToken})
-	e.vm(e.org.ID, n.ID, "team-vm", nil, &team.ID)
+	e.vm(e.org.ID, n.ID, "team-vm", &team)
 
 	d := e.connect(cred).desired().Desired[0]
 	if len(d.Integrations) != 0 || d.Egress != nil {
@@ -1634,7 +1630,7 @@ func TestDesiredIntegrationsOtherOrg(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	nA, _ := e.node(e.org.ID, "a")
-	vmA := e.vm(e.org.ID, nA.ID, "vm-a", &e.owner, nil)
+	vmA := e.vm(e.org.ID, nA.ID, "vm-a", nil)
 	v := e.integration(integrations.GitHub, integrations.SourcePAT, integrations.ModeProxy, store.IntegrationSecret{Token: intToken})
 	orgB, err := e.s.CreateOrg(ctx, "B", e.owner)
 	if err != nil {
@@ -1644,7 +1640,7 @@ func TestDesiredIntegrationsOtherOrg(t *testing.T) {
 		t.Fatal(err)
 	}
 	nB, credB := e.node(orgB.ID, "b")
-	e.vm(orgB.ID, nB.ID, "vm-b", &e.owner, nil)
+	e.vm(orgB.ID, nB.ID, "vm-b", nil)
 	m := e.connect(credB).desired()
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -1663,7 +1659,7 @@ func TestIntegrationChangePushes(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	in := e.integration(integrations.GitHub, integrations.SourcePAT, integrations.ModeProxy, store.IntegrationSecret{Token: intToken})
 
 	node := e.connect(cred)
@@ -1695,7 +1691,7 @@ func TestIntegrationChangePushes(t *testing.T) {
 func TestDesiredNeverRefreshToken(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	exp := time.Now().Add(time.Hour)
 	for _, mode := range []integrations.Mode{integrations.ModeProxy, integrations.ModeVM} {
 		in := e.integration(integrations.Claude, integrations.SourceOAuth, mode, store.IntegrationSecret{Token: "sk-ant-oat01-dummyaccess0000", Refresh: intRefresh, AccessExpiresAt: &exp})
@@ -1755,7 +1751,7 @@ func TestRefreshIntegrationsPushes(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			e := newEnv(t)
 			n, cred := e.node(e.org.ID, "n")
-			v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+			v := e.vm(e.org.ID, n.ID, "vm", nil)
 			exp := time.Now().Add(10 * time.Minute)
 			e.integration(integrations.Claude, integrations.SourceOAuth, mode, store.IntegrationSecret{Token: "sk-ant-oat01-dummyaccess0000", Refresh: intRefresh, AccessExpiresAt: &exp})
 			node := e.connect(cred)
@@ -1806,7 +1802,7 @@ func TestRefreshGcloud(t *testing.T) {
 	t.Run("due", func(t *testing.T) {
 		e := newEnv(t)
 		n, cred := e.node(e.org.ID, "n")
-		v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+		v := e.vm(e.org.ID, n.ID, "vm", nil)
 		exp := time.Now().Add(5 * time.Minute)
 		e.integration(integrations.GCloud, integrations.SourceADC, integrations.ModeProxy,
 			store.IntegrationSecret{Token: "ya29.old-dummy-0000", Refresh: adc, AccessExpiresAt: &exp})
@@ -1926,16 +1922,10 @@ func TestDesiredIntegrationsUnresolvedKeepsOtherVMs(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	team, err := e.s.CreateTeam(ctx, e.org.ID, "core")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.SetTeamMember(ctx, e.org.ID, team.ID, e.owner, true); err != nil {
-		t.Fatal(err)
-	}
-	broken := e.vm(e.org.ID, n.ID, "broken", &e.owner, nil)
-	ok := e.vm(e.org.ID, n.ID, "ok", nil, &team.ID)
-	e.integrationIn(e.teamAccount(team.ID), integrations.GitHub, integrations.SourcePAT, integrations.ModeVM, store.IntegrationSecret{Token: intToken})
+	team := e.account("core", e.owner)
+	broken := e.vm(e.org.ID, n.ID, "broken", nil)
+	ok := e.vm(e.org.ID, n.ID, "ok", &team)
+	e.integrationIn(team, integrations.GitHub, integrations.SourcePAT, integrations.ModeVM, store.IntegrationSecret{Token: intToken})
 	bad := e.integration(integrations.Linear, integrations.SourcePAT, integrations.ModeVM, store.IntegrationSecret{Token: intToken})
 	if _, err := e.pool.Exec(ctx, "UPDATE integrations SET ciphertext = 'garbage' WHERE id = $1", bad.ID); err != nil {
 		t.Fatal(err)
@@ -2003,12 +1993,12 @@ func TestDesiredVMImage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	user := e.vm(e.org.ID, n.ID, "user", &e.owner, nil)
+	user := e.vm(e.org.ID, n.ID, "user", nil)
 	setImage(user, "org/tools", digest)
-	platform := e.vm(e.org.ID, n.ID, "platform", &e.owner, nil)
+	platform := e.vm(e.org.ID, n.ID, "platform", nil)
 	setImage(platform, "observatory/standard", unknown)
-	e.vm(e.org.ID, n.ID, "plain", &e.owner, nil)
-	gone := e.vm(e.org.ID, n.ID, "gone", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "plain", nil)
+	gone := e.vm(e.org.ID, n.ID, "gone", nil)
 	setImage(gone, "org/gone", unknown)
 	other, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Name: "other", CreatedBy: e.owner})
 	if err != nil {
@@ -2017,17 +2007,17 @@ func TestDesiredVMImage(t *testing.T) {
 	if err := e.s.AddImageVersion(ctx, store.ImageVersion{ImageID: other.ID, Digest: digest, Source: store.VersionFromPush, CreatedBy: &e.owner}); err != nil {
 		t.Fatal(err)
 	}
-	byID := e.vm(e.org.ID, n.ID, "byid", &e.owner, nil)
+	byID := e.vm(e.org.ID, n.ID, "byid", nil)
 	setImage(byID, "org/other", digest)
 	if _, err := e.pool.Exec(ctx, "UPDATE vms SET image_id = $2 WHERE id = $1", byID.ID, other.ID); err != nil {
 		t.Fatal(err)
 	}
-	staleID := e.vm(e.org.ID, n.ID, "staleid", &e.owner, nil)
+	staleID := e.vm(e.org.ID, n.ID, "staleid", nil)
 	setImage(staleID, "org/tools", unknown)
 	if _, err := e.pool.Exec(ctx, "UPDATE vms SET image_id = $2 WHERE id = $1", staleID.ID, img.ID); err != nil {
 		t.Fatal(err)
 	}
-	prepared := e.vm(e.org.ID, n.ID, "prepared", &e.owner, nil)
+	prepared := e.vm(e.org.ID, n.ID, "prepared", nil)
 	setImage(prepared, "org/tools", digest)
 	if err := e.s.SetVMStatus(ctx, n.ID, proto.VMStatus{ID: prepared.ID.String(), State: proto.StateRunning, Image: "hub.test/i/x@" + digest}); err != nil {
 		t.Fatal(err)
@@ -2080,7 +2070,7 @@ func TestDesiredVMImageIndex(t *testing.T) {
 	}
 	n, cred := e.node(e.org.ID, "a")
 	for _, name := range []string{"fresh", "prepared"} {
-		v := e.vm(e.org.ID, n.ID, name, &e.owner, nil)
+		v := e.vm(e.org.ID, n.ID, name, nil)
 		if _, err := e.pool.Exec(ctx, "UPDATE vms SET image_ref = 'org/tools', image_digest = $2, image_id = $3 WHERE id = $1", v.ID, index, img.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -2134,7 +2124,7 @@ func TestImagePullRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	n, cred := e.node(e.org.ID, "a")
-	v := e.vm(e.org.ID, n.ID, "user", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "user", nil)
 	if _, err := e.pool.Exec(ctx, "UPDATE vms SET image_ref = 'org/tools', image_digest = $2 WHERE id = $1", v.ID, digest); err != nil {
 		t.Fatal(err)
 	}
@@ -2170,7 +2160,7 @@ func TestDesiredBuilderVM(t *testing.T) {
 	e.sshKey(e.owner)
 	digest := "sha256:" + strings.Repeat("c", 64)
 	n, cred := e.node(e.org.ID, "a")
-	builder, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org.ID, NodeID: n.ID, UserID: &e.owner, Name: "build-x", CPUs: 2, MemoryMB: 4096, DiskGB: 40, CreatedBy: e.owner,
+	builder, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org.ID, NodeID: n.ID, Name: "build-x", CPUs: 2, MemoryMB: 4096, DiskGB: 40, CreatedBy: e.owner,
 		Kind: store.VMKindBuilder, ImageRef: "ghcr.io/asterism-dev/observatory-builder@" + digest, ImageDigest: digest})
 	if err != nil {
 		t.Fatal(err)
@@ -2222,7 +2212,7 @@ func TestDesiredImageNodeURL(t *testing.T) {
 			t.Fatal(err)
 		}
 		n, cred := e.node(e.org.ID, "a")
-		e.vm(e.org.ID, n.ID, "user", &e.owner, nil)
+		e.vm(e.org.ID, n.ID, "user", nil)
 		if _, err := e.pool.Exec(ctx, "UPDATE vms SET image_ref = 'org/tools', image_digest = $1, image_id = $2", digest, img.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -2236,7 +2226,7 @@ func TestDesiredImageNodeURL(t *testing.T) {
 func TestRefreshInactiveAccount(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	far := time.Now().Add(8 * time.Hour)
 	in := e.integration(integrations.Claude, integrations.SourceOAuth, integrations.ModeProxy, store.IntegrationSecret{Token: "sk-ant-oat01-dummyaccess0000", Refresh: intRefresh, AccessExpiresAt: &far})
 	soon := time.Now().Add(10 * time.Minute)
@@ -2293,7 +2283,7 @@ func TestAutoSwitchOffSendsNoAlternates(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	cl, first, _ := e.claudeAccounts()
 	if err := e.s.SetIntegrationAutoSwitch(ctx, cl, false, e.owner); err != nil {
 		t.Fatal(err)
@@ -2309,7 +2299,7 @@ func TestUsageReportSwitchesAndPushes(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	cl, first, second := e.claudeAccounts()
 
 	node := e.connect(cred)
@@ -2336,13 +2326,10 @@ func TestUsageReportForeignAccountIgnored(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	nA, _ := e.node(e.org.ID, "a")
-	e.vm(e.org.ID, nA.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, nA.ID, "vm", nil)
 	nB, credB := e.node(e.org.ID, "b")
-	team, err := e.s.CreateTeam(ctx, e.org.ID, "core")
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.vm(e.org.ID, nB.ID, "team-vm", nil, &team.ID)
+	team := e.account("core")
+	e.vm(e.org.ID, nB.ID, "team-vm", &team)
 	cl, first, _ := e.claudeAccounts()
 	e.connect(credB).desired()
 
@@ -2409,7 +2396,7 @@ func TestPollUsageLimitSwitches(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "vm", nil)
 	cl, first, second := e.claudeAccounts()
 	node := e.connect(cred)
 	node.desired()
@@ -2557,7 +2544,7 @@ func TestUsageReportClampsNodeTimes(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	e.vm(e.org.ID, n.ID, "vm", &e.owner, nil)
+	e.vm(e.org.ID, n.ID, "vm", nil)
 	cl, first, _ := e.claudeAccounts()
 	e.connect(cred).desired()
 	pct := 5.0
@@ -2572,7 +2559,7 @@ func TestUsageReportClampsNodeTimes(t *testing.T) {
 func TestFleetIgnoresMetricsMessage(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "a")
-	v := e.vm(e.org.ID, n.ID, "dev", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "dev", nil)
 	node := e.connect(cred)
 	node.send(proto.Message{Type: "metrics"})
 	node.send(proto.Message{Type: "status", Status: &proto.VMStatus{ID: v.ID.String(), State: proto.StateRunning}})
@@ -2585,7 +2572,7 @@ func TestFleetIgnoresMetricsMessage(t *testing.T) {
 func TestFleetProcessesRoundTrip(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "a", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "a", nil)
 	ctx := context.Background()
 	if _, err := e.f.Processes(ctx, n.ID, v.ID); !errors.Is(err, fleet.ErrNodeOffline) {
 		t.Fatalf("offline: %v", err)
@@ -2642,7 +2629,7 @@ func TestFleetProcessesRoundTrip(t *testing.T) {
 func TestFleetProcessesCapped(t *testing.T) {
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	v := e.vm(e.org.ID, n.ID, "a", &e.owner, nil)
+	v := e.vm(e.org.ID, n.ID, "a", nil)
 	node := e.connect(cred)
 	node.desired()
 	go func() {

@@ -182,7 +182,7 @@ func TestDeleteAccountRefusedWhenNotEmpty(t *testing.T) {
 		t.Fatalf("delete non-empty: %d %s", rec.Code, rec.Body.String())
 	}
 	e.exec(`DELETE FROM env_vars WHERE id = $1`, v.ID)
-	e.exec(`INSERT INTO dashboards (org_id, account_id, scope, name, created_by) VALUES ($1, $2, 'org', 'd', $3)`, org, ml, owner.ID)
+	e.exec(`INSERT INTO dashboards (org_id, account_id, name, created_by) VALUES ($1, $2, 'd', $3)`, org, ml, owner.ID)
 	if rec := e.do("DELETE", path, ownerTok); rec.Code != 409 {
 		t.Fatalf("delete with dashboard: %d %s", rec.Code, rec.Body.String())
 	}

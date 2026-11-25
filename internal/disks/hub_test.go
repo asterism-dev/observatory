@@ -157,7 +157,7 @@ func TestSeenDiskNeverRecreated(t *testing.T) {
 func TestGrowReadyBumpsVM(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
-	vm, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org, NodeID: e.node, UserID: &e.user, Name: "v", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: e.user})
+	vm, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org, NodeID: e.node, Name: "v", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: e.user})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestGrowRestartsOnlyWithConsent(t *testing.T) {
 	var vms []store.VM
 	var ds []store.Disk
 	for _, name := range []string{"started", "consent"} {
-		vm, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org, NodeID: e.node, UserID: &e.user, Name: name, CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: e.user})
+		vm, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org, NodeID: e.node, Name: name, CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: e.user})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -313,7 +313,7 @@ func TestOnline(t *testing.T) {
 func TestStorageRestoredNotifies(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
-	vm, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org, NodeID: e.node, UserID: &e.user, Name: "vm", CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: e.user})
+	vm, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org, NodeID: e.node, Name: "vm", CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: e.user})
 	if err != nil {
 		t.Fatal(err)
 	}

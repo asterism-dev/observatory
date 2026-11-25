@@ -32,7 +32,7 @@ func TestVMExpiryDeletesExpired(t *testing.T) {
 	e.expireVM(old.ID)
 
 	f := &fakeExpiryFleet{}
-	if err := NewVMExpiry(e.store, e.z, f).Tick(context.Background()); err != nil {
+	if err := NewVMExpiry(e.store, f).Tick(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if l := e.listVMs(tok, e.orgAccount(org)); len(l.VMs) != 2 {
@@ -66,7 +66,7 @@ func TestVMExpirySkipsForkPending(t *testing.T) {
 	e.expireVM(src.ID)
 	e.expireVM(other.ID)
 
-	x := NewVMExpiry(e.store, e.z, &fakeExpiryFleet{})
+	x := NewVMExpiry(e.store, &fakeExpiryFleet{})
 	if err := x.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestVMExpiryKeepsVMClearedAfterListing(t *testing.T) {
 	v := e.createVM(tok, e.orgAccount(org), vmBody("a", e.enrolledNode(tok, org, "n1")))
 	e.expireVM(v.ID)
 	ctx := context.Background()
-	x := NewVMExpiry(e.store, e.z, &fakeExpiryFleet{})
+	x := NewVMExpiry(e.store, &fakeExpiryFleet{})
 	listed, err := e.store.ExpiredVMs(ctx, x.Now())
 	if err != nil || len(listed) != 1 {
 		t.Fatalf("listed: %+v %v", listed, err)

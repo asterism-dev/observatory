@@ -48,7 +48,7 @@ func TestConcurrentFirstVMsGetDistinctSlices(t *testing.T) {
 		if _, _, err := e.s.EnrollNode(ctx, tok); err != nil {
 			t.Fatal(err)
 		}
-		vms[i] = store.VM{OrgID: org.ID, NodeID: node.ID, UserID: &e.user, Name: "vm", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: e.user}
+		vms[i] = store.VM{OrgID: org.ID, NodeID: node.ID, Name: "vm", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: e.user}
 	}
 	var wg sync.WaitGroup
 	errs := make([]error, n)

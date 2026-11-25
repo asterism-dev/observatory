@@ -167,20 +167,20 @@ func TestBuildLogNamesTheAccount(t *testing.T) {
 	e, fake, stop := buildLogEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	team := e.createTeam(tok, org, "core")
+	team := e.newAccount(org, "core")
 	img := e.createImage(tok, org, `{"name":"teamimg","teamId":"`+team.String()+`"}`)
 	if rec := e.putRecipe(tok, org, img, recipeTar(t, dockerfile), ""); rec.Code != 200 {
 		t.Fatalf("recipe: %d", rec.Code)
 	}
 	// The builder's node lives in the default account, which shares it with the team's.
 	e.exec(`INSERT INTO account_shares (owner_account_id, grantees, effect, actions, resources) VALUES ($1, $2, 'allow', '{compute:node:use}', '{obs:compute:*:node/*}')`,
-		e.orgAccount(org), []uuid.UUID{e.teamAccount(team)})
+		e.orgAccount(org), []uuid.UUID{team})
 	e.reloadIAM()
 	b, secret := e.running(tok, org, img)
 	e.postLog(b.ID, secret, "hi\n")
 	stop()
 	lines := fake.lines()
-	if len(lines) != 1 || lines[0].attrs["observatory.account"] != e.teamAccount(team).String() {
+	if len(lines) != 1 || lines[0].attrs["observatory.account"] != team.String() {
 		t.Fatalf("lines = %v", lines)
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/egress"
 	"github.com/asterism-dev/observatory/internal/netaddr"
 	"github.com/asterism-dev/observatory/internal/policy"
@@ -79,9 +78,6 @@ var storeErrorStatus = []struct {
 	{errSnapshotBusy, http.StatusConflict},
 	{errForkPending, http.StatusConflict},
 	{store.ErrInvalidParent, http.StatusBadRequest},
-	{authz.ErrDenyNotAllowed, http.StatusForbidden},
-	{authz.ErrEscalation, http.StatusForbidden},
-	{authz.ErrInvalidPattern, http.StatusBadRequest},
 	{store.ErrLimitExceedsOrg, http.StatusBadRequest},
 	{store.ErrLastPlatformAdmin, http.StatusConflict},
 	{store.ErrLimitExceeded, http.StatusConflict},
@@ -105,22 +101,10 @@ var storeErrorStatus = []struct {
 	{store.ErrInvalid, http.StatusBadRequest},
 }
 
-// commit runs fn in a transaction that only commits if the resulting policy still builds, then reloads the enforcer and iam.
+// commit runs fn in a transaction, then reloads iam.
 func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.Store) error) bool {
 	ctx := r.Context()
-	err := h.store.InTx(ctx, func(tx *store.Store) error {
-		if err := fn(tx); err != nil {
-			return err
-		}
-		p, err := tx.PolicySnapshot(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := authz.New(p); err != nil {
-			return invalidPolicyError{err}
-		}
-		return nil
-	})
+	err := h.store.InTx(ctx, fn)
 	if err != nil {
 		var ce codedError
 		if errors.As(err, &ce) {
@@ -132,17 +116,11 @@ func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.S
 			writeError(w, he.status, he.msg)
 			return false
 		}
-		var invalid invalidPolicyError
-		if errors.As(err, &invalid) {
-			slog.Error("policy validation failed", "err", invalid)
-			writeError(w, http.StatusBadRequest, "invalid policy")
-			return false
-		}
 		for _, se := range storeErrorStatus {
 			if errors.Is(err, se.err) {
 				msg := se.err.Error()
 				// These name the caller's own missing permission or bad input, which they need to fix the request.
-				if se.err == authz.ErrEscalation || se.err == policy.ErrEscalation || se.err == authz.ErrInvalidPattern || se.err == netaddr.ErrInvalidSubnet || se.err == egress.ErrInvalidHost {
+				if se.err == policy.ErrEscalation || se.err == netaddr.ErrInvalidSubnet || se.err == egress.ErrInvalidHost {
 					msg = err.Error()
 				}
 				if errors.Is(err, errDiskMissing) {
@@ -155,10 +133,7 @@ func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.S
 		serverError(w, "commit", err)
 		return false
 	}
-	// Committed: report success so clients don't retry and duplicate; a hang-up must not leave the enforcer stale.
-	if err := h.z.Reload(context.WithoutCancel(ctx)); err != nil {
-		slog.Error("authz reload after commit", "err", err)
-	}
+	// Committed: report success so clients don't retry and duplicate; a hang-up must not leave iam stale.
 	if err := h.iam.Reload(context.WithoutCancel(ctx)); err != nil {
 		slog.Error("iam reload after commit", "err", err)
 	}
@@ -231,7 +206,7 @@ func (h *api) getOrg(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) renameOrg(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjSettings, store.ActionOrgUpdate) {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/settings", store.ActionOrgUpdate) {
 		return
 	}
 	name, ok := readName(w, r)
@@ -254,7 +229,7 @@ func (h *api) renameOrg(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) orgAudit(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorizeOrgRole(w, r, m, authz.ObjAudit, store.ActionAuditRead) {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/audit", store.ActionAuditRead) {
 		return
 	}
 	f, err := auditFilter(r)

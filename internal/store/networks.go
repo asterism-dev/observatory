@@ -70,7 +70,7 @@ func (s *Store) CreateNetwork(ctx context.Context, n Network) (Network, error) {
 		}
 		if n.AccountID == uuid.Nil {
 			var err error
-			if n.AccountID, err = tx.ownerAccount(ctx, n.OrgID, nil); err != nil {
+			if n.AccountID, err = tx.defaultAccount(ctx, n.OrgID); err != nil {
 				return err
 			}
 		}

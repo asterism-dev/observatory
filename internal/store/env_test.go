@@ -19,7 +19,7 @@ import (
 
 func testKey(b byte) seal.Key { return seal.Key(bytes.Repeat([]byte{b}, 32)) }
 
-func newEnvStore(t *testing.T) (*store.Store, store.LoginResult, store.Org, store.Team) {
+func newEnvStore(t *testing.T) (*store.Store, store.LoginResult, store.Org, store.Account) {
 	t.Helper()
 	ctx := context.Background()
 	s := store.New(dbtest.New(t)).WithMasterKey(testKey(1))
@@ -28,7 +28,7 @@ func newEnvStore(t *testing.T) (*store.Store, store.LoginResult, store.Org, stor
 	if err != nil {
 		t.Fatal(err)
 	}
-	team, err := s.CreateTeam(ctx, org.ID, "core")
+	team, err := s.CreateAccount(ctx, org.ID, "core", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,18 +76,9 @@ func envVar(org store.Org, user uuid.UUID, kind store.EnvKind, acc uuid.UUID, na
 	return store.EnvVar{OrgID: org.ID, AccountID: acc, Kind: kind, Name: name, CreatedBy: user, UpdatedBy: user}
 }
 
-func accountsOf(t *testing.T, s *store.Store, org store.Org, team store.Team) (def, ofTeam uuid.UUID) {
+func accountsOf(t *testing.T, s *store.Store, org store.Org, team store.Account) (def, ofTeam uuid.UUID) {
 	t.Helper()
-	snap, err := s.AccountSnapshot(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	def, ok1 := snap.Default(org.ID)
-	ofTeam, ok2 := snap.OfTeam(team.ID)
-	if !ok1 || !ok2 {
-		t.Fatal("accounts missing")
-	}
-	return def, ofTeam
+	return defaultAccount(t, s, org.ID), team.ID
 }
 
 func TestEnvVarRoundTrip(t *testing.T) {
@@ -116,7 +107,7 @@ func TestEnvVarRoundTrip(t *testing.T) {
 			want = def
 		}
 		meta := mustEnvVar(t, s, v)
-		if meta.Name != c.Name || meta.Kind != c.Kind || meta.AccountID != want || meta.Scope != store.EnvScopeOrg || meta.OwnerID != nil || len(meta.Tags) != len(c.Tags) {
+		if meta.Name != c.Name || meta.Kind != c.Kind || meta.AccountID != want || len(meta.Tags) != len(c.Tags) {
 			t.Fatalf("%s: %+v", c.Name, meta)
 		}
 	}
@@ -331,7 +322,7 @@ func TestResolveVMEnvByAccount(t *testing.T) {
 	s := store.New(pool).WithMasterKey(testKey(1))
 	u := login(t, s, "env")
 	org := mustCreateOrg(t, s, "E", u.User.ID)
-	team, err := s.CreateTeam(ctx, org.ID, "core")
+	team, err := s.CreateAccount(ctx, org.ID, "core", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,11 +363,7 @@ func TestResolveVMEnvByAccount(t *testing.T) {
 	}
 
 	empty := mustCreateOrg(t, s, "Empty", uid)
-	snap, err := s.AccountSnapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	emptyAcc, _ := snap.Default(empty.ID)
+	emptyAcc := defaultAccount(t, s, empty.ID)
 	env, _, err := s.ResolveVMEnv(ctx, store.VM{OrgID: empty.ID, AccountID: emptyAcc, CreatedBy: uid})
 	if err != nil || len(env) != 0 {
 		t.Fatalf("empty: %v %v", env, err)

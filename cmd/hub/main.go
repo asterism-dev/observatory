@@ -21,7 +21,6 @@ import (
 	"github.com/asterism-dev/observatory/internal/accounts"
 	"github.com/asterism-dev/observatory/internal/api"
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/builds"
 	"github.com/asterism-dev/observatory/internal/db"
 	"github.com/asterism-dev/observatory/internal/disks"
@@ -72,18 +71,9 @@ func run() error {
 	if err := s.CheckMasterKey(ctx); err != nil {
 		return err
 	}
-	z, err := authz.NewService(ctx, s.PolicySnapshot)
-	if err != nil {
-		return err
-	}
 	rights, err := iam.New(ctx, s.IAMSnapshot)
 	if err != nil {
 		return err
-	}
-	var shadow *accounts.Shadow
-	if cfg.AccountsShadow {
-		shadow = accounts.NewShadow(s.AccountSnapshot)
-		z.OnReload(shadow.Reload)
 	}
 	nh, err := network.Load(ctx, s, rights, network.Config{GatewayHost: cfg.GatewayHost, GatewayToken: cfg.GatewayToken})
 	if err != nil {
@@ -94,7 +84,7 @@ func run() error {
 		return err
 	}
 	slog.Info("management addresses backfilled", "vms", filled)
-	a := &auth.Handler{Store: s, Auth: oidc, PublicURL: publicURL, Issuer: cfg.Issuer, CLIClientID: cfg.CLIClientID, Reload: func(ctx context.Context) error { return errors.Join(z.Reload(ctx), rights.Reload(ctx)) }}
+	a := &auth.Handler{Store: s, Auth: oidc, PublicURL: publicURL, Issuer: cfg.Issuer, CLIClientID: cfg.CLIClientID, Reload: rights.Reload}
 
 	dist, err := fs.Sub(web.Dist, "dist")
 	if err != nil {
@@ -196,8 +186,8 @@ func run() error {
 		go sched.Run(ctx, 10*time.Second)
 		go api.NewAutoRebuilds(s, rights, sched, cfg.PublicURL, cfg.BuilderHubURL).Run(ctx, 10*time.Minute)
 	}
-	go api.NewVMExpiry(s, z, f).Run(ctx, time.Minute)
-	apiHandler := api.New(s, a, z, f, nh, dh, ig, manifests, tags, sched, gc, cfg.DocsURL, newer, firecrackerVersion(string(installScript)), tc, cfg.LogsRetention, shadow, rights)
+	go api.NewVMExpiry(s, f).Run(ctx, time.Minute)
+	apiHandler := api.New(s, a, f, nh, dh, ig, manifests, tags, sched, gc, cfg.DocsURL, newer, firecrackerVersion(string(installScript)), tc, cfg.LogsRetention, rights)
 	mux.Handle("/api/", apiHandler)
 	mux.Handle("/", spa(dist))
 	// The mux would redirect unclean paths; the Grafana proxy sees them raw and refuses them.

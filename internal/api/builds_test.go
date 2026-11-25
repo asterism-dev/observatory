@@ -219,7 +219,7 @@ func TestBuildCreatesHiddenBuilderVM(t *testing.T) {
 	org := e.createOrg(aliceTok, "Acme")
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"real-value-123","kind":"secret","scope":"org","hosts":["api.example.com"]}`)
 	e.createEnv(aliceTok, org, `{"name":"UNUSED","value":"x","kind":"secret","scope":"org"}`)
-	e.legacyEnv(org, alice.ID, store.EnvScopeUser, alice.ID, "MINE")
+	e.accountEnv(org, e.orgAccount(org), alice.ID, "MINE")
 	e.connect(aliceTok, org, githubBody(""))
 	img := e.recipeImage(aliceTok, org, "tools", `[{"kind":"secret","name":"ORG_TOKEN"},{"kind":"integration","name":"github"}]`)
 	b, secret := e.running(aliceTok, org, img)
@@ -238,10 +238,9 @@ func TestBuildCreatesHiddenBuilderVM(t *testing.T) {
 		t.Fatalf("outsider sees builder VMs: %d", rec.Code)
 	}
 	var account, createdBy uuid.UUID
-	var owned bool
-	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by, user_id IS NOT NULL OR team_id IS NOT NULL FROM vms WHERE id = $1`, b.VMID).
-		Scan(&account, &createdBy, &owned); err != nil || account != e.orgAccount(org) || createdBy != alice.ID || owned {
-		t.Fatalf("builder row: account %s createdBy %s owned %v %v", account, createdBy, owned, err)
+	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by FROM vms WHERE id = $1`, b.VMID).
+		Scan(&account, &createdBy); err != nil || account != e.orgAccount(org) || createdBy != alice.ID {
+		t.Fatalf("builder row: account %s createdBy %s %v", account, createdBy, err)
 	}
 	decode(t, e.do("GET", builders, aliceTok), &list)
 	if len(list.VMs) != 1 || list.VMs[0].ID != *b.VMID || list.VMs[0].CPUs != 2 || list.VMs[0].MemoryMB != 4096 || list.VMs[0].DiskGB != 40 ||
@@ -277,11 +276,11 @@ func TestBuildCreatesHiddenBuilderVM(t *testing.T) {
 	}
 
 	device, _ := e.createDevice(aliceTok, org, "laptop")
-	plain, err := e.store.CreateVM(ctx, store.VM{OrgID: org, NodeID: *b.NodeID, UserID: &alice.ID, Name: "plain", CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID})
+	plain, err := e.store.CreateVM(ctx, store.VM{OrgID: org, NodeID: *b.NodeID, Name: "plain", CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.reload()
+	e.reloadIAM()
 	st, err := e.net.State(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -369,7 +368,7 @@ func TestOrphanBuilderVMDeleted(t *testing.T) {
 	e := newEnv(t).withBuilds()
 	alice, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
-	v, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: e.node(org), UserID: &alice.ID, Name: "build-orphan", Kind: store.VMKindBuilder,
+	v, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: e.node(org), Name: "build-orphan", Kind: store.VMKindBuilder,
 		CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -464,7 +463,7 @@ func TestAgentEndpointsNeedBuildSecret(t *testing.T) {
 	e := newEnv(t).withBuilds()
 	alice, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
-	team := e.createTeam(aliceTok, org, "core")
+	team := e.newAccount(org, "core")
 	img := e.recipeImage(aliceTok, org, "tools", "")
 	base := e.createImage(aliceTok, org, `{"name":"base","scope":"org"}`)
 	teamImg := e.createImage(aliceTok, org, `{"name":"t","teamId":"`+team.String()+`"}`)
@@ -628,7 +627,7 @@ func TestBuildRenamesOnVMNameConflict(t *testing.T) {
 	node := e.node(org)
 	id := e.startBuild(aliceTok, org, img)
 	taken := "build-" + strings.ReplaceAll(id.String(), "-", "")
-	if _, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, UserID: &alice.ID, Name: taken, CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID}); err != nil {
+	if _, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, Name: taken, CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID}); err != nil {
 		t.Fatal(err)
 	}
 	e.tick()

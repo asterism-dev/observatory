@@ -138,9 +138,9 @@ func (f *fixture) attach(vm store.VM, n store.Network) {
 	}
 }
 
-func (f *fixture) vm(org, node uuid.UUID, name string, user, team *uuid.UUID) store.VM {
+func (f *fixture) vm(org, node uuid.UUID, name string) store.VM {
 	f.t.Helper()
-	v, err := f.s.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, UserID: user, TeamID: team, Name: name, CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: f.owner})
+	v, err := f.s.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, Name: name, CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: f.owner})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -212,8 +212,8 @@ func TestDenyConnectEmptiesList(t *testing.T) {
 	}
 	f.device(f.orgA, f.a1, "laptop")
 	f.device(f.orgA, f.a2, "laptop")
-	f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil)
-	f.vm(f.orgA, f.nodeA, "v2", &f.a2, nil)
+	f.vm(f.orgA, f.nodeA, "v1")
+	f.vm(f.orgA, f.nodeA, "v2")
 	if len(orgOf(t, f.state(), f.orgA).Ports[0].AllowFrom) == 0 {
 		t.Fatal("no device admitted before the deny")
 	}
@@ -230,9 +230,9 @@ func TestDenyConnectEmptiesList(t *testing.T) {
 func TestOrgIsolation(t *testing.T) {
 	f := newFixture(t)
 	f.member(f.orgB, f.a1, store.RoleMember)
-	va := f.vm(f.orgA, f.nodeA, "dev", &f.a1, nil)
-	vb := f.vm(f.orgB, f.nodeB, "dev", &f.b1, nil)
-	f.vm(f.orgB, f.nodeB, "bonly", &f.b1, nil)
+	va := f.vm(f.orgA, f.nodeA, "dev")
+	vb := f.vm(f.orgB, f.nodeB, "dev")
+	f.vm(f.orgB, f.nodeB, "bonly")
 	f.device(f.orgA, f.a1, "laptop")
 	bDevices := []store.Device{f.device(f.orgB, f.b1, "laptop"), f.device(f.orgB, f.a1, "laptop")}
 	st := f.state()
@@ -262,7 +262,7 @@ func TestPortsRequestChassis(t *testing.T) {
 	n := f.network("build")
 	nodeA2 := f.node(f.orgA, f.owner, "n2")
 	vms := map[string]string{}
-	for _, v := range []store.VM{f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil), f.vm(f.orgA, nodeA2, "v2", &f.a1, nil)} {
+	for _, v := range []store.VM{f.vm(f.orgA, f.nodeA, "v1"), f.vm(f.orgA, nodeA2, "v2")} {
 		f.attach(v, n)
 		vms[v.ID.String()] = v.NodeID.String()
 	}
@@ -293,7 +293,7 @@ func TestNetworkPortsAndRecords(t *testing.T) {
 	ctx := context.Background()
 	n := f.network("build")
 	f.device(f.orgA, f.a1, "laptop")
-	v := f.vm(f.orgA, f.nodeA, "dev", &f.a1, nil)
+	v := f.vm(f.orgA, f.nodeA, "dev")
 	f.attach(v, n)
 	nics, err := f.s.VMNetworks(ctx, v.ID)
 	if err != nil || len(nics) != 1 {
@@ -316,7 +316,7 @@ func TestNetworkPortsAndRecords(t *testing.T) {
 func TestDeletedDeviceLeavesState(t *testing.T) {
 	f := newFixture(t)
 	d := f.device(f.orgA, f.a1, "laptop")
-	v := f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil)
+	v := f.vm(f.orgA, f.nodeA, "v1")
 	if !allowed(t, f.state(), v, d) {
 		t.Fatal("device not admitted before delete")
 	}
@@ -337,7 +337,7 @@ func TestStateDeterministic(t *testing.T) {
 	}
 	n := f.network("build")
 	for _, name := range []string{"c", "a", "b"} {
-		f.attach(f.vm(f.orgA, f.nodeA, name, nil, nil), n)
+		f.attach(f.vm(f.orgA, f.nodeA, name), n)
 	}
 	first, err := json.Marshal(f.state())
 	if err != nil {
@@ -361,7 +361,7 @@ func TestAllowListMatchesCanConnect(t *testing.T) {
 	for _, u := range []uuid.UUID{f.owner, f.a1, f.a2, f.adm} {
 		devices = append(devices, f.device(f.orgA, u, "laptop"))
 	}
-	vms := []store.VM{f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil), f.vm(f.orgA, f.nodeA, "v2", &f.a2, nil), f.accountVM(ops.ID, "ov")}
+	vms := []store.VM{f.vm(f.orgA, f.nodeA, "v1"), f.vm(f.orgA, f.nodeA, "v2"), f.accountVM(ops.ID, "ov")}
 	deny := f.role(policy.Rule{Effect: policy.Deny, Actions: []string{"compute:vm:connect"}, Resources: []string{"obs:compute:${account}:vm/" + vms[1].ID.String()}})
 	def, _ := f.iam.AccountByName(f.orgA, "default")
 	f.bind(def.ID, f.a2, "", &deny)
@@ -476,7 +476,7 @@ func BenchmarkState(b *testing.B) {
 	}
 	for i := range 500 {
 		if i%2 == 0 {
-			f.vm(f.orgA, f.nodeA, fmt.Sprintf("u%d", i), &users[i%len(users)], nil)
+			f.vm(f.orgA, f.nodeA, fmt.Sprintf("u%d", i))
 		} else {
 			f.accountVM(ops.ID, fmt.Sprintf("t%d", i))
 		}

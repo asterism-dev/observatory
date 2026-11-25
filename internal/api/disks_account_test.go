@@ -40,13 +40,12 @@ func TestDiskInAccount(t *testing.T) {
 		t.Fatalf("created: %+v", d)
 	}
 	var account, createdBy uuid.UUID
-	var owned bool
-	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by, user_id IS NOT NULL OR team_id IS NOT NULL FROM disks WHERE id = $1`, d.ID).
-		Scan(&account, &createdBy, &owned); err != nil {
+	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by FROM disks WHERE id = $1`, d.ID).
+		Scan(&account, &createdBy); err != nil {
 		t.Fatal(err)
 	}
-	if account != ml || createdBy != bob.ID || owned {
-		t.Fatalf("row: account %s createdBy %s owned %v", account, createdBy, owned)
+	if account != ml || createdBy != bob.ID {
+		t.Fatalf("row: account %s createdBy %s", account, createdBy)
 	}
 	if got := e.listDisksIn(carolTok, ml); len(got) != 1 || got[0].ID != d.ID || got[0].CanUse {
 		t.Fatalf("viewer list: %+v", got)

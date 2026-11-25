@@ -64,7 +64,7 @@ func (s *Store) CreateDashboard(ctx context.Context, d Dashboard) (Dashboard, er
 		}
 		var err error
 		d, err = scanDashboard(tx.q.QueryRow(ctx, `
-			INSERT INTO dashboards (org_id, account_id, tags, scope, name, panels, created_by) VALUES ($1, $2, $3, 'org', $4, $5, $6)
+			INSERT INTO dashboards (org_id, account_id, tags, name, panels, created_by) VALUES ($1, $2, $3, $4, $5, $6)
 			RETURNING `+dashboardCols, d.OrgID, d.AccountID, d.Tags, d.Name, dashboardPanels(d), d.CreatedBy))
 		return err
 	})

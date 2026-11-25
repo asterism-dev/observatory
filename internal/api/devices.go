@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/netaddr"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/wgkey"
@@ -30,7 +29,7 @@ func (h *api) deviceJSON(d store.Device, owner string, canDelete bool) deviceJSO
 }
 
 func deviceAudit(r *http.Request, action string, d store.Device) store.AuditEntry {
-	e := auditEntry(r, &d.OrgID, action, authz.UserDevicesObject(d.UserID)+"/"+d.ID.String(), store.ResultAllowed)
+	e := auditEntry(r, &d.OrgID, action, "org/user-devices/"+d.UserID.String()+"/"+d.ID.String(), store.ResultAllowed)
 	e.Details = map[string]any{"name": d.Name, "ip": d.IP.String()}
 	return e
 }
@@ -138,7 +137,7 @@ func (h *api) deleteDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p, _ := auth.PrincipalFrom(r.Context()); d.UserID != p.User.ID && !privileged(m.Role) {
-		h.auditDenied(r, d.OrgID, authz.UserDevicesObject(d.UserID), store.ActionDeviceDelete)
+		h.auditDenied(r, d.OrgID, "org/user-devices/"+d.UserID.String(), store.ActionDeviceDelete)
 		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}

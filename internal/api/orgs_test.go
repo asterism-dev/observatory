@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -15,13 +14,6 @@ import (
 func (e *env) exec(sql string, args ...any) {
 	e.t.Helper()
 	if _, err := e.pool.Exec(context.Background(), sql, args...); err != nil {
-		e.t.Fatal(err)
-	}
-}
-
-func (e *env) reload() {
-	e.t.Helper()
-	if err := e.z.Reload(context.Background()); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -41,7 +33,7 @@ func (e *env) createOrg(token, name string) uuid.UUID {
 func (e *env) addMember(org uuid.UUID, u store.User, role store.Role) {
 	e.t.Helper()
 	e.exec(`INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, $3)`, org, u.ID, role)
-	e.reload()
+	e.reloadIAM()
 	e.reloadIAM()
 }
 
@@ -249,34 +241,5 @@ func TestPermissionChangeIsImmediate(t *testing.T) {
 	}
 	if rec := e.do("GET", path, memberTok); rec.Code != 200 {
 		t.Fatalf("after: %d %s", rec.Code, rec.Body.String())
-	}
-}
-
-func TestCommitRejectsInvalidPolicy(t *testing.T) {
-	e := newEnv(t)
-	u, tok := e.user("alice")
-	org := e.createOrg(tok, "Acme")
-	var role uuid.UUID
-	if err := e.pool.QueryRow(context.Background(), `INSERT INTO roles (org_id, name) VALUES ($1, 'r') RETURNING id`, org).Scan(&role); err != nil {
-		t.Fatal(err)
-	}
-	e.reload()
-	before := e.z.Enforcer()
-	// A poison row committed behind the API's back: any write that would commit it must fail.
-	e.exec(`INSERT INTO role_bindings (org_id, subject, role_id) VALUES ($1, 'bogus', $2)`, org, role)
-
-	h := &api{store: e.store, z: e.z}
-	rec := httptest.NewRecorder()
-	ok := h.commit(rec, httptest.NewRequest("POST", "/", nil), func(tx *store.Store) error {
-		return tx.Audit(context.Background(), store.AuditEntry{ActorKind: store.ActorUser, ActorID: u.ID.String(), Action: "test:poison", Result: store.ResultAllowed})
-	})
-	if ok || rec.Code != 400 || !strings.Contains(rec.Body.String(), `"invalid policy"`) || strings.Contains(rec.Body.String(), "bogus") {
-		t.Fatalf("commit: %v %d %s", ok, rec.Code, rec.Body.String())
-	}
-	if len(e.audit("test:poison")) != 0 {
-		t.Fatal("audit row of rolled back tx stored")
-	}
-	if e.z.Enforcer() != before {
-		t.Fatal("enforcer swapped")
 	}
 }

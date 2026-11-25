@@ -29,7 +29,7 @@ func TestStorageEndpointsAuth(t *testing.T) {
 	if _, _, err := e.store.EnrollNode(ctx, tok); err != nil {
 		t.Fatal(err)
 	}
-	vm, err := e.store.CreateVM(ctx, store.VM{OrgID: org.ID, NodeID: node.ID, UserID: &u.ID, Name: "v", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: u.ID})
+	vm, err := e.store.CreateVM(ctx, store.VM{OrgID: org.ID, NodeID: node.ID, Name: "v", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: u.ID})
 	if err != nil {
 		t.Fatal(err)
 	}

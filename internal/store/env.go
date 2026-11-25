@@ -30,31 +30,21 @@ const (
 	EnvSecret EnvKind = "secret"
 )
 
-type EnvScope string
-
-const (
-	EnvScopeOrg  EnvScope = "org"
-	EnvScopeTeam EnvScope = "team"
-	EnvScopeUser EnvScope = "user"
-)
-
-// Scope and OwnerID are the old model's, still read by image recipes; Hosts is nil unless the secret is host-bound.
+// Hosts is nil unless the secret is host-bound.
 type EnvVar struct {
 	ID, OrgID, AccountID uuid.UUID
 	Tags                 map[string]string
 	Kind                 EnvKind
-	Scope                EnvScope
-	OwnerID              *uuid.UUID
 	Name                 string
 	Hosts                []string
 	CreatedBy, UpdatedBy uuid.UUID
 	CreatedAt, UpdatedAt time.Time
 }
 
-const envCols = "id, org_id, coalesce(account_id, '00000000-0000-0000-0000-000000000000'::uuid), tags, kind, scope, coalesce(team_id, user_id), name, hosts, created_by, updated_by, created_at, updated_at"
+const envCols = "id, org_id, account_id, tags, kind, name, hosts, created_by, updated_by, created_at, updated_at"
 
 func scanEnvVar(r pgx.Row) (v EnvVar, err error) {
-	err = r.Scan(&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Kind, &v.Scope, &v.OwnerID, &v.Name, &v.Hosts, &v.CreatedBy, &v.UpdatedBy, &v.CreatedAt, &v.UpdatedAt)
+	err = r.Scan(&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Kind, &v.Name, &v.Hosts, &v.CreatedBy, &v.UpdatedBy, &v.CreatedAt, &v.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -150,7 +140,7 @@ func (s *Store) EnvVars(ctx context.Context, account uuid.UUID) ([]EnvVar, error
 	return s.envVars(ctx, "account_id = $1", account)
 }
 
-// ImageEnvVars lists the variables of image's account, which its recipe may still name by old-model scope.
+// ImageEnvVars lists the variables of image's account, which its recipe may name.
 func (s *Store) ImageEnvVars(ctx context.Context, image uuid.UUID) ([]EnvVar, error) {
 	return s.envVars(ctx, "account_id = (SELECT account_id FROM images WHERE id = $1)", image)
 }
@@ -209,10 +199,9 @@ func (s *Store) CreateEnvVar(ctx context.Context, v EnvVar, value string) (EnvVa
 		if err != nil {
 			return err
 		}
-		v.Scope, v.OwnerID = EnvScopeOrg, nil
 		err = tx.q.QueryRow(ctx, `
-			INSERT INTO env_vars (id, org_id, account_id, tags, kind, scope, name, nonce, ciphertext, created_by, updated_by, hosts, placeholder)
-			VALUES ($1, $2, $3, $4, $5, 'org', $6, $7, $8, $9, $9, $10, $11) RETURNING created_at, updated_at`,
+			INSERT INTO env_vars (id, org_id, account_id, tags, kind, name, nonce, ciphertext, created_by, updated_by, hosts, placeholder)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11) RETURNING created_at, updated_at`,
 			v.ID, v.OrgID, v.AccountID, v.Tags, v.Kind, v.Name, nonce, ct, v.CreatedBy, hosts, placeholder).Scan(&v.CreatedAt, &v.UpdatedAt)
 		if isUniqueViolation(err) {
 			return ErrConflict

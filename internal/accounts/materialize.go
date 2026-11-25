@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -31,12 +32,7 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM accounts_migration)`).Scan(&done); err != nil || done {
 		return err
 	}
-	st := store.OnTx(tx)
-	p, err := st.PolicySnapshot(ctx)
-	if err != nil {
-		return err
-	}
-	s, err := st.AccountSnapshot(ctx)
+	m, err := readOldModel(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -48,47 +44,45 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	builtin := func(s string) *string { return &s }
 	implicitAdmin := map[[2]uuid.UUID]bool{}
-	for _, m := range p.Memberships {
-		if m.Role == "owner" || m.Role == "admin" {
-			implicitAdmin[[2]uuid.UUID{m.OrgID, m.UserID}] = true
-		} else if def, ok := s.Default(m.OrgID); ok {
-			if err := bind(def, m.UserID, builtin("member"), nil); err != nil {
+	for _, ms := range m.memberships {
+		if ms.Role == "owner" || ms.Role == "admin" {
+			implicitAdmin[[2]uuid.UUID{ms.Org, ms.User}] = true
+		} else if def, ok := m.defaultOf(ms.Org); ok {
+			if err := bind(def, ms.User, builtin("member"), nil); err != nil {
 				return err
 			}
 		}
 	}
 	teamMembers := map[uuid.UUID][]uuid.UUID{}
-	for _, tm := range p.TeamMembers {
-		teamMembers[tm.TeamID] = append(teamMembers[tm.TeamID], tm.UserID)
-		acc, ok := s.OfTeam(tm.TeamID)
-		if !ok || implicitAdmin[[2]uuid.UUID{tm.OrgID, tm.UserID}] {
+	for _, tm := range m.teamMembers {
+		teamMembers[tm.Team] = append(teamMembers[tm.Team], tm.User)
+		acc, ok := m.ofTeam(tm.Team)
+		if !ok || implicitAdmin[[2]uuid.UUID{tm.Org, tm.User}] {
 			continue
 		}
 		key := "member"
 		if tm.Admin {
 			key = "admin"
 		}
-		if err := bind(acc, tm.UserID, builtin(key), nil); err != nil {
+		if err := bind(acc, tm.User, builtin(key), nil); err != nil {
 			return err
 		}
 	}
 
-	for _, role := range p.Roles {
-		pos := 0
-		for _, r := range role.Rules {
-			nr, ok := RewriteRule(r, role.OrgID, s)
-			if !ok {
-				report["dropped_rules"] = append(report["dropped_rules"], entry{"role_id": role.ID, "role": role.Name, "effect": r.Effect, "object": r.Object, "action": r.Action})
-				continue
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO policy_rules (role_id, position, effect, actions, resources) VALUES ($1, $2, $3, $4, $5)`,
-				role.ID, pos, nr.Effect, nr.Actions, nr.Resources); err != nil {
-				return err
-			}
-			pos++
+	pos := map[uuid.UUID]int{}
+	for _, r := range m.rules {
+		nr, ok := rewriteRule(r.oldRule, r.Org, m)
+		if !ok {
+			report["dropped_rules"] = append(report["dropped_rules"], entry{"role_id": r.Role, "role": r.Name, "effect": r.Effect, "object": r.Object, "action": r.Action})
+			continue
 		}
+		if _, err := tx.Exec(ctx, `INSERT INTO policy_rules (role_id, position, effect, actions, resources) VALUES ($1, $2, $3, $4, $5)`,
+			r.Role, pos[r.Role], nr.Effect, nr.Actions, nr.Resources); err != nil {
+			return err
+		}
+		pos[r.Role]++
 	}
-	for _, b := range p.Bindings {
+	for _, b := range m.bindings {
 		kindOf, id, _ := strings.Cut(b.Subject, ":")
 		subject, err := uuid.Parse(id)
 		if err != nil {
@@ -102,25 +96,20 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 			users = teamMembers[subject]
 		}
 		for _, u := range users {
-			for _, acc := range s.InOrg(b.OrgID) {
-				if err := bind(acc, u, nil, &b.RoleID); err != nil {
+			for _, acc := range m.inOrg(b.Org) {
+				if err := bind(acc, u, nil, &b.Role); err != nil {
 					return err
 				}
 			}
 		}
 	}
 
-	for _, org := range orgsOf(s) {
-		def, ok := s.Default(org)
+	for _, org := range m.orgs() {
+		def, ok := m.defaultOf(org)
 		if !ok {
 			continue
 		}
-		var teams []uuid.UUID
-		for _, a := range s.Accounts {
-			if a.OrgID == org && a.TeamID != nil {
-				teams = append(teams, a.ID)
-			}
-		}
+		teams := m.teamAccounts(org)
 		if len(teams) == 0 {
 			continue
 		}
@@ -162,7 +151,7 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := tx.Exec(ctx, `INSERT INTO accounts_migration (report) VALUES ($1)`, report); err != nil {
 		return err
 	}
-	if err := st.Audit(ctx, store.AuditEntry{ActorKind: store.ActorSystem, Action: store.ActionAccountsMigrated, Result: store.ResultAllowed,
+	if err := store.OnTx(tx).Audit(ctx, store.AuditEntry{ActorKind: store.ActorSystem, Action: store.ActionAccountsMigrated, Result: store.ResultAllowed,
 		Details: map[string]any{"report": report}}); err != nil {
 		return err
 	}
@@ -249,3 +238,234 @@ func renameClashes(ctx context.Context, tx pgx.Tx, table string, report map[stri
 	}
 	return nil
 }
+
+type oldRule struct{ Effect, Object, Action string }
+
+type (
+	oldAccount struct {
+		ID, Org uuid.UUID
+		Team    *uuid.UUID
+		Name    string
+	}
+	oldMembership struct {
+		Org, User uuid.UUID
+		Role      string
+	}
+	oldTeamMember struct {
+		Org, Team, User uuid.UUID
+		Admin           bool
+	}
+	oldRoleRule struct {
+		Role, Org uuid.UUID
+		Name      string
+		oldRule
+	}
+	oldBinding struct {
+		Org     uuid.UUID
+		Subject string
+		Role    uuid.UUID
+	}
+)
+
+// oldModel is the org/team permission model as it stood at schema version 34.
+type oldModel struct {
+	accounts    []oldAccount
+	memberships []oldMembership
+	teamMembers []oldTeamMember
+	rules       []oldRoleRule
+	bindings    []oldBinding
+}
+
+func readAll[T any](ctx context.Context, tx pgx.Tx, sql string) ([]T, error) {
+	rows, err := tx.Query(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[T])
+}
+
+func readOldModel(ctx context.Context, tx pgx.Tx) (m oldModel, err error) {
+	if m.accounts, err = readAll[oldAccount](ctx, tx, `SELECT id, org_id, team_id, name FROM accounts WHERE NOT platform`); err != nil {
+		return
+	}
+	if m.memberships, err = readAll[oldMembership](ctx, tx, `SELECT org_id, user_id, role FROM memberships`); err != nil {
+		return
+	}
+	if m.teamMembers, err = readAll[oldTeamMember](ctx, tx, `SELECT t.org_id, tm.Team_id, tm.User_id, tm.Admin FROM team_members tm JOIN teams t ON t.id = tm.Team_id`); err != nil {
+		return
+	}
+	if m.rules, err = readAll[oldRoleRule](ctx, tx, `SELECT r.id, r.org_id, r.name, rr.effect, rr.object, rr.action
+		FROM role_rules rr JOIN roles r ON r.id = rr.role_id ORDER BY r.id, rr.position`); err != nil {
+		return
+	}
+	m.bindings, err = readAll[oldBinding](ctx, tx, `SELECT org_id, subject, role_id FROM role_bindings`)
+	return
+}
+
+func (m oldModel) defaultOf(org uuid.UUID) (uuid.UUID, bool) {
+	for _, a := range m.accounts {
+		if a.Org == org && a.Team == nil && a.Name == "default" {
+			return a.ID, true
+		}
+	}
+	return uuid.Nil, false
+}
+
+func (m oldModel) ofTeam(team uuid.UUID) (uuid.UUID, bool) {
+	for _, a := range m.accounts {
+		if a.Team != nil && *a.Team == team {
+			return a.ID, true
+		}
+	}
+	return uuid.Nil, false
+}
+
+func (m oldModel) inOrg(org uuid.UUID) []uuid.UUID {
+	var ids []uuid.UUID
+	for _, a := range m.accounts {
+		if a.Org == org {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
+func (m oldModel) teamAccounts(org uuid.UUID) []uuid.UUID {
+	var ids []uuid.UUID
+	for _, a := range m.accounts {
+		if a.Org == org && a.Team != nil {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
+func (m oldModel) orgs() []uuid.UUID {
+	seen := map[uuid.UUID]bool{}
+	var out []uuid.UUID
+	for _, a := range m.accounts {
+		if !seen[a.Org] {
+			seen[a.Org] = true
+			out = append(out, a.Org)
+		}
+	}
+	return out
+}
+
+type kind struct{ service, typ string }
+
+// objectMap maps an old object prefix to the resource type it becomes; scope says how the account is found.
+var objectMap = map[string]struct {
+	kind
+	scope string // "org" (default account), "team" (the team's account) or "user" (default account)
+}{
+	"org/vms":               {kind{"compute", "vm"}, "org"},
+	"org/team-vms":          {kind{"compute", "vm"}, "team"},
+	"org/disks":             {kind{"compute", "disk"}, "org"},
+	"org/team-disks":        {kind{"compute", "disk"}, "team"},
+	"org/nodes":             {kind{"compute", "node"}, "org"},
+	"org/networks":          {kind{"compute", "network"}, "org"},
+	"org/env":               {kind{"secrets", "env"}, "org"},
+	"org/team-env":          {kind{"secrets", "env"}, "team"},
+	"org/user-env":          {kind{"secrets", "env"}, "user"},
+	"org/integrations":      {kind{"integrations", "integration"}, "org"},
+	"org/team-integrations": {kind{"integrations", "integration"}, "team"},
+	"org/user-integrations": {kind{"integrations", "integration"}, "user"},
+	"org/images":            {kind{"images", "image"}, "org"},
+	"org/team-images":       {kind{"images", "image"}, "team"},
+	"org/user-images":       {kind{"images", "image"}, "user"},
+	"org/dashboards":        {kind{"telemetry", "dashboard"}, "org"},
+	"org/team-dashboards":   {kind{"telemetry", "dashboard"}, "team"},
+	"org/user-dashboards":   {kind{"telemetry", "dashboard"}, "user"},
+	"org/logs":              {kind{"telemetry", "logs"}, "org"},
+	"org/settings":          {kind{"telemetry", "token"}, "org"},
+}
+
+// actionMap maps an old action prefix to its new service and type; prefixes absent here stay org-level.
+var actionMap = map[string]kind{
+	"vm": {"compute", "vm"}, "disk": {"compute", "disk"}, "node": {"compute", "node"}, "network": {"compute", "network"},
+	"env": {"secrets", "env"}, "integration": {"integrations", "integration"}, "image": {"images", "image"},
+	"dashboard": {"telemetry", "dashboard"}, "logs": {"telemetry", "logs"},
+}
+
+// newAction maps an old action ("vm:power", "vm:*", "*") to new action patterns; false for org-level actions.
+func newAction(act string) ([]string, kind, bool) {
+	if act == "*" {
+		out := make([]string, len(policy.Services))
+		for i, s := range policy.Services {
+			out[i] = s + ":*"
+		}
+		return out, kind{}, true
+	}
+	if act == "telemetry:token" {
+		return []string{"telemetry:token:create"}, kind{"telemetry", "token"}, true
+	}
+	prefix, verb, _ := strings.Cut(act, ":")
+	k, ok := actionMap[prefix]
+	if !ok {
+		return nil, kind{}, false
+	}
+	return []string{k.service + ":" + k.typ + ":" + verb}, k, true
+}
+
+// rewriteRule turns one old rule of org into a new rule; ${account} stands for the account the role is bound in.
+func rewriteRule(r oldRule, org uuid.UUID, m oldModel) (policy.Rule, bool) {
+	actions, k, ok := newAction(r.Action)
+	if !ok {
+		return policy.Rule{}, false
+	}
+	effect := policy.Allow
+	if r.Effect == string(policy.Deny) {
+		effect = policy.Deny
+	}
+	if r.Object == "org/*" {
+		svc, typ := "*", "*"
+		if k.service != "" {
+			svc, typ = k.service, k.typ+"/*"
+		}
+		return policy.Rule{Effect: effect, Actions: actions, Resources: []string{"obs:" + svc + ":${account}:" + typ}}, true
+	}
+	prefix, rest := r.Object, ""
+	if i := strings.LastIndex(r.Object, "/"); i > len("org") {
+		if _, known := objectMap[r.Object[:i]]; known {
+			prefix, rest = r.Object[:i], r.Object[i+1:]
+		}
+	}
+	o, ok := objectMap[strings.TrimSuffix(prefix, "*")]
+	if !ok || k.service != "" && k != o.kind {
+		return policy.Rule{}, false
+	}
+	// A scope maps to the accounts that hold it, so a rule never reaches resources its old scope did not.
+	var accounts []string
+	id := "*"
+	switch {
+	case o.scope == "org" && rest == "*":
+		accounts = []string{"${account}"}
+	case o.scope == "org" && rest != "":
+		accounts, id = []string{"${account}"}, rest
+	case o.scope == "team" && rest == "*":
+		for _, a := range m.teamAccounts(org) {
+			accounts = append(accounts, a.String())
+		}
+	case o.scope == "team":
+		team, err := uuid.Parse(rest)
+		if acc, found := m.ofTeam(team); err == nil && found {
+			accounts = []string{acc.String()}
+		}
+	default:
+		if acc, found := m.defaultOf(org); found {
+			accounts = []string{acc.String()}
+		}
+	}
+	if len(accounts) == 0 {
+		return policy.Rule{}, false
+	}
+	resources := make([]string, len(accounts))
+	for i, acc := range accounts {
+		resources[i] = "obs:" + o.service + ":" + acc + ":" + o.typ + "/" + id
+	}
+	return policy.Rule{Effect: effect, Actions: actions, Resources: resources}, true
+}
+
+// SharedFromDefault is what team VMs used from the org before the org stopped owning resources; every new account gets it too.
+var SharedFromDefault = []string{"compute:node:use", "compute:network:use", "images:image:use", "secrets:env:use", "integrations:integration:use"}

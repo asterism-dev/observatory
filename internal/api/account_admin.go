@@ -13,7 +13,6 @@ import (
 
 	"github.com/asterism-dev/observatory/internal/accounts"
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -516,7 +515,7 @@ func (h *api) setAccountLimits(w http.ResponseWriter, r *http.Request) {
 		h.adminReadError(w, "membership", err)
 		return
 	}
-	if !h.authorizeOrgRole(w, r, m, authz.ObjLimits, store.ActionLimitSet) {
+	if !h.authorizeOrgRole(w, r, m, "org/limits", store.ActionLimitSet) {
 		return
 	}
 	l, ok := readLimits(w, r)

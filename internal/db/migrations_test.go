@@ -13,7 +13,7 @@ import (
 
 func TestGuestImageMigrationRaisesUnprovisionedDisks(t *testing.T) {
 	ctx := context.Background()
-	pool := dbtest.New(t)
+	pool := dbtest.NewAt(t, 38)
 	conn := stdlib.OpenDB(*pool.Config().ConnConfig)
 	defer conn.Close()
 	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("migrations"))
@@ -59,7 +59,7 @@ func TestGuestImageMigrationRaisesUnprovisionedDisks(t *testing.T) {
 
 func TestMigration00017MarksExistingVMs(t *testing.T) {
 	ctx := context.Background()
-	pool := dbtest.New(t)
+	pool := dbtest.NewAt(t, 38)
 	conn := stdlib.OpenDB(*pool.Config().ConnConfig)
 	defer conn.Close()
 	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("migrations"))
@@ -93,7 +93,7 @@ func TestMigration00017MarksExistingVMs(t *testing.T) {
 
 func TestMigration00018RoundTrip(t *testing.T) {
 	ctx := context.Background()
-	pool := dbtest.New(t)
+	pool := dbtest.NewAt(t, 38)
 	conn := stdlib.OpenDB(*pool.Config().ConnConfig)
 	defer conn.Close()
 	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("migrations"))
@@ -122,7 +122,7 @@ func TestMigration00018RoundTrip(t *testing.T) {
 
 func TestMigration00033BackfillsClashingTeamNames(t *testing.T) {
 	ctx := context.Background()
-	pool := dbtest.New(t)
+	pool := dbtest.NewAt(t, 38)
 	conn := stdlib.OpenDB(*pool.Config().ConnConfig)
 	defer conn.Close()
 	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("migrations"))
@@ -151,7 +151,7 @@ func TestMigration00033BackfillsClashingTeamNames(t *testing.T) {
 
 func TestMigration00034RoundTrip(t *testing.T) {
 	ctx := context.Background()
-	pool := dbtest.New(t)
+	pool := dbtest.NewAt(t, 38)
 	conn := stdlib.OpenDB(*pool.Config().ConnConfig)
 	defer conn.Close()
 	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("migrations"))

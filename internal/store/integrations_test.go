@@ -28,13 +28,13 @@ const (
 	dummyRefresh = "sk-ant-ort01-dummyrefresh000"
 )
 
-func newIntegrationStore(t *testing.T) (*store.Store, *pgxpool.Pool, uuid.UUID, store.Org, store.Team) {
+func newIntegrationStore(t *testing.T) (*store.Store, *pgxpool.Pool, uuid.UUID, store.Org, store.Account) {
 	t.Helper()
 	pool := dbtest.New(t)
 	s := store.New(pool).WithMasterKey(testKey(1))
 	u := login(t, s, "integ")
 	org := mustCreateOrg(t, s, "I", u.User.ID)
-	team, err := s.CreateTeam(context.Background(), org.ID, "core")
+	team, err := s.CreateAccount(context.Background(), org.ID, "core", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,12 +67,12 @@ func mustCreateIntegration(t *testing.T, s *store.Store, v store.Integration, se
 // mustIntegration finds id among org's integrations, whatever their account.
 func mustIntegration(t *testing.T, s *store.Store, org, id uuid.UUID) store.Integration {
 	t.Helper()
-	snap, err := s.AccountSnapshot(context.Background())
+	accs, err := s.OrgAccounts(context.Background(), org)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, acc := range snap.InOrg(org) {
-		if v, err := s.Integration(context.Background(), acc, id); err == nil {
+	for _, acc := range accs {
+		if v, err := s.Integration(context.Background(), acc.ID, id); err == nil {
 			return v
 		}
 	}
@@ -85,25 +85,22 @@ func allowAll(store.Integration) bool { return true }
 // vmIn is a VM of org's default account created by user, as boot resolves for it.
 func vmIn(t *testing.T, s *store.Store, org store.Org, user uuid.UUID) store.VM {
 	t.Helper()
-	snap, err := s.AccountSnapshot(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	acc, _ := snap.Default(org.ID)
-	return store.VM{OrgID: org.ID, AccountID: acc, CreatedBy: user}
+	return store.VM{OrgID: org.ID, AccountID: defaultAccount(t, s, org.ID), CreatedBy: user}
 }
 
 func defaultAccount(t *testing.T, s *store.Store, org uuid.UUID) uuid.UUID {
 	t.Helper()
-	snap, err := s.AccountSnapshot(context.Background())
+	accs, err := s.OrgAccounts(context.Background(), org)
 	if err != nil {
 		t.Fatal(err)
 	}
-	acc, ok := snap.Default(org)
-	if !ok {
-		t.Fatalf("org %s has no default account", org)
+	for _, a := range accs {
+		if a.Name == "default" {
+			return a.ID
+		}
 	}
-	return acc
+	t.Fatalf("org %s has no default account", org)
+	return uuid.Nil
 }
 
 func resolveIntegrations(t *testing.T, s *store.Store, vm store.VM, may func(store.Integration) bool) map[integrations.Kind]store.ResolvedIntegration {
@@ -137,7 +134,7 @@ func TestIntegrationRoundTrip(t *testing.T) {
 	got := mustIntegration(t, s, org.ID, created.ID)
 	vm := vmIn(t, s, org, uid)
 	if got.ID != created.ID || got.OrgID != org.ID || got.AccountID != vm.AccountID || created.AccountID != vm.AccountID || got.Kind != integrations.GitHub || got.Source != integrations.SourcePAT ||
-		got.Scope != store.EnvScopeOrg || got.OwnerID != nil || got.Tags["k"] != "v" || got.Mode != integrations.ModeProxy ||
+		got.Tags["k"] != "v" || got.Mode != integrations.ModeProxy ||
 		got.Account != "octo" || got.ScopesInfo != "repo" || got.ProviderExpiresAt == nil || !got.ProviderExpiresAt.Equal(exp) ||
 		got.AccessExpiresAt != nil || got.Status != store.IntegrationOK || got.LastError != "" || got.WasInVM ||
 		got.CreatedBy != uid || got.UpdatedBy != uid || !got.CreatedAt.Equal(created.CreatedAt) || !got.UpdatedAt.Equal(created.UpdatedAt) ||
@@ -333,12 +330,7 @@ func TestResolveIntegrationsOwnerFirst(t *testing.T) {
 		t.Fatalf("all denied: %d", len(res))
 	}
 
-	snap, err := s.AccountSnapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	teamAcc, _ := snap.OfTeam(team.ID)
-	if res := resolveIntegrations(t, s, store.VM{OrgID: org.ID, AccountID: teamAcc, CreatedBy: uid}, allowAll); len(res) != 0 {
+	if res := resolveIntegrations(t, s, store.VM{OrgID: org.ID, AccountID: team.ID, CreatedBy: uid}, allowAll); len(res) != 0 {
 		t.Fatalf("another account's VM resolved %d", len(res))
 	}
 }
@@ -358,7 +350,7 @@ func TestIntegrationStaleWrite(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, team := newIntegrationStore(t)
 	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH})
-	execSQL(t, pool, "UPDATE integrations SET account_id = (SELECT id FROM accounts WHERE team_id = $1) WHERE id = $2", team.ID, v.ID)
+	execSQL(t, pool, "UPDATE integrations SET account_id = $1 WHERE id = $2", team.ID, v.ID)
 	if err := s.SetIntegrationMode(ctx, v, integrations.ModeVM, uid); !errors.Is(err, store.ErrStale) {
 		t.Fatalf("stale mode: %v", err)
 	}

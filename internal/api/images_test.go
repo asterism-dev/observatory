@@ -104,13 +104,13 @@ func (e *env) imagePath(id uuid.UUID) string {
 	return accImagesPath(acc) + "/" + id.String()
 }
 
-// createImage creates in org's default account, or in the team's account for a body naming a teamId.
+// createImage creates in org's default account, or in the account a body names as teamId.
 func (e *env) createImage(tok string, org uuid.UUID, body string) uuid.UUID {
 	e.t.Helper()
 	path := e.imagesPath(org)
 	var b struct{ TeamID *uuid.UUID }
 	if err := json.Unmarshal([]byte(body), &b); err == nil && b.TeamID != nil {
-		path = accImagesPath(e.teamAccount(*b.TeamID))
+		path = accImagesPath(*b.TeamID)
 	}
 	rec := e.send("POST", path, tok, body)
 	if rec.Code != 201 {
@@ -197,7 +197,7 @@ func TestCreateImageInAccount(t *testing.T) {
 	carol, carolTok := e.user("carol")
 	org := e.createOrg(aliceTok, "Acme")
 	acc := e.orgAccount(org)
-	team := e.createTeam(aliceTok, org, "core")
+	team := e.newAccount(org, "core")
 	for _, u := range []store.User{bob, carol} {
 		e.addMember(org, u, store.RoleMember)
 	}
@@ -332,9 +332,9 @@ func TestRefsInImageAccount(t *testing.T) {
 	e := newEnv(t)
 	alice, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
-	team := e.createTeam(aliceTok, org, "core")
+	team := e.newAccount(org, "core")
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret"}`)
-	e.legacyEnv(org, alice.ID, store.EnvScopeTeam, team, "TEAM_TOKEN")
+	e.accountEnv(org, team, alice.ID, "TEAM_TOKEN")
 	orgImg := e.createImage(aliceTok, org, `{"name":"base"}`)
 	teamImg := e.createImage(aliceTok, org, `{"name":"base","teamId":"`+team.String()+`"}`)
 	ctx := recipeTar(t, dockerfile)
