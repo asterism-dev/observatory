@@ -8,11 +8,11 @@ import { api } from '@/api'
 import EnvMoveDialog from '@/components/EnvMoveDialog.vue'
 import EnvVarDialog from '@/components/EnvVarDialog.vue'
 import { scopeKey, scopeLabel, type EnvVar, type WritableScope } from '@/composables/envScopes'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { CopyButton, EmptyState, FilterBar, Page, ResourceList, ResourceRow, Tag } from '@/ui'
 
 const { t } = useI18n()
-const { org } = useOrg()
+const { account } = useAccount()
 
 const vars = ref<EnvVar[]>([])
 const writableScopes = ref<WritableScope[]>([])
@@ -35,17 +35,17 @@ const rows = computed(() => {
 })
 
 async function refresh() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const res = await api<{ vars: EnvVar[]; writableScopes: WritableScope[] }>(`/api/orgs/${id}/env`)
     // Org switched while loading.
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     vars.value = res.vars
     writableScopes.value = res.writableScopes
     loaded.value = true
   } catch (e) {
-    if (id === org.value?.id) error.value = e instanceof Error ? e.message : String(e)
+    if (id === account.value?.id) error.value = e instanceof Error ? e.message : String(e)
   }
 }
 
@@ -71,7 +71,7 @@ async function remove() {
   busy.value = true
   error.value = ''
   try {
-    await api(`/api/orgs/${org.value?.id}/env/${pendingDelete.value.id}`, { method: 'DELETE' })
+    await api(`/api/orgs/${account.value?.id}/env/${pendingDelete.value.id}`, { method: 'DELETE' })
     pendingDelete.value = null
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -83,7 +83,7 @@ async function remove() {
 }
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   () => {
     error.value = ''
     vars.value = []
@@ -96,13 +96,13 @@ watch(
 </script>
 
 <template>
-  <Page v-if="org" :icon="KeyRound" :title="t('nav.env')" :subtitle="t('env.subtitle')">
+  <Page v-if="account" :icon="KeyRound" :title="t('nav.env')" :subtitle="t('env.subtitle')">
     <template #actions>
       <Button v-if="writableScopes.length" variant="accent" :icon="Plus" @click="openAdd">{{ t('env.add') }}</Button>
     </template>
     <p v-if="error" role="alert">{{ error }}</p>
-    <EnvVarDialog v-model:open="formOpen" :org-id="org.id" :scopes="writableScopes" :editing="editing" @saved="refresh" @conflict="refresh" />
-    <EnvMoveDialog v-model:open="moveOpen" :org-id="org.id" :scopes="writableScopes" :variable="moving" @saved="refresh" @conflict="refresh" />
+    <EnvVarDialog v-model:open="formOpen" :org-id="account.id" :scopes="writableScopes" :editing="editing" @saved="refresh" @conflict="refresh" />
+    <EnvMoveDialog v-model:open="moveOpen" :org-id="account.id" :scopes="writableScopes" :variable="moving" @saved="refresh" @conflict="refresh" />
     <EmptyState v-if="loaded && !vars.length" :label="t('nav.env')" :title="t('env.empty')" :text="t('env.emptyText')" command="observatory var set API_URL --value https://api.example.com">
       <Button v-if="writableScopes.length" variant="accent" :icon="Plus" @click="openAdd">{{ t('env.add') }}</Button>
     </EmptyState>

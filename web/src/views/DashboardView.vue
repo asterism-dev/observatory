@@ -10,13 +10,13 @@ import VMList from '@/components/VMList.vue'
 import { guideSteps, sshTarget, tiles, type DashboardInput } from '@/composables/dashboard'
 import type { VmInfo } from '@/composables/nodes'
 import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { Card, CommandBox, Eyebrow, Page, Section } from '@/ui'
 
 type ListKey = 'nodes' | 'vms' | 'disks' | 'devices'
 
 const { t } = useI18n()
-const { org, can } = useOrg()
+const { account, can } = useAccount()
 const { me } = useMe()
 
 const input = ref<DashboardInput | null>(null)
@@ -38,15 +38,15 @@ function readHidden(id: string): boolean {
 function hide() {
   hidden.value = true
   try {
-    if (org.value) localStorage.setItem(hiddenKey(org.value.id), '1')
+    if (account.value) localStorage.setItem(hiddenKey(account.value.id), '1')
   } catch {
     // Storage blocked: hidden for this visit only.
   }
 }
 
 async function load() {
-  if (!org.value || !me.value) return
-  const id = org.value.id
+  if (!account.value || !me.value) return
+  const id = account.value.id
   const [nodes, vms, disks, devices, keys] = await Promise.allSettled([
     api<DashboardInput['nodes']>(`/api/orgs/${id}/nodes`),
     api<{ vms: VmInfo[] }>(`/api/orgs/${id}/vms`).then((r) => r.vms),
@@ -54,7 +54,7 @@ async function load() {
     api<DashboardInput['devices']>(`/api/orgs/${id}/devices`),
     api<unknown[]>('/api/me/ssh-keys'),
   ])
-  if (id !== org.value?.id) return
+  if (id !== account.value?.id) return
   const errs: typeof errors.value = {}
   // 403 hides the tile; other failures show it with an error line.
   function value<T>(key: ListKey | 'sshKeys', r: PromiseSettledResult<T>): T | null {
@@ -78,7 +78,7 @@ async function load() {
 }
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   (id) => {
     input.value = null
     vmList.value = null
@@ -98,12 +98,12 @@ const hasAnything = computed(() => {
   const i = input.value
   return !!i && [i.nodes, i.vms, i.disks, i.devices].some((l) => l && l.length > 0)
 })
-const base = computed(() => `/orgs/${org.value?.id}`)
+const base = computed(() => `/accounts/${account.value?.id}`)
 const myVms = computed(() => (vmList.value ?? []).filter((v) => v.owner.kind === 'user' && v.owner.id === me.value?.user.id))
 </script>
 
 <template>
-  <Page v-if="org" :icon="LayoutDashboard" :title="t('nav.dashboard')" :subtitle="t('dashboard.subtitle')">
+  <Page v-if="account" :icon="LayoutDashboard" :title="t('nav.dashboard')" :subtitle="t('dashboard.subtitle')">
     <Card v-if="showGuide" class="guide">
       <div class="guide__head">
         <div class="guide__title">
@@ -180,9 +180,9 @@ const myVms = computed(() => (vmList.value ?? []).filter((v) => v.owner.kind ===
       </div>
     </Section>
     <Section v-if="vmList" :label="t('dashboard.yourVms')">
-      <VMList :org-id="org.id" :vms="myVms" :empty="t('dashboard.noOwnVms')" @changed="load" />
+      <VMList :org-id="account.id" :vms="myVms" :empty="t('dashboard.noOwnVms')" @changed="load" />
     </Section>
-    <AddNodeDialog v-model:open="addNodeOpen" :org-id="org.id" @created="load" />
+    <AddNodeDialog v-model:open="addNodeOpen" :org-id="account.id" @created="load" />
   </Page>
 </template>
 

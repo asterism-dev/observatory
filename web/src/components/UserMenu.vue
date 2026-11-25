@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Popover, SegmentedControl, Select } from '@asterism-dev/lumen'
-import { Building2, Check, ChevronUp, LogOut, Monitor, Moon, Plus, Shield, Sun, User } from '@lucide/vue'
+import { Building2, Check, ChevronUp, LogOut, Monitor, Moon, Plus, Shield, Sun, User, Wallet } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
@@ -11,11 +11,11 @@ import { useSettingsNav } from '@/composables/useSettingsNav'
 import { THEME_PREFERENCES, useTheme } from '@/composables/useTheme'
 import { LOCALES } from '@/i18n'
 
-const emit = defineEmits<{ switch: [orgId: string]; create: [] }>()
+const emit = defineEmits<{ switch: [orgId: string]; switchAccount: [accountId: string]; create: [] }>()
 
 const { t, locale } = useI18n()
 const router = useRouter()
-const { me, activeOrg } = useMe()
+const { me, activeOrg, activeAccount, orgAccounts } = useMe()
 const { orgTabs, platformTabs } = useSettingsNav()
 const open = ref(false)
 const { theme } = useTheme()
@@ -53,7 +53,7 @@ async function signOut() {
       <span class="avatar">{{ initial(me?.user.name || me?.user.email || '') }}</span>
       <span class="card__text">
         <span class="card__name">{{ me?.user.name || me?.user.email }}</span>
-        <span class="card__org">{{ activeOrg?.name }}</span>
+        <span class="card__org">{{ activeOrg?.name }}<template v-if="orgAccounts.length > 1"> / {{ activeAccount?.name }}</template></span>
       </span>
       <ChevronUp :size="16" :stroke-width="1.75" />
     </button>
@@ -64,6 +64,15 @@ async function signOut() {
           <span class="row__label">{{ org.name }}</span>
           <Check v-if="org.id === activeOrg?.id" class="row__check" :size="16" :stroke-width="1.75" />
         </button>
+        <template v-if="orgAccounts.length > 1">
+          <hr />
+          <button v-for="a in orgAccounts" :key="a.id" type="button" class="row" @click="pick(() => emit('switchAccount', a.id))">
+            <Wallet :size="16" :stroke-width="1.75" />
+            <span class="row__label">{{ a.name }}</span>
+            <Check v-if="a.id === activeAccount?.id" class="row__check" :size="16" :stroke-width="1.75" />
+          </button>
+          <hr />
+        </template>
         <button type="button" class="row" @click="pick(() => emit('create'))">
           <Plus :size="16" :stroke-width="1.75" />{{ t('nav.newOrg') }}
         </button>

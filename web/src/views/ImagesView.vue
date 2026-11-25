@@ -9,11 +9,11 @@ import { api } from '@/api'
 import CreateImageDialog from '@/components/CreateImageDialog.vue'
 import { scopeLabel } from '@/composables/envScopes'
 import { buildTones, formatBytes, imageScope, imageScopes, shortDigest, type Image } from '@/composables/images'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { EmptyState, FilterBar, Page, ResourceList, ResourceRow, Tag } from '@/ui'
 
 const { t } = useI18n()
-const { org } = useOrg()
+const { account } = useAccount()
 const router = useRouter()
 
 const items = ref<Image[]>([])
@@ -33,26 +33,26 @@ const rows = computed(() => {
 const own = computed(() => items.value.filter((v) => !v.platform))
 
 async function refresh() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const [list, ts] = await Promise.all([
       api<Image[]>(`/api/orgs/${id}/images`),
       api<{ id: string; name: string }[]>(`/api/orgs/${id}/teams`).catch(() => []),
     ])
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     items.value = list
     teams.value = ts
     loaded.value = true
   } catch (e) {
-    if (id === org.value?.id) error.value = e instanceof Error ? e.message : String(e)
+    if (id === account.value?.id) error.value = e instanceof Error ? e.message : String(e)
   }
 }
 
-const created = (id: string) => router.push(`/orgs/${org.value?.id}/images/${id}`)
+const created = (id: string) => router.push(`/accounts/${account.value?.id}/images/${id}`)
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   () => {
     error.value = ''
     items.value = []
@@ -64,7 +64,7 @@ watch(
 </script>
 
 <template>
-  <Page v-if="org" :icon="Layers" :title="t('nav.images')" :subtitle="t('images.subtitle')">
+  <Page v-if="account" :icon="Layers" :title="t('nav.images')" :subtitle="t('images.subtitle')">
     <template #actions>
       <Button variant="accent" :icon="Plus" @click="createOpen = true">{{ t('images.create') }}</Button>
     </template>
@@ -85,7 +85,7 @@ watch(
           :key="v.id"
           :title="v.ref"
           :meta="v.description || undefined"
-          :to="v.platform ? undefined : `/orgs/${org.id}/images/${v.id}`"
+          :to="v.platform ? undefined : `/accounts/${account.id}/images/${v.id}`"
           :tone="v.pushError ? 'danger' : v.lastBuildState ? buildTones[v.lastBuildState as keyof typeof buildTones] : 'muted'"
         >
           <template #tags>
@@ -100,6 +100,6 @@ watch(
         </ResourceRow>
       </ResourceList>
     </template>
-    <CreateImageDialog v-model:open="createOpen" :org-id="org.id" :scopes="imageScopes(teams)" @created="created" />
+    <CreateImageDialog v-model:open="createOpen" :org-id="account.id" :scopes="imageScopes(teams)" @created="created" />
   </Page>
 </template>

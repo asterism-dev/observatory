@@ -28,7 +28,7 @@ const prefix: Record<GroupKind, string> = { vm: 'vms', node: 'nodes', image: 'bu
 
 export const groupName = (g: Pick<LogGroup, 'kind' | 'name'>) => `${prefix[g.kind]}/${g.name}`
 export const groupKey = (g: Pick<LogGroup, 'kind' | 'id'>) => `${g.kind}/${g.id}`
-export const groupPath = (orgId: string, g: Pick<LogGroup, 'kind' | 'id'>) => `/orgs/${orgId}/logs/${g.kind}/${g.id}`
+export const groupPath = (orgId: string, g: Pick<LogGroup, 'kind' | 'id'>) => `/accounts/${orgId}/logs/${g.kind}/${g.id}`
 export const entriesUrl = (orgId: string, g: Pick<LogGroup, 'kind' | 'id'>) => `/api/orgs/${orgId}/logs/groups/${g.kind}/${g.id}/entries`
 
 export function filterGroups(groups: LogGroup[], kind: GroupKind | 'all', search: string) {

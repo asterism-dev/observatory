@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n'
 
 import { api } from '@/api'
 import CreateNetworkDialog from '@/components/CreateNetworkDialog.vue'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { EmptyState, Page, ResourceList, ResourceRow, Tag } from '@/ui'
 
 interface Network {
@@ -18,7 +18,7 @@ interface Network {
 }
 
 const { t } = useI18n()
-const { org } = useOrg()
+const { account } = useAccount()
 
 const networks = ref<Network[]>([])
 const error = ref('')
@@ -30,15 +30,15 @@ const loaded = ref(false)
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 async function refresh() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const res = await api<Network[]>(`/api/orgs/${id}/networks`)
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     networks.value = res
     loaded.value = true
   } catch (e) {
-    if (id === org.value?.id) error.value = message(e)
+    if (id === account.value?.id) error.value = message(e)
   }
 }
 
@@ -46,7 +46,7 @@ async function remove(n: Network) {
   busy.value = true
   error.value = ''
   try {
-    await api(`/api/orgs/${org.value?.id}/networks/${n.id}`, { method: 'DELETE' })
+    await api(`/api/orgs/${account.value?.id}/networks/${n.id}`, { method: 'DELETE' })
     await refresh()
   } catch (e) {
     error.value = message(e)
@@ -57,7 +57,7 @@ async function remove(n: Network) {
 }
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   () => {
     error.value = ''
     networks.value = []
@@ -69,7 +69,7 @@ watch(
 </script>
 
 <template>
-  <Page v-if="org" :icon="NetworkIcon" :title="t('nav.networks')" :subtitle="t('networks.subtitle')">
+  <Page v-if="account" :icon="NetworkIcon" :title="t('nav.networks')" :subtitle="t('networks.subtitle')">
     <template #actions>
       <Button variant="accent" :icon="Plus" @click="addOpen = true">{{ t('networks.create') }}</Button>
     </template>
@@ -94,7 +94,7 @@ watch(
         </template>
       </ResourceRow>
     </ResourceList>
-    <CreateNetworkDialog v-model:open="addOpen" :org-id="org.id" @created="refresh" />
+    <CreateNetworkDialog v-model:open="addOpen" :org-id="account.id" @created="refresh" />
     <Dialog
       :open="!!pendingDelete"
       :title="t('networks.deleteTitle')"

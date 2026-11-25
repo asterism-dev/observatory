@@ -38,7 +38,7 @@ async function fork() {
       body: JSON.stringify({ name: name.value, memory: memory.value }),
     })
     emit('update:open', false)
-    router.push(`/orgs/${props.orgId}/vms/${vm.id}`)
+    router.push(`/accounts/${props.orgId}/vms/${vm.id}`)
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {

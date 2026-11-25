@@ -25,13 +25,13 @@ import {
 } from '@/composables/images'
 import { useCrumbs } from '@/composables/useCrumbs'
 import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { Card, CommandBox, CopyButton, DataTable, KeyValue, KeyValueList, PageHeader, Section, Tag } from '@/ui'
 
 const { t, d } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { org } = useOrg()
+const { account } = useAccount()
 const { me } = useMe()
 const { setCrumbs } = useCrumbs()
 
@@ -67,7 +67,7 @@ const tagFor = ref<ImageVersion | null>(null)
 const tagName = ref('')
 const versionPending = ref<ImageVersion | null>(null)
 
-const base = () => `/api/orgs/${org.value?.id}/images/${imageId.value}`
+const base = () => `/api/orgs/${account.value?.id}/images/${imageId.value}`
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const fmt = (v: string) => d(new Date(v), { dateStyle: 'short', timeStyle: 'short' })
 const person = (id: string) => people.value[id] ?? (id === me.value?.user.id ? me.value.user.name : id.slice(0, 8))
@@ -96,29 +96,29 @@ const versionColumns = computed<TableColumn[]>(() => [
 ])
 
 watchEffect(() => {
-  if (image.value && org.value) setCrumbs(route.path, [{ label: image.value.name, to: route.path }, { label: t(`images.tabs.${tab.value}`) }])
+  if (image.value && account.value) setCrumbs(route.path, [{ label: image.value.name, to: route.path }, { label: t(`images.tabs.${tab.value}`) }])
 })
 
 async function load() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const [img, bs, vs] = await Promise.all([api<Image>(base()), api<Build[]>(`${base()}/builds`), api<ImageVersion[]>(`${base()}/versions`)])
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     const first = !image.value
     image.value = img
     builds.value = bs
     versions.value = vs
     if (first) resetSettings()
   } catch (e) {
-    if (e instanceof ApiError && e.status === 404) return router.replace(`/orgs/${id}/images`)
+    if (e instanceof ApiError && e.status === 404) return router.replace(`/accounts/${id}/images`)
     error.value = message(e)
   }
 }
 
 async function loadPeople() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   const [ms, ts] = await Promise.all([
     api<{ id: string; name: string; email: string }[]>(`/api/orgs/${id}/members`).catch(() => []),
     api<{ id: string; name: string }[]>(`/api/orgs/${id}/teams`).catch(() => []),
@@ -226,7 +226,7 @@ async function saveScope(confirmDeleteVersions = false) {
 const remove = () =>
   run(async () => {
     await api(base(), { method: 'DELETE' })
-    router.replace(`/orgs/${org.value?.id}/images`)
+    router.replace(`/accounts/${account.value?.id}/images`)
   })
 
 function openTag(v: ImageVersion) {
@@ -252,7 +252,7 @@ const timer = window.setInterval(() => document.visibilityState === 'visible' &&
 onBeforeUnmount(() => window.clearInterval(timer))
 
 watch(
-  () => [org.value?.id, imageId.value],
+  () => [account.value?.id, imageId.value],
   () => {
     image.value = null
     builds.value = []
@@ -266,7 +266,7 @@ watch(
 </script>
 
 <template>
-  <template v-if="org">
+  <template v-if="account">
     <p v-if="error && !image" role="alert" class="load-error">{{ error }}</p>
     <template v-if="image">
       <PageHeader :icon="Layers" :title="image.name" mono :subtitle="image.description || image.ref">
@@ -298,7 +298,7 @@ watch(
             </form>
           </Card>
         </Section>
-        <RecipeEditor v-if="tab === 'recipe'" :org-id="org.id" :image="image" :base="base()" @saved="load" />
+        <RecipeEditor v-if="tab === 'recipe'" :org-id="account.id" :image="image" :base="base()" @saved="load" />
 
         <template v-if="tab === 'builds'">
           <Section v-if="selectedBuild" :label="t('images.buildLog', { id: selectedBuild.id.slice(0, 8) })">

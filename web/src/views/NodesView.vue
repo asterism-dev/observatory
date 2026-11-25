@@ -10,11 +10,11 @@ import UpdateNodesDialog from '@/components/UpdateNodesDialog.vue'
 import { bannerRun, runSummary, selectable } from '@/composables/nodeUpdates'
 import { gb, imageLine, stateTones, type NodeInfo, type UpdateRun } from '@/composables/nodes'
 import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { Meter, Page, ResourceList, ResourceRow, Tag } from '@/ui'
 
 const { t, locale } = useI18n()
-const { org, can } = useOrg()
+const { account, can } = useAccount()
 const { me } = useMe()
 
 const nodes = ref<NodeInfo[]>([])
@@ -42,30 +42,30 @@ function toggle(id: string, on: boolean | 'indeterminate') {
 const pct = (used: number, total: number) => (total ? (used / total) * 100 : null)
 
 async function refresh() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const res = await api<NodeInfo[]>(`/api/orgs/${id}/nodes`)
     // Org switched while loading.
-    if (id === org.value?.id) {
+    if (id === account.value?.id) {
       nodes.value = res
       selected.value = selected.value.filter((s) => res.some((n) => n.id === s && n.updatable))
     }
   } catch (e) {
-    if (id === org.value?.id) error.value = e instanceof Error ? e.message : String(e)
+    if (id === account.value?.id) error.value = e instanceof Error ? e.message : String(e)
   }
 }
 
 async function refreshRun() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const res = await api<UpdateRun>(`/api/orgs/${id}/node-updates/current`)
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     if (res.state === 'running') seenRunning.add(res.id)
     run.value = bannerRun(res, seenRunning)
   } catch (e) {
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     if (e instanceof ApiError && e.status === 404) run.value = null
     else error.value = e instanceof Error ? e.message : String(e)
   }
@@ -80,10 +80,10 @@ function onStarted(runId: string) {
 }
 
 async function cancelRun() {
-  if (!org.value) return
+  if (!account.value) return
   cancelling.value = true
   try {
-    await api(`/api/orgs/${org.value.id}/node-updates/current/cancel`, { method: 'POST' })
+    await api(`/api/orgs/${account.value.id}/node-updates/current/cancel`, { method: 'POST' })
     await reload()
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
@@ -98,7 +98,7 @@ const timer = window.setInterval(() => document.visibilityState === 'visible' &&
 onBeforeUnmount(() => window.clearInterval(timer))
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   () => {
     error.value = ''
     nodes.value = []
@@ -112,7 +112,7 @@ watch(
 </script>
 
 <template>
-  <Page v-if="org" :icon="HardDrive" :title="t('nav.nodes')" :subtitle="t('nodes.subtitle')">
+  <Page v-if="account" :icon="HardDrive" :title="t('nav.nodes')" :subtitle="t('nodes.subtitle')">
     <template #actions>
       <Button v-if="can('node:update') && selectableIds.length" :disabled="!selected.length" @click="updateOpen = true">
         {{ t('nodes.update.selected', { n: selected.length }) }}
@@ -137,7 +137,7 @@ watch(
         :key="n.id"
         :title="n.name"
         :meta="`${n.state === 'pending' ? '–' : `${n.cpus} vCPU · ${gb(n.memoryMB)} GB`} · ${n.version || '–'}`"
-        :to="`/orgs/${org.id}/nodes/${n.id}`"
+        :to="`/accounts/${account.id}/nodes/${n.id}`"
         :tone="stateTones[n.state]"
       >
         <template #tags>
@@ -162,8 +162,8 @@ watch(
         </template>
       </ResourceRow>
     </ResourceList>
-    <AddNodeDialog v-model:open="addOpen" :org-id="org.id" @created="refresh" />
-    <UpdateNodesDialog v-model:open="updateOpen" :org-id="org.id" :nodes="selectedNodes" @started="onStarted" />
+    <AddNodeDialog v-model:open="addOpen" :org-id="account.id" @created="refresh" />
+    <UpdateNodesDialog v-model:open="updateOpen" :org-id="account.id" :nodes="selectedNodes" @started="onStarted" />
   </Page>
 </template>
 

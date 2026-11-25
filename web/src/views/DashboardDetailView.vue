@@ -13,11 +13,11 @@ import { scopeKey, scopeLabel, scopeRef } from '@/composables/envScopes'
 import { presets, rangeFor, type Preset } from '@/composables/telemetry'
 import { useCrumbs } from '@/composables/useCrumbs'
 import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { EmptyState, PageHeader, Tag } from '@/ui'
 
 const { t } = useI18n()
-const { org, can } = useOrg()
+const { account, can } = useAccount()
 const { me } = useMe()
 const route = useRoute()
 const router = useRouter()
@@ -62,8 +62,8 @@ function pick(p: Preset | '') {
 }
 
 async function load() {
-  if (!org.value) return false
-  const orgId = org.value.id
+  if (!account.value) return false
+  const orgId = account.value.id
   const want = id.value
   try {
     const [d, ts] = await Promise.all([api<Dashboard>(`/api/orgs/${orgId}/dashboards/${want}`), api<Team[]>(`/api/orgs/${orgId}/teams`).catch(() => [])])
@@ -81,12 +81,12 @@ async function load() {
 
 async function startEdit() {
   const d = dash.value
-  if (!d || !org.value || !me.value) return
+  if (!d || !account.value || !me.value) return
   draft.value = { name: d.name, scope: scopeKey(dashboardScope(d, teams.value)), panels: d.panels.map((p) => copyPanel(toRaw(p))) }
   saveError.value = ''
   conflict.value = false
   editing.value = true
-  ownTeams.value = await creatableTeams(api, org.value.id, me.value.user.id, can('dashboard:create'), teams.value)
+  ownTeams.value = await creatableTeams(api, account.value.id, me.value.user.id, can('dashboard:create'), teams.value)
 }
 
 function stopEdit() {
@@ -119,11 +119,11 @@ async function addExample() {
 async function save() {
   const d = dash.value
   const target = scopes.value.find((s) => scopeKey(s) === draft.value.scope)
-  if (!d || !target || !org.value) return
+  if (!d || !target || !account.value) return
   busy.value = true
   saveError.value = ''
   try {
-    dash.value = await api<Dashboard>(`/api/orgs/${org.value.id}/dashboards/${d.id}`, {
+    dash.value = await api<Dashboard>(`/api/orgs/${account.value.id}/dashboards/${d.id}`, {
       method: 'PUT',
       body: JSON.stringify({ name: draft.value.name.trim(), panels: draft.value.panels, updatedAt: d.updatedAt, ...scopeRef(target) }),
     })
@@ -155,11 +155,11 @@ function zoomTo(a: number, b: number) {
 }
 
 async function remove() {
-  if (!dash.value || !org.value) return
+  if (!dash.value || !account.value) return
   busy.value = true
   try {
-    await api(`/api/orgs/${org.value.id}/dashboards/${dash.value.id}`, { method: 'DELETE' })
-    router.push(`/orgs/${org.value.id}/dashboards`)
+    await api(`/api/orgs/${account.value.id}/dashboards/${dash.value.id}`, { method: 'DELETE' })
+    router.push(`/accounts/${account.value.id}/dashboards`)
   } catch (e) {
     saveError.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -173,7 +173,7 @@ watchEffect(() => {
 })
 
 watch(
-  () => [org.value?.id, id.value],
+  () => [account.value?.id, id.value],
   () => {
     dash.value = null
     editing.value = false
@@ -196,7 +196,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <template v-if="org">
+  <template v-if="account">
     <p v-if="error && !dash" role="alert" class="load-error">{{ error }}</p>
     <template v-if="dash">
       <PageHeader :icon="ChartLine" :title="dash.name">
@@ -256,7 +256,7 @@ onBeforeUnmount(() => {
               <Button size="sm" variant="ghost" :icon="Trash2" :aria-label="t('dashboards.removePanel')" :title="t('dashboards.removePanel')" @click="draft.panels.splice(i, 1)" />
             </div>
             <DashboardPanel
-              :org-id="org.id"
+              :org-id="account.id"
               :panel="p"
               :from="range.from"
               :to="range.to"
@@ -267,7 +267,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <PanelEditor v-model:open="editorOpen" :org-id="org.id" :panel="editorPanel" :adding="editIndex === null" :from="range.from" :to="range.to" @save="applyPanel" />
+      <PanelEditor v-model:open="editorOpen" :org-id="account.id" :panel="editorPanel" :adding="editIndex === null" :from="range.from" :to="range.to" @save="applyPanel" />
       <Dialog :open="deleteOpen" :title="t('dashboards.deleteTitle')" @update:open="(o) => !busy && (deleteOpen = o)">
         <p>{{ t('dashboards.deleteText', { name: dash.name }) }}</p>
         <template #actions>

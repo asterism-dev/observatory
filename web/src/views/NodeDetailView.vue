@@ -14,14 +14,14 @@ import VMList from '@/components/VMList.vue'
 import { gb, imageLine, stateTones, type NodeInfo, type VmInfo } from '@/composables/nodes'
 import { useCrumbs } from '@/composables/useCrumbs'
 import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import type { UsageRange } from '@/composables/telemetry'
 import { Card, KeyValue, KeyValueList, Meter, PageHeader, Section, Tag } from '@/ui'
 
 const { t, d, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { org, can } = useOrg()
+const { account, can } = useAccount()
 const { me } = useMe()
 
 const nodeId = computed(() => String(route.params.nodeId))
@@ -56,15 +56,15 @@ const machine = computed(() => Object.entries(node.value?.machine ?? {}))
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 async function load() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const n = await api<NodeInfo>(`/api/orgs/${id}/nodes/${nodeId.value}`)
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     node.value = n
     name.value = n.name
   } catch (e) {
-    if (e instanceof ApiError && e.status === 404) return router.replace(`/orgs/${id}/nodes`)
+    if (e instanceof ApiError && e.status === 404) return router.replace(`/accounts/${id}/nodes`)
     error.value = message(e)
     return
   }
@@ -89,7 +89,7 @@ async function run(fn: () => Promise<void>) {
   }
 }
 
-const base = () => `/api/orgs/${org.value?.id}/nodes/${nodeId.value}`
+const base = () => `/api/orgs/${account.value?.id}/nodes/${nodeId.value}`
 
 const rename = () =>
   run(async () => {
@@ -113,14 +113,14 @@ const remove = () =>
       confirmDelete.value = false
       throw e
     }
-    router.replace(`/orgs/${org.value?.id}/nodes`)
+    router.replace(`/accounts/${account.value?.id}/nodes`)
   })
 
 const timer = window.setInterval(() => node.value?.updating && document.visibilityState === 'visible' && load(), 5000)
 onBeforeUnmount(() => window.clearInterval(timer))
 
 watch(
-  () => [org.value?.id, nodeId.value],
+  () => [account.value?.id, nodeId.value],
   () => {
     node.value = null
     vms.value = []
@@ -132,7 +132,7 @@ watch(
 </script>
 
 <template>
-  <template v-if="org">
+  <template v-if="account">
     <p v-if="error && !node" role="alert" class="load-error">{{ error }}</p>
     <template v-if="node">
       <PageHeader :icon="HardDrive" :title="node.name" mono :subtitle="`${node.cpus} vCPU · ${gb(node.memoryMB)} GB · ${node.version || '–'}`">
@@ -192,11 +192,11 @@ watch(
 
         <template v-if="tab === 'metrics'">
           <TelemetryUsage :url="`${base()}/usage`" :no-data="t('telemetry.noData')" @range="(r) => (usageRange = r)" @hover="(at) => (hoverAt = at)" />
-          <RouterLink v-if="can('logs:read')" class="muted" :to="`/orgs/${org.id}/logs/node/${nodeId}`">{{ t('logs.openIn') }}</RouterLink>
+          <RouterLink v-if="can('logs:read')" class="muted" :to="`/accounts/${account.id}/logs/node/${nodeId}`">{{ t('logs.openIn') }}</RouterLink>
           <TelemetryLogs v-if="usageRange" :url="`${base()}/logs`" :range="usageRange" :hover-at="hoverAt" :filter="nodeLogFilter" />
         </template>
 
-        <VMList v-if="tab === 'vms'" :org-id="org.id" :vms="vms" :empty="t('nodes.noVms')" @changed="load" />
+        <VMList v-if="tab === 'vms'" :org-id="account.id" :vms="vms" :empty="t('nodes.noVms')" @changed="load" />
 
         <template v-if="tab === 'settings'">
           <Section v-if="node.canUpdate" :label="t('nodes.rename')">
@@ -222,7 +222,7 @@ watch(
         </template>
       </div>
 
-      <UpdateNodesDialog v-model:open="updateOpen" :org-id="org.id" :nodes="[node]" @started="load" />
+      <UpdateNodesDialog v-model:open="updateOpen" :org-id="account.id" :nodes="[node]" @started="load" />
       <Dialog :open="confirmRegen" :title="t('nodes.regenerateTitle')" :description="t('nodes.regenerateBody')" @update:open="(o) => !o && !busy && (confirmRegen = false)">
         <template #actions>
           <Button :disabled="busy" @click="confirmRegen = false">{{ t('profile.cancel') }}</Button>

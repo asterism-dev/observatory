@@ -10,7 +10,7 @@ import VMHistoryList from '@/components/VMHistoryList.vue'
 import VMList from '@/components/VMList.vue'
 import type { VmHistory, VmInfo } from '@/composables/nodes'
 import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { FilterBar, Page } from '@/ui'
 
 interface Listing {
@@ -20,7 +20,7 @@ interface Listing {
 }
 
 const { t } = useI18n()
-const { org } = useOrg()
+const { account } = useAccount()
 const { me } = useMe()
 
 const data = ref<Listing>({ vms: [], creatableOwners: [], nodes: [] })
@@ -56,17 +56,17 @@ const historyRows = computed(() => {
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 async function refresh() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const res = await api<Listing>(`/api/orgs/${id}/vms`)
-    if (id === org.value?.id) data.value = res
+    if (id === account.value?.id) data.value = res
     if (status.value === 'deleted') {
       const h = await api<{ vms: VmHistory[] }>(`/api/orgs/${id}/vms/history`)
-      if (id === org.value?.id) history.value = h.vms
+      if (id === account.value?.id) history.value = h.vms
     }
   } catch (e) {
-    if (id === org.value?.id) error.value = message(e)
+    if (id === account.value?.id) error.value = message(e)
   }
 }
 
@@ -76,7 +76,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
 watch(status, (s) => s === 'deleted' && refresh())
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   () => {
     error.value = ''
     node.value = 'all'
@@ -89,7 +89,7 @@ watch(
 </script>
 
 <template>
-  <Page v-if="org" :icon="Server" :title="t('nav.vms')" :subtitle="t('vms.subtitle')">
+  <Page v-if="account" :icon="Server" :title="t('nav.vms')" :subtitle="t('vms.subtitle')">
     <template #actions>
       <Button v-if="data.creatableOwners.length" variant="accent" :icon="Plus" @click="createOpen = true">{{ t('vms.create') }}</Button>
     </template>
@@ -103,7 +103,7 @@ watch(
       </template>
     </FilterBar>
     <template v-if="status === 'deleted'"><VMHistoryList v-if="history" :vms="historyRows" /></template>
-    <VMList v-else :org-id="org.id" :vms="rows" :empty="data.vms.length ? t('vms.noMatch') : t('vms.empty')" @changed="refresh" />
-    <CreateVMDialog v-model:open="createOpen" :org-id="org.id" :owners="data.creatableOwners" :nodes="data.nodes" @created="refresh" />
+    <VMList v-else :org-id="account.id" :vms="rows" :empty="data.vms.length ? t('vms.noMatch') : t('vms.empty')" @changed="refresh" />
+    <CreateVMDialog v-model:open="createOpen" :org-id="account.id" :owners="data.creatableOwners" :nodes="data.nodes" @created="refresh" />
   </Page>
 </template>

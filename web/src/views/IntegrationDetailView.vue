@@ -25,13 +25,13 @@ import {
   type IntegrationScope,
 } from '@/composables/integrations'
 import { useCrumbs } from '@/composables/useCrumbs'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { Card, KeyValue, KeyValueList, Meter, PageHeader, Section, Tag } from '@/ui'
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { org } = useOrg()
+const { account: current } = useAccount()
 const { setCrumbs } = useCrumbs()
 
 const id = computed(() => String(route.params.id))
@@ -49,7 +49,7 @@ const modeTarget = ref<Integration | null>(null)
 const newMode = ref<IntegrationMode>('proxy')
 const pendingDelete = ref<Integration | null>(null)
 
-const listPath = computed(() => `/orgs/${org.value?.id}/integrations`)
+const listPath = computed(() => `/accounts/${current.value?.id}/integrations`)
 const modeOptions = computed(() => [
   { value: 'proxy' as const, label: t('integrations.modeProxy') },
   { value: 'vm' as const, label: t('integrations.modeVm') },
@@ -71,17 +71,17 @@ watchEffect(() => {
 })
 
 async function refresh() {
-  if (!org.value) return
-  const orgId = org.value.id
+  if (!current.value) return
+  const orgId = current.value.id
   try {
     const res = await api<{ integrations: Integration[]; writableScopes: IntegrationScope[] }>(`/api/orgs/${orgId}/integrations`)
-    if (orgId !== org.value?.id) return
+    if (orgId !== current.value?.id) return
     item.value = res.integrations.find((v) => v.id === id.value) ?? null
     quotaDraft.value = item.value?.quotaProject ?? ''
     scopes.value = res.writableScopes
     loaded.value = true
   } catch (e) {
-    if (orgId === org.value?.id) error.value = e instanceof Error ? e.message : String(e)
+    if (orgId === current.value?.id) error.value = e instanceof Error ? e.message : String(e)
   }
 }
 
@@ -113,7 +113,7 @@ async function mutate(fn: () => Promise<unknown>) {
   await refresh()
 }
 
-const base = () => `/api/orgs/${org.value?.id}/integrations/${id.value}`
+const base = () => `/api/orgs/${current.value?.id}/integrations/${id.value}`
 
 const saveMode = () =>
   modeTarget.value && newMode.value !== modeTarget.value.mode && mutate(() => api(base(), { method: 'PATCH', body: JSON.stringify({ mode: newMode.value }) }))
@@ -148,7 +148,7 @@ async function remove() {
 }
 
 watch(
-  () => [org.value?.id, id.value],
+  () => [current.value?.id, id.value],
   () => {
     error.value = ''
     item.value = null
@@ -160,7 +160,7 @@ watch(
 </script>
 
 <template>
-  <template v-if="org">
+  <template v-if="current">
     <div v-if="!item" class="page-body">
       <router-link :to="listPath" class="back"><ArrowLeft :size="14" aria-hidden="true" />{{ t('nav.integrations') }}</router-link>
       <p v-if="error" role="alert">{{ error }}</p>
@@ -182,7 +182,7 @@ watch(
           <template v-if="item.canEdit" #actions>
             <Button size="sm" variant="ghost" :icon="Plus" @click="openDialog({ addTo: item })">{{ t('integrations.addAccount') }}</Button>
           </template>
-          <ClaudeAccounts :org-id="org.id" :integration="item" @changed="refresh" @sign-in="openDialog({ replacing: item, account: $event })" @remove="askRemoveAccount" />
+          <ClaudeAccounts :org-id="current.id" :integration="item" @changed="refresh" @sign-in="openDialog({ replacing: item, account: $event })" @remove="askRemoveAccount" />
         </Section>
         <Section v-else :label="t('integrations.account')">
           <template v-if="item.canEdit" #actions>
@@ -233,7 +233,7 @@ watch(
       </div>
     </template>
 
-    <ConnectIntegrationDialog v-model:open="formOpen" :org-id="org.id" :scopes="scopes" :replacing="replacing" :add-to="addTarget" :replace-account="replaceAccount" @saved="refresh" @conflict="refresh" />
+    <ConnectIntegrationDialog v-model:open="formOpen" :org-id="current.id" :scopes="scopes" :replacing="replacing" :add-to="addTarget" :replace-account="replaceAccount" @saved="refresh" @conflict="refresh" />
     <Dialog :open="!!modeTarget" :title="t('integrations.modeTitle')" @update:open="(o) => !o && !busy && (modeTarget = null)">
       <RadioGroup v-model="newMode" :options="modeOptions" :aria-label="t('integrations.delivery')" />
       <p v-if="teamVmWarning" role="alert">{{ t('integrations.teamVmWarning') }}</p>

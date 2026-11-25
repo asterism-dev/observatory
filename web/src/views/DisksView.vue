@@ -9,7 +9,7 @@ import CopyDiskDialog from '@/components/CopyDiskDialog.vue'
 import CreateDiskDialog from '@/components/CreateDiskDialog.vue'
 import GrowDiskDialog from '@/components/GrowDiskDialog.vue'
 import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { EmptyState, FilterBar, Meter, Page, ResourceList, ResourceRow, Tag } from '@/ui'
 
 interface Disk {
@@ -29,7 +29,7 @@ interface Disk {
 const tones = { ready: 'success', creating: 'warning', growing: 'warning', releasing: 'warning', missing: 'danger' } as const
 
 const { t } = useI18n()
-const { org } = useOrg()
+const { account } = useAccount()
 const { me } = useMe()
 
 const disks = ref<Disk[]>([])
@@ -55,17 +55,17 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const usedGB = (d: Disk) => d.allocatedBytes / 1024 ** 3
 
 async function refresh() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const res = await api<{ disks: Disk[]; storageOnline: boolean }>(`/api/orgs/${id}/disks`)
-    if (id === org.value?.id) {
+    if (id === account.value?.id) {
       disks.value = res.disks
       storageOnline.value = res.storageOnline
       loaded.value = true
     }
   } catch (e) {
-    if (id === org.value?.id) error.value = message(e)
+    if (id === account.value?.id) error.value = message(e)
   }
 }
 
@@ -84,14 +84,14 @@ async function act(fn: () => Promise<unknown>) {
   }
 }
 
-const release = (d: Disk) => act(() => api(`/api/orgs/${org.value?.id}/disks/${d.id}/release`, { method: 'POST' }))
-const remove = (d: Disk) => act(() => api(`/api/orgs/${org.value?.id}/disks/${d.id}`, { method: 'DELETE' }))
+const release = (d: Disk) => act(() => api(`/api/orgs/${account.value?.id}/disks/${d.id}/release`, { method: 'POST' }))
+const remove = (d: Disk) => act(() => api(`/api/orgs/${account.value?.id}/disks/${d.id}`, { method: 'DELETE' }))
 
 const timer = window.setInterval(() => document.visibilityState === 'visible' && refresh(), 5000)
 onBeforeUnmount(() => window.clearInterval(timer))
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   () => {
     error.value = ''
     disks.value = []
@@ -103,7 +103,7 @@ watch(
 </script>
 
 <template>
-  <Page v-if="org" :icon="HardDrive" :title="t('nav.disks')" :subtitle="t('disks.subtitle')">
+  <Page v-if="account" :icon="HardDrive" :title="t('nav.disks')" :subtitle="t('disks.subtitle')">
     <template #actions>
       <Button variant="accent" :icon="Plus" @click="createOpen = true">{{ t('disks.create') }}</Button>
     </template>
@@ -126,7 +126,7 @@ watch(
             <Tag :tone="tones[d.state]">{{ t(`disks.states.${d.state}`) }}</Tag>
           </template>
           <Meter :label="t('usage.dsk')" :percent="d.sizeGB ? (usedGB(d) / d.sizeGB) * 100 : null" />
-          <span v-if="d.attachment">{{ t('disks.attachedTo') }} <router-link :to="`/orgs/${org.id}/vms/${d.attachment.vm.id}`" class="mono">{{ d.attachment.vm.name }}</router-link></span>
+          <span v-if="d.attachment">{{ t('disks.attachedTo') }} <router-link :to="`/accounts/${account.id}/vms/${d.attachment.vm.id}`" class="mono">{{ d.attachment.vm.name }}</router-link></span>
           <small v-if="d.exportError" role="alert">{{ d.exportError }}</small>
           <template #actions>
             <Button v-if="d.canUse" size="sm" variant="ghost" :disabled="busy" @click="copying = d">{{ t('disks.copy') }}</Button>
@@ -137,10 +137,10 @@ watch(
         </ResourceRow>
       </ResourceList>
     </template>
-    <CreateDiskDialog v-model:open="createOpen" :org-id="org.id" @created="refresh" />
+    <CreateDiskDialog v-model:open="createOpen" :org-id="account.id" @created="refresh" />
     <CopyDiskDialog
       :open="!!copying"
-      :org-id="org.id"
+      :org-id="account.id"
       :disk-id="copying?.id ?? ''"
       :disk-name="copying?.name ?? ''"
       :unsettled="!!copying && (!!copying.attachment || ['releasing', 'creating', 'growing'].includes(copying.state))"
@@ -149,7 +149,7 @@ watch(
     />
     <GrowDiskDialog
       :open="!!growing"
-      :org-id="org.id"
+      :org-id="account.id"
       :disk-id="growing?.id ?? ''"
       :disk-name="growing?.name ?? ''"
       :current-g-b="growing?.sizeGB ?? 0"

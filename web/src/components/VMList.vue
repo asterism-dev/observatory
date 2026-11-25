@@ -48,7 +48,7 @@ const remove = (v: VmInfo) => act(() => api(`/api/orgs/${props.orgId}/vms/${v.id
       :key="v.id"
       :title="v.name"
       :meta="`${v.cpus} vCPU · ${gb(v.memoryMB)} GB · ${v.diskGB} GB`"
-      :to="`/orgs/${orgId}/vms/${v.id}`"
+      :to="`/accounts/${orgId}/vms/${v.id}`"
       :tone="vmTones[v.state]"
     >
       <template #tags>
