@@ -261,7 +261,7 @@ func (h *api) listVMs(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes := []nodeRef{}
 	for _, n := range names.nodeList {
-		if n.Enrolled && h.can(r, acc.ID, "compute:node:use", policy.NewID("compute", n.AccountID, "node", n.ID.String()), nil) {
+		if n.Enrolled && h.can(r, acc.ID, "compute:node:use", policy.NewID("compute", n.AccountID, "node", n.ID.String()), resourceContext(n.Tags, n.CreatedBy)) {
 			nodes = append(nodes, nodeRef{n.ID, n.Name, h.fleet.Online(n.ID)})
 		}
 	}
@@ -319,7 +319,7 @@ func (h *api) createVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The node may belong to another account that shares it; the check names the node's own account.
-	if !h.authorize(w, r, acc.ID, "compute:node:use", policy.NewID("compute", node.AccountID, "node", node.ID.String()), nil) {
+	if !h.authorize(w, r, acc.ID, "compute:node:use", policy.NewID("compute", node.AccountID, "node", node.ID.String()), resourceContext(node.Tags, node.CreatedBy)) {
 		return
 	}
 	// Until images move to accounts, a team account resolves like the team's VMs did and any other account like the caller's own VMs.

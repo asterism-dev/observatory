@@ -245,3 +245,30 @@ func TestNodeJSONUpdatable(t *testing.T) {
 		t.Error("updatable during a run")
 	}
 }
+
+func TestNodeUpdateRunScopedToAccount(t *testing.T) {
+	hubVersion(t, "v0.5.0")
+	e := newEnv(t)
+	alice, tok := e.user("alice")
+	carol, carolTok := e.user("carol")
+	org := e.createOrg(tok, "Acme")
+	a, b := e.orgAccount(org), e.newAccount(org, "other")
+	e.bindAccount(b, carol, "viewer")
+	na := e.onlineNode(alice, org, "na", "v0.1.0", fcV)
+	nb := e.onlineNode(alice, org, "nb", "v0.1.0", fcV)
+	e.moveNode(nb.ID.String(), b)
+	path := func(acc uuid.UUID) string { return "/api/accounts/" + acc.String() + "/node-updates" }
+
+	if rec := e.send("POST", path(a), tok, startBody(nb.ID)); rec.Code != 404 {
+		t.Fatalf("start on a node of another account: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.send("POST", path(a), tok, startBody(na.ID)); rec.Code != 201 {
+		t.Fatalf("start: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.do("GET", path(b)+"/current", carolTok); rec.Code != 404 {
+		t.Fatalf("run of another account: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.do("GET", path(a)+"/current", tok); rec.Code != 200 {
+		t.Fatalf("own run: %d", rec.Code)
+	}
+}

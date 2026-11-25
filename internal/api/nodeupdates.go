@@ -31,20 +31,23 @@ type updateNodeJSON struct {
 	Reason string    `json:"reason"`
 }
 
-func (h *api) updateRunJSON(r *http.Request, run fleet.UpdateRun, names map[uuid.UUID]string) (updateRunJSON, error) {
-	if names == nil {
-		nodes, err := h.store.Nodes(r.Context(), run.Org)
-		if err != nil {
-			return updateRunJSON{}, err
-		}
-		names = map[uuid.UUID]string{}
-		for _, n := range nodes {
-			names[n.ID] = n.Name
+// updateRunJSON lists only the run's nodes that are in acc and readable by the caller.
+func (h *api) updateRunJSON(r *http.Request, acc store.Account, run fleet.UpdateRun) (updateRunJSON, error) {
+	nodes, err := h.store.AccountNodes(r.Context(), acc.ID)
+	if err != nil {
+		return updateRunJSON{}, err
+	}
+	visible := map[uuid.UUID]string{}
+	for _, n := range nodes {
+		if h.can(r, acc.ID, "compute:node:read", nodeID(n), resourceContext(n.Tags, n.CreatedBy)) {
+			visible[n.ID] = n.Name
 		}
 	}
 	j := updateRunJSON{ID: run.ID, State: run.State, StartedBy: run.StartedBy, StartedAt: run.StartedAt, EndedAt: run.EndedAt, Nodes: []updateNodeJSON{}}
 	for _, n := range run.Nodes {
-		j.Nodes = append(j.Nodes, updateNodeJSON{ID: n.ID, Name: names[n.ID], Status: n.Status, Reason: n.Reason})
+		if name, ok := visible[n.ID]; ok {
+			j.Nodes = append(j.Nodes, updateNodeJSON{ID: n.ID, Name: name, Status: n.Status, Reason: n.Reason})
+		}
 	}
 	return j, nil
 }
@@ -109,7 +112,7 @@ func (h *api) startNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.auditUpdate(r, acc, map[string]any{"update": "started", "nodes": list})
-	j, err := h.updateRunJSON(r, run, names)
+	j, err := h.updateRunJSON(r, acc, run)
 	if err != nil {
 		serverError(w, "node update", err)
 		return
@@ -135,9 +138,13 @@ func (h *api) currentNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	j, err := h.updateRunJSON(r, run, nil)
+	j, err := h.updateRunJSON(r, acc, run)
 	if err != nil {
 		serverError(w, "node update", err)
+		return
+	}
+	if len(j.Nodes) == 0 {
+		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, j)
@@ -155,6 +162,9 @@ func (h *api) cancelNodeUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, rn := range run.Nodes {
 		n, err := h.store.Node(r.Context(), acc.OrgID, rn.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
 		if err != nil {
 			serverError(w, "node", err)
 			return

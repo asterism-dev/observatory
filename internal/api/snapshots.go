@@ -212,7 +212,7 @@ func (h *api) forkSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.authorize(w, r, src.AccountID, "compute:vm:create", policy.NewID("compute", src.AccountID, "vm", "-"), requestTagContext(nil, src.Tags)) ||
-		!h.authorize(w, r, src.AccountID, "compute:node:use", policy.NewID("compute", node.AccountID, "node", node.ID.String()), nil) {
+		!h.authorize(w, r, src.AccountID, "compute:node:use", policy.NewID("compute", node.AccountID, "node", node.ID.String()), resourceContext(node.Tags, node.CreatedBy)) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
