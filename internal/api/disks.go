@@ -24,6 +24,7 @@ type diskJSON struct {
 	State          string            `json:"state"`
 	ExportError    string            `json:"exportError,omitempty"`
 	Attachment     *diskAttachJSON   `json:"attachment,omitempty"`
+	CreatedBy      uuid.UUID         `json:"createdBy"`
 	CreatedAt      time.Time         `json:"createdAt"`
 	CanUpdate      bool              `json:"canUpdate"`
 	CanDelete      bool              `json:"canDelete"`
@@ -43,7 +44,7 @@ func (h *api) diskJSON(r *http.Request, d store.Disk) diskJSON {
 	id, ctx := diskID(d), resourceContext(d.Tags, d.CreatedBy)
 	info := h.disks.Info(d)
 	j := diskJSON{ID: d.ID, Name: d.Name, AccountID: d.AccountID, Tags: d.Tags, SizeGB: d.SizeGB, AllocatedBytes: info.AllocatedBytes, State: info.State,
-		ExportError: info.ExportError, CreatedAt: d.CreatedAt,
+		ExportError: info.ExportError, CreatedBy: d.CreatedBy, CreatedAt: d.CreatedAt,
 		CanUpdate: h.can(r, d.AccountID, "compute:disk:update", id, ctx), CanDelete: h.can(r, d.AccountID, "compute:disk:delete", id, ctx),
 		CanUse: h.can(r, d.AccountID, "compute:disk:use", id, ctx)}
 	if d.Attachment != nil {

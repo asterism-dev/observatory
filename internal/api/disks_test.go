@@ -17,7 +17,7 @@ func disksPath(acc uuid.UUID) string { return "/api/accounts/" + acc.String() + 
 type diskTest struct {
 	ID, Name, State, Warning string
 	SizeGB                   int
-	AccountID                string
+	AccountID, CreatedBy     string
 	Tags                     map[string]string
 	Attachment               *struct{ MountPath string }
 	CanUpdate, CanDelete     bool
@@ -76,7 +76,7 @@ func TestCreateDisk(t *testing.T) {
 	e.bindAccount(acc, bob, "member")
 
 	d := e.createDisk(bobTok, acc, diskBody("data", 10))
-	if d.State != "creating" || d.SizeGB != 10 || d.AccountID != acc.String() || !d.CanUse || !d.CanDelete {
+	if d.State != "creating" || d.SizeGB != 10 || d.AccountID != acc.String() || d.CreatedBy != bob.ID.String() || !d.CanUse || !d.CanDelete {
 		t.Fatalf("%+v", d)
 	}
 	for _, body := range []string{diskBody("Data", 1), diskBody("d", 0), diskBody("d", 4097)} {

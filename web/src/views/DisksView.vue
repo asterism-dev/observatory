@@ -10,7 +10,7 @@ import CreateDiskDialog from '@/components/CreateDiskDialog.vue'
 import GrowDiskDialog from '@/components/GrowDiskDialog.vue'
 import TagList from '@/components/TagList.vue'
 import TagsDialog from '@/components/TagsDialog.vue'
-import { useAccount } from '@/composables/useAccount'
+import { memberNames, useAccount } from '@/composables/useAccount'
 import { EmptyState, FilterBar, Meter, Page, ResourceList, ResourceRow, Tag } from '@/ui'
 
 interface Disk {
@@ -22,6 +22,7 @@ interface Disk {
   state: 'creating' | 'ready' | 'growing' | 'releasing' | 'missing'
   exportError?: string
   attachment?: { vm: { id: string; name: string }; mountPath: string }
+  createdBy: string
   canUpdate: boolean
   canDelete: boolean
   canUse: boolean
@@ -33,6 +34,7 @@ const { t } = useI18n()
 const { account, can } = useAccount()
 
 const disks = ref<Disk[]>([])
+const names = ref<Record<string, string>>({})
 const storageOnline = ref(true)
 const error = ref('')
 const createOpen = ref(false)
@@ -98,8 +100,11 @@ watch(
   () => {
     error.value = ''
     disks.value = []
+    names.value = {}
     loaded.value = false
     refresh()
+    const id = account.value?.id
+    if (account.value) memberNames(account.value.orgId).then((ns) => id === account.value?.id && (names.value = ns))
   },
   { immediate: true },
 )
@@ -129,6 +134,7 @@ watch(
           </template>
           <Meter :label="t('usage.dsk')" :percent="d.sizeGB ? (usedGB(d) / d.sizeGB) * 100 : null" />
           <span v-if="d.attachment">{{ t('disks.attachedTo') }} <router-link :to="`/accounts/${account.id}/vms/${d.attachment.vm.id}`" class="mono">{{ d.attachment.vm.name }}</router-link></span>
+          <span class="muted">{{ t('resource.createdBy', { name: names[d.createdBy] ?? d.createdBy.slice(0, 8) }) }}</span>
           <small v-if="d.exportError" role="alert">{{ d.exportError }}</small>
           <template #actions>
             <Button v-if="d.canUse" size="sm" variant="ghost" :disabled="busy" @click="copying = d">{{ t('disks.copy') }}</Button>
