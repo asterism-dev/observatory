@@ -73,7 +73,7 @@ function validIp(v: string) {
     }
     max = 128
   }
-  return bits === undefined || (/^\d{1,3}$/.test(bits) && Number(bits) <= max)
+  return bits === undefined || (/^(0|[1-9]\d{0,2})$/.test(bits) && Number(bits) <= max)
 }
 
 const rfc3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/

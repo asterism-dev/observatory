@@ -18,13 +18,13 @@ interface LimitsResponse {
   accounts: Record<string, Limits>
 }
 
-const unlimited: Limits = { vcpu: null, ramMb: null, diskGb: null, vmCount: null, snapshotCount: null, imageStorageGb: null }
+const unlimited = (): Limits => ({ vcpu: null, ramMb: null, diskGb: null, vmCount: null, snapshotCount: null, imageStorageGb: null })
 
 const { t } = useI18n()
 const { me } = useMe()
 const { org, can } = useOrg()
 
-const orgLimits = ref<Limits>(unlimited)
+const orgLimits = ref<Limits>(unlimited())
 const orgValid = ref(true)
 const accounts = ref<(Named & { limits: Limits; valid: boolean })[]>([])
 const busy = ref('')
@@ -39,7 +39,7 @@ async function refresh() {
     // Org switched while loading.
     if (id !== org.value?.id) return
     orgLimits.value = ls.org
-    accounts.value = as.map((x) => ({ id: x.id, name: x.name, limits: ls.accounts[x.id] ?? { ...unlimited }, valid: true }))
+    accounts.value = as.map((x) => ({ id: x.id, name: x.name, limits: ls.accounts[x.id] ?? unlimited(), valid: true }))
   } catch (e) {
     if (id === org.value?.id) error.value = e instanceof Error ? e.message : String(e)
   }

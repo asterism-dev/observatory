@@ -12,6 +12,12 @@ const props = defineProps<{ catalog: string[]; disabled?: boolean }>()
 
 const { t } = useI18n()
 const searches = ref<Record<string, string>>({})
+const rowKeys = new WeakMap<object, number>()
+let nextKey = 0
+const rowKey = (c: object) => {
+  if (!rowKeys.has(c)) rowKeys.set(c, nextKey++)
+  return rowKeys.get(c)
+}
 const picks = ref({ actions: '', resources: '' })
 
 const effectOptions = computed(() => [
@@ -64,12 +70,12 @@ function add(field: 'actions' | 'resources', v: string) {
     <small class="muted">{{ t('rules.resourceHint') }}</small>
     <div class="rule__list">
       <span>{{ t('rules.conditions') }}</span>
-      <div v-for="(c, i) in rule.conditions" :key="i" class="row">
+      <div v-for="(c, i) in rule.conditions" :key="rowKey(c)" class="row">
         <Select v-model="c.op" :options="opOptions" :disabled="disabled" :aria-label="t('rules.operator')" />
         <Combobox
           v-model="c.key"
-          v-model:search="searches[`k${i}`]"
-          :items="suggestions(CONDITION_KEYS, `k${i}`)"
+          v-model:search="searches[`k${rowKey(c)}`]"
+          :items="suggestions(CONDITION_KEYS, `k${rowKey(c)}`)"
           :placeholder="t('rules.key')"
           :aria-label="t('rules.key')"
           :disabled="disabled"

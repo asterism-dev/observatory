@@ -41,6 +41,7 @@ test('conditionProblem mirrors policy.Condition.Validate', () => {
     [{ op: 'DateGreaterThan', key: 'obs:CurrentTime', values: ['2026-12-31'] }, 'value'],
     [{ op: 'IpAddress', key: 'obs:SourceIp', values: ['10.0.0.256'] }, 'value'],
     [{ op: 'IpAddress', key: 'obs:SourceIp', values: ['10.0.0.0/33'] }, 'value'],
+    [{ op: 'IpAddress', key: 'obs:SourceIp', values: ['2001:db8::/024'] }, 'value'],
     [{ op: 'Bool', key: 'obs:SecureTransport', values: ['yes'] }, 'value'],
   ]
   for (const [c, code] of bad) assert.equal(conditionProblem(c as never)?.code, code, JSON.stringify(c))

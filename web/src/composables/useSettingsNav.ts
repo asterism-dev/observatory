@@ -20,6 +20,7 @@ const ORG_TABS = [
   { segment: 'audit', action: 'audit:read', label: 'nav.orgAudit' },
 ] as const
 
+// A null action means anyone with access to the account sees the tab; the API checks the rest per VM.
 const ACCOUNT_TABS = [
   { segment: 'settings', action: 'iam:binding:list', label: 'nav.access' },
   { segment: 'telemetry', action: 'telemetry:token:list', label: 'nav.telemetry' },
@@ -43,8 +44,11 @@ export function useSettingsNav() {
   const accountTabs = computed<NavTab[]>(() => {
     const acc = activeAccount.value
     if (!acc || acc.platform) return []
-    // Builder VMs are for account admins (org owners and admins included), not a grantable permission.
-    return ACCOUNT_TABS.filter((tab) => (tab.action ? canInAccount(acc, tab.action) : acc.role === 'admin')).map((tab) => ({
+    // The Access tab also hosts the account limits, which the API gates on the org's limit:read.
+    const limitsVisible = org.value?.id === acc.orgId && can('limit:read')
+    const visible = (tab: (typeof ACCOUNT_TABS)[number]) =>
+      !tab.action || canInAccount(acc, tab.action) || (tab.segment === 'settings' && limitsVisible)
+    return ACCOUNT_TABS.filter(visible).map((tab) => ({
       path: accountPath(acc.id, tab.segment),
       label: t(tab.label),
     }))
