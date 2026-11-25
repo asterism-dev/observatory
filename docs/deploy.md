@@ -111,7 +111,7 @@ cannot read it.
 
 The `registry` service stores image versions and publishes no port: Docker clients and nodes reach it through the
 hub's `/v2/` proxy, and the hub issues the registry tokens. The registry reports every push to the hub, which turns it
-into an image version or deletes it (not linux/amd64, over the org's storage limit) and shows the reason on the image.
+into an image version or deletes it (not linux/amd64, over the account's or org's storage limit) and shows the reason on the image.
 The hub's token key lives in the volume `registry-keys`, its certificate (all the registry mounts) in `registry-certs`,
 the images in `registry-data`. Only tagged pushes count: a push by digest alone (`…/i/<id>@sha256:…`) becomes no
 version, and its layers do not count towards the storage limit.

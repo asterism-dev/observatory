@@ -57,7 +57,7 @@ With only the built hub (`make hub`), set `OBSERVATORY_PUBLIC_URL=http://localho
 
 ## Nodes
 
-A node is a Linux amd64 host that runs the VMs. Create one in the GUI (or `POST /api/orgs/{org}/nodes`) and run the
+A node is a Linux amd64 host that runs the VMs. Create one in the GUI (or `POST /api/accounts/{account}/nodes`) and run the
 returned install command on the host. The hub serves the installer and the node binary itself: `make node` builds
 `bin/observatory-node-linux-amd64`, or point `OBSERVATORY_NODE_BINARY` at another file. Without the binary, `/node/observatory-node`
 and `/node/SHA256SUMS` return 404. [docs/nodes.md](docs/nodes.md) covers requirements, what the installer changes on
@@ -82,7 +82,9 @@ Tests need the dev Postgres (`OBSERVATORY_TEST_DATABASE_URL`, set by `make test`
 
 ## Permissions
 
-[docs/permissions.md](docs/permissions.md) describes roles, rules, teams, limits and platform admins.
+[docs/permissions.md](docs/permissions.md) describes orgs, accounts, roles, rules, shares, limits and platform admins.
+Upgrading an installation that still has teams: read
+[Upgrading from teams](docs/permissions.md#upgrading-from-teams) before you deploy.
 
 ## Design
 

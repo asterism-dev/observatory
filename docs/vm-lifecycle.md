@@ -4,7 +4,7 @@ A VM can do more than run or stop: it can be paused, hibernated with its memory 
 named snapshot, forked into a new VM, park itself when idle and wake on the first real packet. New VMs start from a
 pre-booted template where possible, and the VM page shows live CPU and RAM.
 
-Permissions are in [permissions.md](permissions.md#vm-lifecycle); attached disks in [disks.md](disks.md); the node
+Permissions are in [permissions.md](permissions.md#actions); attached disks in [disks.md](disks.md); the node
 host in [nodes.md](nodes.md). Every lifecycle action is also an `observatory vm …` / `observatory snapshot …` command
 ([cli.md](cli.md#command-reference)).
 
@@ -18,7 +18,7 @@ host in [nodes.md](nodes.md). Every lifecycle action is also an `observatory vm 
 | `hibernated` | `hibernated` | Memory and device state are written to the node's disk, Firecracker is gone and its RAM freed. |
 | `running` | `suspended` | Hibernated by auto-suspend; wakes on traffic (see below). |
 
-- **API:** `POST /api/orgs/{org}/vms/{id}/pause`, `…/hibernate`, `…/resume` (and `…/start`, which also resumes a
+- **API:** `POST /api/accounts/{account}/vms/{id}/pause`, `…/hibernate`, `…/resume` (and `…/start`, which also resumes a
   paused, hibernated or suspended VM). The VM page shows the power actions that fit the VM's state when permitted.
 - **Resume** continues exactly where the VM was: running processes, open files and network connections that did not
   time out meanwhile. The guest agent sets the clock and re-applies SSH keys and variables from the current seed, as on
@@ -43,7 +43,7 @@ the node discards it, cold-boots the VM and shows the reason as the VM error unt
 A snapshot is a named restore point of one VM: its root disk, every attached disk and, unless the VM is stopped,
 its memory.
 
-- **Take:** VM page → Snapshots → "Take snapshot", or `POST /api/orgs/{org}/vms/{id}/snapshots`
+- **Take:** VM page → Snapshots → "Take snapshot", or `POST /api/accounts/{account}/vms/{id}/snapshots`
   (`{"name": "before-upgrade", "memory": true}`). Name `^[a-z][a-z0-9-]{0,30}$`, unique per VM. Memory is only offered
   for a live (running, paused, hibernated or suspended) VM; a stopped VM gets a disk-only snapshot.
 - **What is stored:** on the node `<vm dir>/snapshots/<id>/{root.img, vmstate, mem}` (files 0600); on the storage
@@ -60,10 +60,13 @@ its memory.
   A snapshot cannot be taken while a restore of the VM is in progress (`409`).
 - **States:** `creating`, `ready`, `error`. Only `ready` snapshots can be restored or forked.
 - **Size:** the node reports the snapshot's size on disk; it is shown, but not counted against the disk GB limits.
-- **Limits:** the `snapshotCount` limit (user, team, org; `null` = unlimited) plus a hard cap of 10 snapshots per VM.
+- **Limits:** the `snapshotCount` limit (account and org; `null` = unlimited) plus a hard cap of 10 snapshots per VM.
 - **Delete:** the snapshot disappears at once (limit freed); the node deletes its directory and the storage server
   its disk copies shortly after. A snapshot that a pending restore or fork still copies from cannot be deleted
   (`409`). Deleting a VM deletes its snapshots.
+- **Audit:** `vm:power` (details `action`, or `autoSuspendMinutes`), `vm:snapshot` (name, memory, disks),
+  `vm:snapshot-delete`, `vm:restore` (snapshot, memory), and `vm:fork` on the source (snapshot, memory, the new VM) plus
+  `vm:create` for the new VM. Suspend and wake by the node are logged, not audited.
 
 **Filesystem.** Put the node's VM directory (`paths.vms`, default `/var/lib/observatory-node/vms`) and the storage
 server's `/disks` volume on XFS with reflinks (`mkfs.xfs -m reflink=1`, the default in current xfsprogs) or btrfs.
@@ -126,8 +129,7 @@ A VM can be given a time at which the hub deletes it: `deleteAfter` when creatin
 
 - Accepted: `<n>m`, `<n>h`, `<n>d` (whole minutes, hours, days) or an RFC 3339 time with offset
   (`2026-11-21T08:00:00+01:00`). The time must be at least 5 minutes ahead; there is no upper bound.
-- Setting, changing or clearing it needs `vm:delete`, since an expiry is a delayed delete. Plain members of a team
-  cannot change it on team VMs.
+- Setting, changing or clearing it needs `compute:vm:delete`, since an expiry is a delayed delete.
 - The hub checks once a minute. The deletion is the same as a manual one: root disk and snapshots are deleted,
   attached disks are released and kept. It is audited as `vm:delete` by `system` with `reason: expired`.
 - A VM that a pending fork still copies from is kept until the fork is provisioned, then deleted on the next check.
@@ -136,12 +138,11 @@ A VM can be given a time at which the hub deletes it: `deleteAfter` when creatin
 ## History
 
 Deleting a VM, by hand or on expiry, records it in the history: `GET …/vms/history` (the **Deleted** filter on the
-VMs page, `observatory vm list --deleted`). Each entry has the name, owner, size, image, creation (when, by whom),
+VMs page, `observatory vm list --deleted`). Each entry has the name, size, image, creation (when, by whom),
 deletion (when, by whom or `expired`) and so the lifetime. Builder VMs are not recorded.
 
-- Visible to the owning user, to current members of the owning team and to whoever may read the VM through an
-  org-wide rule (admins, owners, custom roles).
-- Entries stay when their user, team or node is deleted; the names then show as unknown.
+- Visible to everyone who holds `compute:vm:read` on the VM in its account (every built-in role).
+- Entries stay when their user or node is deleted; the names then show as unknown.
 - The history starts with the release that added it; VMs deleted earlier are not in it.
 
 ## Templates (fast boot)
@@ -165,7 +166,7 @@ SSH host keys and machine id, entropy mixed into its RNG.
 ## Metrics
 
 The VM page's Metrics tab shows usage graphs (CPU, memory, disk, network), the live process list and log streams, read
-from the hub's telemetry stores. It needs `vm:metrics`; see [telemetry.md](telemetry.md#vms). The VM list and VM page
+from the hub's telemetry stores. It needs `compute:vm:metrics`; see [telemetry.md](telemetry.md#vms). The VM list and VM page
 show current CPU % and RAM from the latest usage sample, omitted if the store is slow or has none.
 
 ## Node restart

@@ -1,11 +1,11 @@
 # Disks
 
-A disk is a block device that outlives VMs. It belongs to an org, is owned by a user or a team (like a VM), lives as
+A disk is a block device that outlives VMs. It belongs to an account (like a VM), lives as
 one file on the hub's storage server and is attached to at most one VM at a time. Inside the VM it is formatted (ext4,
 on first use) and mounted at the path chosen when attaching, e.g. `/data`. Root disks are not disks in this sense:
 they stay on the node and are deleted with their VM.
 
-Permissions are in [permissions.md](permissions.md#disks); the network path in [network.md](network.md).
+Permissions are in [permissions.md](permissions.md#actions); the network path in [network.md](network.md).
 
 ## Lifecycle
 
@@ -17,9 +17,10 @@ Permissions are in [permissions.md](permissions.md#disks); the network path in [
 | `releasing` | Detached (or its VM deleted), but the node has not confirmed that it stopped using the disk. |
 | `missing` | The storage server had the file and no longer reports it. |
 
-- **Create:** name (`^[a-z][a-z0-9-]{0,30}$`, unique per org), owner (me, or a team I may create disks for), size
-  1–4 096 GB. Counts against the disk GB limits of the user, team and org, together with root disks.
-- **Copy:** a new disk with the source's size, a new name and owner. Needs `disk:use` on the source. Copying an attached
+- **Create:** name (`^[a-z][a-z0-9-]{0,30}$`, unique per account), size 1–4 096 GB. Counts against the disk GB limits
+  of the account and the org, together with root disks.
+- **Copy:** a new disk in the source's account with the source's size and a new name. Needs `compute:disk:use` on the
+  source and `compute:disk:create` in its account. Copying an attached
   or releasing disk is allowed; the copy is then only crash-consistent (the API returns a warning).
 - **Grow:** larger only. The new size reaches the VM on its next start: an attached running VM is restarted, so the
   request needs `restartAllowed`. The guest's filesystem is grown on boot. The restart waits until the storage server
@@ -28,9 +29,9 @@ Permissions are in [permissions.md](permissions.md#disks); the network path in [
 - **Delete:** only when the disk is not attached, not releasing and not the source of a pending copy. The disk
   disappears from the API (limits and name are freed) at once; the row is purged once the storage server reports
   the file gone.
-- **Attach / detach:** `PUT /api/orgs/{org}/vms/{id}/disks` sets a VM's whole disk list (up to 8 disks, each with a
-  mount path; not `/`, not a system tree such as `/etc` or `/usr`, no duplicates, none inside another). Only disks with the
-  same owner as the VM can be attached; copy a disk to move data between owners. A running VM restarts, so the
+- **Attach / detach:** `PUT /api/accounts/{account}/vms/{id}/disks` sets a VM's whole disk list (up to 8 disks, each with a
+  mount path; not `/`, not a system tree such as `/etc` or `/usr`, no duplicates, none inside another). Only disks of the VM's
+  account can be attached, each needing `compute:disk:use`; data cannot move between accounts by disk. A running VM restarts, so the
   request needs `restartAllowed`; a stopped VM takes the change on its next start.
 - **Missing:** never recreated blank. A missing disk cannot be attached or copied; it becomes `ready` again when the
   file comes back (for example after restoring the volume).
@@ -58,7 +59,7 @@ that the VM is gone and its NBD device closed (the node reports the disks in use
 desired list it applied; a report from before the detach never counts). Then the export is deleted and the disk can be
 attached again, normally within a few seconds.
 
-If the node stays offline (or was deleted), a user with `disk:update` can **force release** a `releasing` disk. This
+If the node stays offline (or was deleted), a user with `compute:disk:update` can **force release** a `releasing` disk. This
 deletes the export at once: the storage server kills the disk's NBD server, and the old node can never reconnect,
 because a later attach gets a new key (the port may repeat). Writes the old VM had not flushed to storage are lost. Use it
 only when the node will not come back soon or the VM no longer matters. Deleting a node force-releases its disks.
@@ -122,8 +123,7 @@ Disk files live in the `disks` volume:
 ## Known limits
 
 - The node that runs a VM can read and write that VM's attached disks (root on the node host sees the NBD device and
-  the key). Org admins who control a node are therefore trusted with the disks attached to VMs on it, as with root
-  disks.
+  the key). Whoever controls a node is therefore trusted with the disks attached to VMs on it, as with root disks.
 - The storage server is trusted like the gateway: it holds every disk file and every export key.
 - 1 000 exports (attached disks) per hub, one storage server per hub. Attach returns `409` "no free storage port"
   when the range is used up.

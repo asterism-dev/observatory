@@ -1,6 +1,6 @@
 # Observatory
 
-Observatory is a hub for teams that work in cloud VMs. It manages organisations, teams and permissions, runs VMs on
+Observatory is a hub for teams that work in cloud VMs. It manages organisations, accounts and permissions, runs VMs on
 Firecracker nodes you add yourself, and connects them over a private network: every person reaches their VMs from
 their own machine through WireGuard, with `ssh dev@<vm>.internal`.
 
@@ -18,6 +18,7 @@ their own machine through WireGuard, with `ssh dev@<vm>.internal`.
 | run a hub on a server | [Deploy with Docker Compose](deploy.md) and [Identity provider](idp.md) |
 | add machines that run VMs | [Nodes](nodes.md) |
 | work with VMs from the terminal | [CLI](cli.md) |
+| decide who may do what | [Permissions](permissions.md) |
 | understand how VMs reach each other and you | [Network](network.md) |
 | see what nodes report | [Telemetry](telemetry.md) |
 | chart your own metrics in the hub | [Dashboards](dashboards.md) |

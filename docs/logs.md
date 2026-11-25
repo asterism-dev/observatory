@@ -1,10 +1,13 @@
 # Logs
 
-The *Logs* page of the web app browses and searches all logs of your organization in one place, including the logs of
-VMs, nodes and image builds that no longer exist. Telemetry must be on ([Telemetry](telemetry.md)); while it is off, the
-page's endpoints answer 404 `not found`. The page is shown to people with the `logs:read` permission: org admins
-and owners, or members through a custom role ([Permissions](permissions.md)). Everyone else gets no navigation entry and a
-"no access" page on the direct URL.
+The *Logs* page of the web app browses and searches the logs of the current account in one place, including the logs of
+VMs that no longer exist. Telemetry must be on ([Telemetry](telemetry.md)); while it is off, the page's endpoints answer
+404 `not found`. The page needs `telemetry:logs:read` in the account, which every built-in role has
+([Permissions](permissions.md)). Everyone else gets no navigation entry and a "no access" page on the direct URL.
+
+Each group needs its own right as well: `compute:vm:metrics` for a VM (including builder VMs), `compute:node:metrics`
+for a node and `images:image:read` for an image's builds. So members see VMs and builds, admins also nodes, and
+viewers only builds.
 
 ## Groups and streams
 
@@ -24,22 +27,21 @@ pages: free text, level, one stream or all, click a field to filter, time range 
 
 ## Deleted objects
 
-A group whose VM, node or image no longer exists is marked *deleted*. It stays until the store drops its logs (see
-[retention](#limits-and-retention)). The name shown is the last one found in the logs. A name reused later is a separate
-group, because a group is identified by the object, not by its name. Build logs of deleted images only exist here: the
-build log in the database goes with the image. Builds of private (user) images are never copied to the store and so
-never appear.
+A group whose VM no longer exists is marked *deleted*. It stays until the store drops its logs (see
+[retention](#limits-and-retention)). A name reused later is a separate group, because a group is identified by the
+object, not by its name. Deleted nodes and images are no longer listed: their logs stay in the store until retention,
+but the page has no object to check the right on.
 
 ## Query
 
 The *Query* tab runs a [LogsQL](https://docs.victoriametrics.com/victorialogs/logsql/) query over the groups you tick
-(none ticked means the whole organization) and a time range. A result with entries is shown like the entry list; a result
+(none ticked means every group you may read) and a time range. A result with entries is shown like the entry list; a result
 from a `stats` pipe is shown as a table. Examples:
 
 - `error` shows entries containing the word.
 - `* | stats by (observatory.vm_name) count()` counts entries per VM.
 
-The hub adds the organization to every query, so a query can never reach another organization's logs. A few LogsQL
+The hub adds the groups you may read to every query, so a query can never reach other logs. A few LogsQL
 constructs that could widen a query are refused with a 400.
 
 ## Limits and retention
@@ -50,5 +52,5 @@ constructs that could widen a query are refused with a 400.
 - Per person: 10 requests per second (burst 40), 3 queries at the same time, 5 live tails. The hub runs at most 4
   explorer queries at once; further ones wait up to 5 seconds, then get a 429. The detail pages and dashboards are not
   affected.
-- The group list is cached for 30 seconds per organization.
+- The list of groups found in the store is cached for 30 seconds per org.
 - Reading logs is not audited.

@@ -1,9 +1,8 @@
 # Integrations (GitHub, Claude, Linear, gcloud)
 
-An integration is a login a member connects once (on the org, a team or privately), so every VM they are entitled
-to has working `git`/`gh`, Claude Code, the Linear MCP server and `gcloud` without any setup inside the guest. By default the
+An integration is a login connected once in an account, so every VM of that account that may use it has working `git`/`gh`, Claude Code, the Linear MCP server and `gcloud` without any setup inside the guest. By default the
 VM holds only a placeholder and the egress proxy puts the real token into requests ([egress.md](egress.md)); per
-integration the owner can deliver the real token into the VM instead.
+integration you can deliver the real token into the VM instead.
 
 ```
 vmm-token github                     # obsph_rhhfld5sx222jbgys6izpeqdyegykest (proxy mode)
@@ -37,7 +36,7 @@ A token is verified before it is stored; if verification fails nothing changes. 
 ## gcloud
 
 gcloud, Terraform and Google SDKs (Python and others, REST and gRPC) use your Google login in your VMs. It is a
-personal login: **private scope and proxy mode only**, one account; org and team scope and `vm` mode are refused.
+personal login, a [subscription](#subscriptions): **proxy mode only**, one account; `vm` mode is refused.
 The token page is <https://myaccount.google.com/permissions>.
 
 Connect after your daily local login:
@@ -49,7 +48,7 @@ observatory integration connect gcloud [--quota-project P] [--from-file F]
 
 The command sends the local ADC file to the hub (or pastes it on the Integrations page) and creates the integration or
 replaces its token, so the daily command is always the same. A quota project from `--quota-project` or the file is
-stored and can be edited on the integration page (`PATCH /api/orgs/{org}/integrations/{id}` `{"quotaProject": "…"}`,
+stored and can be edited on the integration page (`PATCH /api/accounts/{account}/integrations/{id}` `{"quotaProject": "…"}`,
 empty or a project id; audited as `integration:set`, action `quota-project`). The hub verifies the login by refreshing
 it and refreshes the access token 10 minutes before it expires; failures retry after 1, then every 2 minutes. If Google answers `invalid_grant` the status becomes
 `expired` ("sign in again"): run the two commands above.
@@ -85,7 +84,7 @@ Known limits of gcloud:
 - **`revoke` on your computer** (`gcloud auth application-default revoke`, `gcloud auth revoke`) also kills the hub's
   login, which is a copy of your refresh token. A plain new local login does not.
 - **`gcloud auth list`** shows no account while the override is active.
-- **Team VMs never get gcloud**, because it is private and team VMs never receive private integrations.
+- **Only your own VMs get your gcloud**: VMs created by someone else in the account never receive it.
 - **Programs that call `gcloud` by absolute path** bypass the wrapper and get no override.
 - **The quota project** is used by SDKs (Python and others) only. gcloud sends its own project, and Terraform only with
   `user_project_override`.
@@ -93,20 +92,29 @@ Known limits of gcloud:
 - **A token in a query parameter** is not substituted (headers only).
 - **Not in the standard image:** gcloud and Terraform are yours to install.
 
-## Scopes and resolution
+## Accounts and resolution
 
-Integrations live in the same three scopes as variables: org (`org/integrations`), team
-(`org/team-integrations/<team>`) and private (`org/user-integrations/<user>`). There is at most one integration per
-kind and scope; to move one, disconnect it and connect it in the other scope.
+An integration belongs to an account. Everyone whose role allows it sees the account's integrations
+([permissions.md](permissions.md#actions)); no endpoint returns a token or placeholder.
 
-- A **user VM** gets the org's and its owner's private integrations; a **team VM** the org's and its team's, never a
-  private one.
-- A scope counts only if the VM's owner has `integration:use` on it ([permissions.md](permissions.md#integrations)).
-- Per kind the narrowest scope wins (private or team over org).
-- There is no per-VM selection: a VM gets every integration its owner is entitled to.
+- An account has at most one integration per kind, plus one per kind for each person's subscription (below). A second
+  one answers `409`; to replace an integration, disconnect it first.
+- A VM gets, per kind, one integration of its own account that its creator may `integrations:integration:use`: the
+  creator's own subscription if there is one, else the oldest integration without an owner. Integrations of other
+  accounts never reach a VM, even through a share.
+- There is no per-VM selection: a VM gets every integration its creator is entitled to in its account.
 
-Changes (connect, replace, refresh, mode switch, disconnect, rules affecting `integration:use`, team membership) reach
-the affected VMs' nodes with the next push. A node only receives the integrations of VMs scheduled on it, so a node of
+### Subscriptions
+
+Claude and gcloud are one person's subscription and are never shared. Connecting one tags it `obs:owner=<your user
+id>`; tag keys starting with `obs:` are reserved, so nobody sets or removes this tag by hand. Whatever their roles,
+only you use it (`integrations:integration:use`) and change it (`integrations:integration:set`: replace, sign in again,
+add accounts, change the mode). So only VMs you created receive it, and every member of the account can connect their
+own. Others who may `integrations:integration:delete` can disconnect it. When you leave the org or are removed, your
+subscriptions in it are deleted. Whoever controls one of your VMs can use what it carries.
+
+Changes (connect, replace, refresh, mode switch, disconnect, rules or bindings affecting `integrations:integration:use`)
+reach the affected VMs' nodes with the next push. A node only receives the integrations of VMs scheduled on it, so a node of
 another org never receives them.
 
 ## Delivery modes
@@ -114,9 +122,9 @@ another org never receives them.
 | Mode | What the VM gets | Risk |
 |---|---|---|
 | `proxy` (default) | The placeholder; the node's egress proxy puts the real token into requests to the bound hosts. | Same guarantees as host-bound variables: the value never enters the guest, snapshots, hibernate files or forks. Anything running in the VM can still *use* the token against the bound hosts while it runs. |
-| `vm` ("inside the VM") | The real token. | Every process in the guest, every memory snapshot, hibernate file and fork can hold the token. A team-scope integration in `vm` mode is readable by every member who can connect to a team VM. |
+| `vm` ("inside the VM") | The real token. | Every process in the guest, every memory snapshot, hibernate file and fork can hold the token. An integration in `vm` mode is readable by everyone who can connect to a VM that receives it. |
 
-The mode is changed by whoever may `integration:set` the scope, and audited.
+The mode is changed by whoever may `integrations:integration:set` the integration, and audited.
 
 **Placeholder:** `obsph_` followed by 32 base32 characters, generated when the integration is connected and kept for
 its whole life (replace, sign in again, refresh, mode switches), so a token change needs no reboot. No endpoint returns
@@ -127,34 +135,35 @@ token never leaves the hub, so a leaked guest cannot mint long-lived access.
 
 ## Connecting
 
-Integrations page (`/orgs/:orgId/integrations`, tabs All / Org / Teams / Private), or the API:
+Integrations page of the account (`/accounts/:accountId/integrations`), or the API:
 
 | Method and path | Does |
 |---|---|
-| `GET /api/orgs/{org}/integrations` | List (kind, source, scope, mode, account, status, expiry; Claude also `accounts` and `lastSwitch`; never a token or placeholder) and the scopes the caller may write |
-| `POST /api/orgs/{org}/integrations` | Connect a pasted token: `kind`, `source`, `scope`, `teamId`, `mode`, `token`; `dryRun` only verifies |
-| `PUT /api/orgs/{org}/integrations/{id}/token` | Replace the token |
-| `PATCH /api/orgs/{org}/integrations/{id}` | Change the mode |
-| `DELETE /api/orgs/{org}/integrations/{id}` | Disconnect |
-| `POST /api/orgs/{org}/integrations/{id}/accounts` | Add a Claude account by pasted setup token (`source`, `token`); 201 with the account id |
-| `PUT /api/orgs/{org}/integrations/{id}/accounts/{accountId}/token` | Replace one account's token |
-| `POST /api/orgs/{org}/integrations/{id}/accounts/{accountId}/activate` | Make the account active |
-| `PUT /api/orgs/{org}/integrations/{id}/accounts/order` | Set the order: `{"ids":[…]}`, every account once |
-| `DELETE /api/orgs/{org}/integrations/{id}/accounts/{accountId}` | Remove an account; the last one disconnects the integration (needs `integration:delete` too) |
-| `POST /api/orgs/{org}/integrations/claude/sign-in`, `…/sign-in/finish` | Claude sign-in (below); `addToId` (integration) adds an account, `replaceAccountId` replaces one |
+| `GET /api/accounts/{account}/integrations` | List (kind, source, tags, mode, account, status, expiry, `canEdit`, `canDelete`, `canUse`; Claude also `accounts` and `lastSwitch`; never a token or placeholder) |
+| `POST /api/accounts/{account}/integrations` | Connect a pasted token: `kind`, `source`, `tags`, `mode`, `token`; `dryRun` only verifies |
+| `PUT /api/accounts/{account}/integrations/{id}/token` | Replace the token |
+| `PATCH /api/accounts/{account}/integrations/{id}` | Change the mode |
+| `PUT /api/accounts/{account}/integrations/{id}/tags` | Replace the tags |
+| `DELETE /api/accounts/{account}/integrations/{id}` | Disconnect |
+| `POST /api/accounts/{account}/integrations/{id}/accounts` | Add a Claude account by pasted setup token (`source`, `token`); 201 with the account id |
+| `PUT /api/accounts/{account}/integrations/{id}/accounts/{accountId}/token` | Replace one account's token |
+| `POST /api/accounts/{account}/integrations/{id}/accounts/{accountId}/activate` | Make the account active |
+| `PUT /api/accounts/{account}/integrations/{id}/accounts/order` | Set the order: `{"ids":[…]}`, every account once |
+| `DELETE /api/accounts/{account}/integrations/{id}/accounts/{accountId}` | Remove an account; the last one disconnects the integration (needs `integrations:integration:delete` too) |
+| `POST /api/accounts/{account}/integrations/claude/sign-in`, `…/sign-in/finish` | Claude sign-in (below); `addToId` (integration) adds an account, `replaceAccountId` replaces one |
 
 From the CLI, the token comes from stdin, never an argument: `printf %s "$TOKEN" | observatory integration connect github`
 (see [cli.md](cli.md#secrets-input)).
 
 Request bodies of these endpoints are never logged. Audit rows `integration:set` (create, replace, sign-in, mode
-change) and `integration:delete` carry kind, source, scope, owner, mode and account, never a token; a mode change also
+change) and `integration:delete` carry kind, source, mode and account, never a token; a mode change also
 carries `previousMode`.
 
 ### Claude sign-in
 
 The hub uses Claude Code's public OAuth client with PKCE: it builds the authorize URL, you sign in in your browser,
 copy the code from the provider's callback page into the dialog, and the hub exchanges it. A pending sign-in lives in
-hub memory for 10 minutes and is bound to you and the org; after a hub restart, start again.
+hub memory for 10 minutes and is bound to you and the account; after a hub restart, start again.
 
 - Access and refresh token are sealed separately with the org key. The hub refreshes an access token once it
   expires within 60 minutes (checked every minute) and stores the new access and rotated refresh token in one
@@ -167,9 +176,9 @@ hub memory for 10 minutes and is bound to you and the org; after a hub restart, 
 
 ### Several Claude accounts
 
-A private Claude integration in `proxy` mode can hold several accounts (your own subscriptions, e.g. work and
-private). Org and team Claude integrations, and `vm` mode, keep exactly one: the mode cannot be changed while there is
-more than one account (409), and adding an account to such an integration is refused (409). Each account is a row with
+A Claude integration in `proxy` mode can hold several accounts (your own subscriptions, e.g. work and
+private). In `vm` mode it keeps exactly one: the mode cannot be changed while there is more than one account (409), and
+adding an account in `vm` mode is refused (409). Each account is a row with
 its email (setup-token accounts: "Setup token"), position and active flag. The same email cannot be added twice.
 
 - **One account is active**; all your VMs use it, with the same placeholder, so a switch needs no guest change.
@@ -179,7 +188,7 @@ its email (setup-token accounts: "Setup token"), position and active flag. The s
   when on does the hub switch on a limit and does the proxy retry with the next account (Limit, Retry and Transition
   only below). When off, the hub never switches by itself, the node gets only the active account's token (the other
   tokens never reach it), and a confirmed 429 reaches Claude Code; switch yourself. Usage, polling and manual
-  switching work either way. Set it with `PATCH /api/orgs/{org}/integrations/{id}` `{"autoSwitch": true|false}`
+  switching work either way. Set it with `PATCH /api/accounts/{account}/integrations/{id}` `{"autoSwitch": true|false}`
   (`mode` may be sent alongside or alone); refused for non-Claude integrations (400); audited as `integration:set`
   with `action` = `auto-switch`. The list shows `autoSwitch` on each integration.
 - **Add** with the same sign-in or a pasted setup token (`addToId`); the account is appended, switched off. **Sign in
@@ -210,7 +219,7 @@ its email (setup-token accounts: "Setup token"), position and active flag. The s
   limit" until the next manual action. Automatic switches are logged, not audited. Adding, replacing, removing,
   activating and ordering are audited as `integration:set` (`action` = `account-add`, `account-replace`,
   `account-remove`, `account-activate`, `account-order`); removing the last account is one `integration:delete` row.
-- **Permissions:** `integration:set` on your private integration; no new actions.
+- **Permissions:** `integrations:integration:set`, which only you hold on your subscription; no new actions.
 
 List JSON (Claude): `accounts: [{id, account, source, position, active, status, lastError, usage: {fiveHourPct,
 fiveHourResetsAt, weekPct, weekResetsAt, limitedUntil, source, at}}]` and `lastSwitch: {at, fromId, from, toId, to}`
@@ -276,7 +285,7 @@ example a database error): the push marks them unresolved, the node keeps the la
 | proxy → vm | Real value delivered on the next sync | — |
 | vm → proxy | Placeholder delivered on the next sync; the real value was in the guest, so the page asks to rotate or revoke it at the provider | — |
 | Disconnect | Next request fails; config removed within 5 min | Config removed within 5 min; the token stays valid at the provider, so the UI links to the provider's token page to revoke it |
-| Owner loses `integration:use`, member leaves team | Next push | Next push + sync; same caveat |
+| The VM's creator loses `integrations:integration:use` | Next push | Next push + sync; same caveat |
 
 Claude Code's OAuth client has no revoke endpoint: disconnecting a signed-in Claude integration drops both tokens on
 the hub, and an access token already inside a `vm`-mode guest stays valid until it expires (hours).
@@ -336,9 +345,9 @@ Agents test with dummy tokens only. These checks need real tokens and are run by
 
 1. Create a fine-grained, read-only GitHub PAT for one private repository, a Linear API key, and have a Claude
    subscription ready.
-2. Connect all three in your private scope, proxy mode: GitHub and Linear by pasting, Claude with "Sign in". The page
+2. Connect all three in your account, proxy mode: GitHub and Linear by pasting, Claude with "Sign in". The page
    shows your GitHub login and Linear email.
-3. Create a fresh user VM and, from a device, run
+3. Create a fresh VM and, from a device, run
    `scripts/integrations-check.sh dev@<vm>.internal <you>/<private-repo>`. Every line must be `PASS`, including the
    leak check (Claude Code and `gh` come with the standard image ([guest.md](guest.md)); another image needs them
    installed).
@@ -348,7 +357,7 @@ Agents test with dummy tokens only. These checks need real tokens and are run by
    the leak check is skipped), switch back to proxy and rotate the tokens at the providers as the page says.
 6. Disconnect each integration and check that the next `gh api user`, `claude -p "say ok"` and Linear call fail.
 7. Revoke the PAT and the Linear key at the providers.
-8. Several accounts: in your private Claude integration (proxy mode) add a second account. Both rows show usage
+8. Several accounts: in your Claude integration (proxy mode) add a second account. Both rows show usage
    within two minutes. Exhaust the active account's window or simulate it (`OBSERVATORY_DEV_CLAUDE_USAGE_URL` with
    dummy accounts reports 100 % but does not exercise the proxy retry), run `claude -p "say ok"` in a VM, and check
    that it succeeds, the switch moves to the other account and the page shows the automatic-switch note (with

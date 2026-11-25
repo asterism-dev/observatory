@@ -19,7 +19,7 @@ Logs, from two sources:
 - `firecracker`: Firecracker's own log per VM, at level Warning and above.
 
 The guest's serial console (`console.log`) never appears on the node page. It is VM-internal output and is shown only on
-the VM page under `vm:metrics` (stream `console`, see below).
+the VM page under `compute:vm:metrics` (stream `console`, see below).
 
 ## VMs
 
@@ -62,27 +62,26 @@ can exceed 100.
 
 ## Build logs
 
-With telemetry on, the hub also copies the log of every build of an **org** or **team** image to the log store as it
-arrives, one record per line, with stream `build`. Builds of private (user) images are never copied. Postgres stays the
+With telemetry on, the hub also copies the log of every image build to the log store as it arrives, one record per
+line, with stream `build`. Postgres stays the
 record: the build log API and the web UI read from it and do not change, and the copy is best effort. If the store is
 down the queue holds at most 10 000 lines (the oldest are dropped) and the build is never slowed or failed. Lines are cut
 at 16 KiB, a trailing `\r` is dropped, and only bytes the build log accepted are copied (nothing past its 64 MiB live cap).
-The image's scope is re-read every 30 seconds: after a rescope to private, copying stops, but lines already copied stay
-until retention. A partial last line is copied when the builder reports the result; for a build that times out or is
+A partial last line is copied when the builder reports the result; for a build that times out or is
 cancelled it is lost. A builder agent that retries a chunk can leave duplicate lines in the copy but not in the build log.
 
-Records carry `observatory.org`, `observatory.image`, `observatory.image_name`, `observatory.image_scope` (`org` or
-`team`), `observatory.build`, `observatory.stream=build` and `service.name=observatory-builder`, and no node or VM
-attribute, so they never show on a node or VM page. Your Grafana reads them with the org's tokens ([Grafana](grafana.md)),
-for example `{observatory.stream="build"} observatory.image:"<image id>"`.
+Records carry `observatory.org`, `observatory.account`, `observatory.image`, `observatory.image_name`,
+`observatory.build`, `observatory.stream=build` and `service.name=observatory-builder`, and no node or VM attribute, so
+they never show on a node or VM page. They show on the [Logs](logs.md) page of the image's account, for everyone who may
+read the image. Grafana tokens do not reach them.
 
 ## Access
 
-`node:metrics` gates the usage graphs and logs on the node page. Admins and owners have it; members only through a
-custom role ([permissions.md](permissions.md)). `vm:metrics` gates a VM's usage, processes and logs: the owner, team
-members of a team VM, team admins and org admins and owners have it. Admins read VM telemetry but never connect. VictoriaMetrics leaves out the newest 30 seconds by default (its latency offset), so the charts end slightly before now.
+`compute:node:metrics` gates the usage graphs and logs on the node page. Account admins have it; members and viewers
+only through a custom role ([permissions.md](permissions.md)). `compute:vm:metrics` gates a VM's usage, processes and
+logs; members and admins of the VM's account have it for every VM there. VictoriaMetrics leaves out the newest 30 seconds by default (its latency offset), so the charts end slightly before now.
 
-To browse and search logs across all VMs, nodes and builds, including deleted ones, see [Logs](logs.md). To chart this
+To browse and search an account's logs across its VMs, nodes and builds, including deleted VMs, see [Logs](logs.md). To chart this
 data in the hub, including your apps' metrics, see [Dashboards](dashboards.md). To read it from your own Grafana, see
 [Grafana](grafana.md).
 
@@ -111,5 +110,5 @@ assigned to that node, and must not be a builder VM (else 403). The hub then als
 `observatory.vm_name`, and on logs `observatory.stream`; VM logs are stored under the stream fields
 `observatory.org,observatory.vm,observatory.stream`, apart from the node's own logs.
 
-`GET /api/orgs/{org}/vms/{id}/processes` (needs `vm:metrics`) returns the running VM's live process list, at most 500
+`GET /api/accounts/{account}/vms/{id}/processes` (needs `compute:vm:metrics`) returns the running VM's live process list, at most 500
 entries. `cpuPercent` is percent of one core over a 200 ms sample, like `top`, so it can exceed 100 on a multi-core VM.

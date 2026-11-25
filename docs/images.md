@@ -1,6 +1,6 @@
 # Images
 
-An image is an org resource: the starting point of a VM's root disk. Besides the platform's standard image
+An image is an account resource: the starting point of a VM's root disk. Besides the platform's standard image
 ([guest.md](guest.md)) you can keep your own, either as a **recipe** (a Dockerfile plus files) that observatory builds in
 a throwaway builder VM, or as an image you built locally and **pushed**. Versions land in the hub's registry, nodes pull
 only what they lack, and new VMs pick an image explicitly or through a **default**.
@@ -9,58 +9,49 @@ only what they lack, and new VMs pick an image explicitly or through a **default
 observatory image create my-tools
 observatory image recipe push my-tools ./my-tools
 observatory image build my-tools --follow
-observatory image default set user my-tools
+observatory image default set my-tools
 observatory vm create dev --wait
 ```
 
 Only `linux/amd64` images are supported. An image index is accepted when it contains a `linux/amd64` manifest;
 the version keeps the index digest, and nodes pull and cache only that manifest.
 
-## Scopes and visibility
+## Accounts and sharing
 
-| Scope | Who sees and uses it | Who edits and builds it |
-|---|---|---|
-| `private` (yours) | only you | only you |
-| `team` | the team's members | team maintainers and org admins |
-| `org` | every member of the org | org admins |
+An image belongs to an account. Everyone in it whose role allows it sees, uses, edits and builds it: members and admins
+do all of that, viewers only see it ([permissions.md](permissions.md)). Image names are unique per account.
 
-The standard image is the read-only platform image `observatory/standard`, listed in every org.
+The standard image is the read-only platform image `platform/standard`. The platform account shares it with every
+account, so it is listed and usable everywhere.
 
-Visibility can be changed on the image page (`observatory image visibility <ref> --scope private|team|org [--team T]`).
-**Widening** it (private to team or org, team to org) **deletes the existing versions**, because they were built with
-access to the narrower scope's secrets and must not be shared. The web UI and the CLI ask first; the API answers `409`
-with the error `code` `widen_deletes_versions` until the request carries `confirmDeleteVersions: true`. The next build or
-push creates shared versions; a push-only image is shared by pushing again. **Narrowing** keeps the versions, and VMs
-created earlier keep running either way. Images without a recipe cannot be built, so they need a new push.
+To let another account of the org use an image, share `images:image:use` on it with that account
+(`observatory share add`, [permissions.md](permissions.md#shares)). There it is not listed, but VMs and defaults name it by its
+qualified reference `<account>/<image>`, and builds may use it as a [base image](#base-images).
 
 ## References
 
-Everywhere an image is named (`vm create --image`, defaults, the CLI, the create dialog) you can use:
+Everywhere an image is named for a VM or a default (`vm create --image`, `image default set`, the create dialog) you
+can use:
 
 | Form | Meaning |
 |---|---|
 | `name` | the image `name`, tag `latest` |
 | `name:tag` | a tag |
 | `name@sha256:<64 hex>` | an exact version; a VM records this digest |
-| `me/name`, `<team>/name`, `org/name` | qualified by scope: your private image, a team's, the org's |
-| `observatory/standard` | the platform image |
+| `<account>/name` | an image of another account of the org that shares it with yours |
+| `platform/standard` | the platform image (`observatory/standard` still works); it takes no tag or digest |
 
-`me`, `org` and `observatory` are reserved and cannot be team names.
-
-A bare name is looked up in your private images, then the VM owner's team, then the org. If it matches in more than one
-place the request fails and lists the qualified forms to choose from. A VM stores the reference and the digest it was
-created from; deleting versions or images never touches existing VMs.
+A bare name is looked up in the current account, then in the platform account. An image you may not use counts as
+missing, so names in other accounts do not leak. A VM stores the reference and the digest it was created from;
+deleting versions or images never touches existing VMs. Lists show every image as `<account>/<name>`.
 
 ## Default image
 
-A new VM without an image takes the default of its owner, falling back to `observatory/standard`:
-
-- a **personal VM**: your default, else the org default;
-- a **team VM**: the team's default, else the org default.
-
-Team defaults never apply to personal VMs and personal defaults never to team VMs. Set defaults in the org, team and user
-settings of the web UI or with `observatory image default set <org|user|team:T> <ref>`; the create dialog shows the
-preselected image and where it comes from. You need the right to use the image and to change settings at that level.
+A new VM without an image takes its account's default, falling back to `platform/standard`. The default also falls back
+to the platform image when its version or tag is gone or the image may no longer be used from the account. Set it in
+the account settings of the web UI or with `observatory image default set <ref>` (`image default show` prints the
+configured and the effective one); the create dialog shows the preselected image and where it comes from. Setting it
+needs `images:image:default` in the account and the right to use the image.
 
 ## Recipes
 
@@ -69,17 +60,16 @@ the image's current revision. Edit text files in the web UI and upload others, o
 
 ```
 observatory image recipe pull my-tools ./my-tools       # prints the --ref flags of the revision
-observatory image recipe push my-tools ./my-tools --ref integration:private/github
+observatory image recipe push my-tools ./my-tools --ref integration:github
 ```
 
 Limits: 50 MB in total and 1000 files per revision; paths are relative and clean; `Dockerfile` is required at the root.
 
-A recipe may list **references** to secrets and integrations it uses (`--ref secret:<scope>/<NAME>` or
-`--ref integration:<scope>/<kind>`, scope `org`, `private` or `team:<team>`). The scope rule: only references at the
-image's level or broader are allowed (private image: private, team and org; team image: team and org; org image: org
-only). A private recipe that references private secrets cannot be shared; see widening above. The person who starts a
-build needs the right to use every reference, checked at build time, so a recipe edited by someone else cannot borrow
-your access.
+A recipe may list **references** to secrets and integrations of the image's account it uses (`--ref secret:<NAME>` or
+`--ref integration:<kind>`). Saving a reference needs `secrets:env:use` or `integrations:integration:use` on it. An
+integration reference means your own subscription of that kind if you have one, else the account's integration
+without an owner; someone else's subscription is never found. The person who starts a build needs the right to use every
+reference, checked at build time, so a recipe edited by someone else cannot borrow your access.
 
 ## Recipes from GitHub
 
@@ -114,13 +104,12 @@ An image without a recipe may get a source; the first build creates revision 1.
   fetched revision is authored by the person the build runs as (who started a manual build, or the one automatic builds run as), so
   automatic builds need no approval for it. The checks on references stay: a manual build checks the right to use every
   reference and the storage limit before it fetches anything.
-- **Token:** the hub fetches with the real token of the narrowest GitHub integration the person the build runs as may
-  use within the image's level (the same rule as references: private image, private then team then org; team image: team
-  then org; org image: org), whether it is in `vm` or `proxy` mode. Without one it fetches anonymously, which works
+- **Token:** the hub fetches with the real token of the GitHub integration of the image's account that the person the
+  build runs as may use (the same rule as references), whether it is in `vm` or `proxy` mode. Without one it fetches anonymously, which works
   for public repositories only. The token goes to `api.github.com` only, never to the builder VM and never into the
   log. A recipe that needs the token inside `RUN` still references the integration ([Build secrets](#build-secrets)).
 - **Trust:** a repository is trusted like the person who set the source. New commits are built automatically without
-  approval, also for team and org images; anyone who can push to the repository decides what the image contains. Use a
+  approval; anyone who can push to the repository decides what the image contains. Use a
   repository only people you trust can push to.
 - **Failures:** a failed fetch starts no build and changes nothing. A manual build answers `422` (repository or ref
   not found or no access, where anonymous access adds "connect a GitHub integration"; path not found in the commit; no
@@ -135,9 +124,9 @@ An image without a recipe may get a source; the first build creates revision 1.
 ## Builds
 
 `observatory image build <ref> [--follow]` (or the Build button) queues a build of the current revision. The hub starts
-a hidden **builder VM** on a node of the org (2 vCPU, 4 GB RAM, 40 GB disk). While it runs it counts against the vCPU,
-RAM, VM count and disk limits of the org and of its owner (the image's team or user; for an org image, whoever started
-the build); when one would be exceeded, the build fails naming that limit. The builder runs BuildKit for `linux/amd64`,
+a hidden **builder VM** in the image's account, on a node the person who started the build may use from there (2 vCPU,
+4 GB RAM, 40 GB disk). While it runs it counts against the vCPU, RAM, VM count and disk limits of the account and the
+org; when one would be exceeded, the build fails naming that limit. The builder runs BuildKit for `linux/amd64`,
 pushes the result and is deleted afterwards, whether the build succeeded or not. No build code runs outside a VM.
 
 - A build times out after 60 minutes and then fails.
@@ -145,8 +134,8 @@ pushes the result and is deleted afterwards, whether the build succeeded or not.
 - Cancel a queued or running build on the image page or with `observatory image cancel <build-id>`.
 - A successful build adds a version and moves the tag `latest` to it. A failed or cancelled build never moves `latest`,
   but when its push landed before it failed or was cancelled, that version and its `build-*` tag remain.
-- Builder VMs are not in the VM list. Org admins see running ones under the org's builder VMs in the web UI, or with
-  `observatory image builders`.
+- Builder VMs are not in the VM list. Everyone who may read the account's VMs sees running ones under *Account
+  settings*, *Builder VMs* in the web UI, or with `observatory image builders`.
 
 ### Logs
 
@@ -154,8 +143,8 @@ Every build keeps its log, succeeded, failed or cancelled, until the image is de
 and log. Follow the running build live in the web UI or with `observatory image build <ref> --follow`; list builds with
 `observatory image builds <ref>` and print any log with `observatory image log <build-id> [--follow]`. The web UI also
 downloads a log as text. Values of the referenced secrets and integrations are masked in logs. A log above 10 MB keeps
-its start and end and cuts the middle with a marker. With telemetry on, logs of org and team image builds are also copied to
-the log store, where org Grafana tokens can read them; private image builds are not ([Telemetry](telemetry.md#build-logs)).
+its start and end and cuts the middle with a marker. With telemetry on, build logs are also copied to the log store and
+show on the [Logs](logs.md) page ([Telemetry](telemetry.md#build-logs)).
 
 ### Build secrets
 
@@ -165,7 +154,7 @@ integration (`github`, `linear`, `claude`). Nothing is added to `RUN` steps impl
 works locally with `docker build --secret id=<id>,src=<file>`.
 A recipe cannot reference `gcloud`: its real Google token never leaves the hub, so builds cannot use it.
 
-Clone a private repository with the GitHub integration (reference `integration:private/github`):
+Clone a private repository with the GitHub integration (reference `integration:github`):
 
 ```dockerfile
 RUN --mount=type=secret,id=github \
@@ -175,7 +164,7 @@ RUN --mount=type=secret,id=github \
 
 The header form keeps the token out of `.git/config`; a token in the clone URL would be stored there, in the layer.
 
-Install private npm packages with a secret `NPM_TOKEN` (reference `secret:private/NPM_TOKEN`):
+Install private npm packages with a secret `NPM_TOKEN` (reference `secret:NPM_TOKEN`):
 
 ```dockerfile
 RUN --mount=type=secret,id=NPM_TOKEN \
@@ -196,9 +185,9 @@ Hosts the build talks to must be allowed by the egress proxy like for any VM ([e
 
 `FROM` can name the standard image (`ghcr.io/asterism-dev/observatory-guest:<version>`), public images, or another
 observatory image by its registry path `FROM <hub host>/i/<image-id>[:tag]` (the id is on the image page; `<hub host>` is
-the host of the hub URL, as in `observatory login`). A build may pull the observatory images that pass the scope rule
-(at the building image's level or broader) and that the person who started the build may use. Anything else is denied by
-the registry.
+the host of the hub URL, as in `observatory login`). A build may pull the observatory images of its org that the person
+who started the build may use from the image's account: its own account's, and those shared with it. Anything else is
+denied by the registry.
 
 The hub copies its tags into the registry whenever one changes (a build moves `latest`, a push, `image tag`), so a pull by
 tag gets the version the image page shows. A tag deleted on the hub stays in the registry until the next push of that
@@ -261,9 +250,10 @@ is shown on the image.
 
 ## Storage limit
 
-The org limit **image storage (GB)** counts the sizes of all versions of the org's images, shared layers once. It is
-set by a platform admin in the web UI (`observatory limit show` shows it as `images`). An org that is over the limit
-gets no push tokens: builds and pushes are refused up front. A push that crosses the limit is accepted by the registry
+The limit **image storage (GB)** counts the sizes of all versions of the images of an org, or of one account, shared
+layers once. Platform admins set it per org, org owners and admins per account (`observatory limit show` shows it as
+`images`). An account that is over its limit, or in an org over its limit, gets no push tokens: builds and pushes are
+refused up front. A push that crosses the limit is accepted by the registry
 but not turned into a version, and the manifest is deleted. Deleting versions or images frees the quota at once and the
 disk after garbage collection ([deploy.md](deploy.md#image-registry)).
 

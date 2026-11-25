@@ -178,7 +178,7 @@ Lists and `image show` print the qualified `<account>/<image>`.
 | `image tag <ref> <tag> <digest>` / `image tag delete <ref> <tag>` | point a version tag at a version; remove one (`latest` cannot be set or removed by hand); resource tags are `tag set image` |
 | `image versions <ref>` / `image versions delete <ref> <digest>` | list versions; delete a version and its tags (confirms) |
 | `image default set <ref>` / `image default show` / `image default clear` | the current account's default image; `show` also prints the effective one |
-| `image builders` | running builder VMs of the account (admins) |
+| `image builders` | running builder VMs of the account |
 
 ### Nodes, members, roles, bindings, shares and limits
 
