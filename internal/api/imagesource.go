@@ -1,7 +1,6 @@
 package api
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,7 +19,7 @@ import (
 var sourceFetchTimeout = 40 * time.Second
 
 // fetchSource makes the newest commit of img's source its current revision; failures the user can act on are httpErrors.
-func fetchSource(ctx context.Context, st *store.Store, gh gitHubSource, allowed func(obj, act string) bool, img store.Image, runner uuid.UUID) (store.RecipeRevision, []string, error) {
+func fetchSource(ctx context.Context, st *store.Store, gh gitHubSource, may mayFunc, img store.Image, runner uuid.UUID) (store.RecipeRevision, []string, error) {
 	var cur store.RecipeRevision
 	if img.RecipeRevision != nil {
 		var err error
@@ -32,7 +31,7 @@ func fetchSource(ctx context.Context, st *store.Store, gh gitHubSource, allowed 
 	if src == (store.ImageSource{}) {
 		return cur, nil, nil
 	}
-	token, err := sourceToken(ctx, st, allowed, img, runner)
+	token, err := sourceToken(ctx, st, may, img, runner)
 	if err != nil {
 		return cur, nil, err
 	}
@@ -63,7 +62,7 @@ func fetchSource(ctx context.Context, st *store.Store, gh gitHubSource, allowed 
 	}
 	rev := store.RecipeRevision{ImageID: img.ID, Files: files, Refs: cur.Refs, Source: source, CreatedBy: runner}
 	err = st.InTx(ctx, func(tx *store.Store) error {
-		locked, err := tx.LockImage(ctx, img.OrgID, img.ID)
+		locked, err := tx.LockImage(ctx, img.AccountID, img.ID)
 		if err != nil {
 			return err
 		}
@@ -81,30 +80,20 @@ func fetchSource(ctx context.Context, st *store.Store, gh gitHubSource, allowed 
 	return rev, append(log, fmt.Sprintf("revision %d from %s", rev.Number, sha[:7])), nil
 }
 
-// sourceToken returns the token of the narrowest GitHub integration the runner may use for img, empty for none.
-func sourceToken(ctx context.Context, st *store.Store, allowed func(obj, act string) bool, img store.Image, runner uuid.UUID) (string, error) {
+// sourceToken returns the token of the GitHub integration of img's account the runner may use, the runner's own first; empty for none.
+func sourceToken(ctx context.Context, st *store.Store, may mayFunc, img store.Image, runner uuid.UUID) (string, error) {
 	igs, err := st.ImageIntegrations(ctx, img.ID, runner)
 	if err != nil {
 		return "", err
 	}
 	igs = slices.DeleteFunc(igs, func(v store.Integration) bool {
-		return v.Kind != integrations.GitHub || !refAllowed(store.RecipeRef{Scope: v.Scope, OwnerID: v.OwnerID}, img.Scope, img.OwnerID) ||
-			!allowed(integrationObject(v.Scope, v.OwnerID), "integration:use")
+		return !may("integrations:integration:use", integrationID(v), resourceContext(v.Tags, v.CreatedBy))
 	})
-	if len(igs) == 0 {
+	v, ok := store.RecipeIntegration(igs, string(integrations.GitHub), runner)
+	if !ok {
 		return "", nil
 	}
-	v := slices.MinFunc(igs, func(a, b store.Integration) int {
-		return cmp.Or(cmp.Compare(scopeRank(a.Scope), scopeRank(b.Scope)), cmp.Compare(ownerKey(a.OwnerID), ownerKey(b.OwnerID)))
-	})
 	return st.IntegrationToken(ctx, v)
-}
-
-func ownerKey(id *uuid.UUID) string {
-	if id == nil {
-		return ""
-	}
-	return id.String()
 }
 
 func sourceFailure(src store.ImageSource, token string, err error) error {

@@ -117,7 +117,7 @@ func TestBuildLogCopied(t *testing.T) {
 	}
 	want := map[string]string{
 		"observatory.org": org.String(), "observatory.image": img.String(), "observatory.image_name": "tools",
-		"observatory.image_scope": "org", "observatory.build": b.ID.String(), "observatory.stream": "build",
+		"observatory.account": e.orgAccount(org).String(), "observatory.build": b.ID.String(), "observatory.stream": "build",
 		"service.name": "observatory-builder",
 	}
 	for k, v := range want {
@@ -163,29 +163,12 @@ func TestBuildLogPartialFlushedOnFinish(t *testing.T) {
 	}
 }
 
-func TestBuildLogPrivateNotCopied(t *testing.T) {
-	e, fake, stop := buildLogEnv(t)
-	_, tok := e.user("alice")
-	org := e.createOrg(tok, "Acme")
-	img := e.createImage(tok, org, `{"name":"mine","scope":"user"}`)
-	if rec := e.putRecipe(tok, org, img, recipeTar(t, dockerfile), ""); rec.Code != 200 {
-		t.Fatalf("recipe: %d", rec.Code)
-	}
-	b, secret := e.running(tok, org, img)
-	e.postLog(b.ID, secret, "secret\ntail")
-	e.agentDo("POST", "/api/builds/"+b.ID.String()+"/result", secret, `{"error":"boom"}`)
-	stop()
-	if lines := fake.lines(); len(lines) != 0 {
-		t.Fatalf("private build copied: %v", lines)
-	}
-}
-
-func TestBuildLogTeamImageCopied(t *testing.T) {
+func TestBuildLogNamesTheAccount(t *testing.T) {
 	e, fake, stop := buildLogEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	team := e.createTeam(tok, org, "core")
-	img := e.createImage(tok, org, `{"name":"teamimg","scope":"team","teamId":"`+team.String()+`"}`)
+	img := e.createImage(tok, org, `{"name":"teamimg","teamId":"`+team.String()+`"}`)
 	if rec := e.putRecipe(tok, org, img, recipeTar(t, dockerfile), ""); rec.Code != 200 {
 		t.Fatalf("recipe: %d", rec.Code)
 	}
@@ -193,7 +176,7 @@ func TestBuildLogTeamImageCopied(t *testing.T) {
 	e.postLog(b.ID, secret, "hi\n")
 	stop()
 	lines := fake.lines()
-	if len(lines) != 1 || lines[0].attrs["observatory.image_scope"] != "team" {
+	if len(lines) != 1 || lines[0].attrs["observatory.account"] != e.teamAccount(team).String() {
 		t.Fatalf("lines = %v", lines)
 	}
 }
@@ -221,25 +204,6 @@ func TestBuildLogCopiesOnlyStoredBytes(t *testing.T) {
 	}
 }
 
-func TestBuildLogStopsAfterRescopeToPrivate(t *testing.T) {
-	old := copyScopeRefresh
-	copyScopeRefresh = 0
-	t.Cleanup(func() { copyScopeRefresh = old })
-	e, fake, stop := buildLogEnv(t)
-	_, tok := e.user("alice")
-	org := e.createOrg(tok, "Acme")
-	img := e.recipeImage(tok, org, "tools", "")
-	b, secret := e.running(tok, org, img)
-	e.postLog(b.ID, secret, "public\npart")
-	e.exec("UPDATE images SET scope = 'user', user_id = created_by WHERE id = $1", img)
-	e.postLog(b.ID, secret, "ial\nprivate\n")
-	e.agentDo("POST", "/api/builds/"+b.ID.String()+"/result", secret, `{"error":"boom"}`)
-	stop()
-	if got := bodies(fake.lines()); !slices.Equal(got, []string{"public"}) {
-		t.Fatalf("bodies = %v", got)
-	}
-}
-
 func TestBuildLogTelemetryOff(t *testing.T) {
 	e := newEnv(t).withBuilds()
 	_, tok := e.user("alice")
@@ -249,7 +213,7 @@ func TestBuildLogTelemetryOff(t *testing.T) {
 	if rec := e.agentDo("POST", "/api/builds/"+b.ID.String()+"/result", secret, `{"error":"boom"}`); rec.Code != 204 {
 		t.Fatalf("result: %d", rec.Code)
 	}
-	rec := e.do("GET", buildsPath(org, e.build(b.ID).ImageID)+"/"+b.ID.String()+"/log", tok)
+	rec := e.do("GET", e.buildsPath(org, e.build(b.ID).ImageID)+"/"+b.ID.String()+"/log", tok)
 	if rec.Code != 200 || rec.Body.String() != "x\ny" {
 		t.Fatalf("log: %d %q", rec.Code, rec.Body.String())
 	}

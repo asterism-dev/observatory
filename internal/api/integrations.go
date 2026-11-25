@@ -13,7 +13,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/fleet"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/policy"
@@ -38,16 +37,6 @@ type signIn struct {
 const signInTTL = 10 * time.Minute
 
 const gcloudProxyOnly = "gcloud integrations use proxy mode only"
-
-func integrationObject(scope store.EnvScope, owner *uuid.UUID) string {
-	switch scope {
-	case store.EnvScopeTeam:
-		return authz.TeamIntegrationsObject(*owner)
-	case store.EnvScopeUser:
-		return authz.UserIntegrationsObject(*owner)
-	}
-	return authz.ObjIntegrations
-}
 
 func integrationID(v store.Integration) policy.ID {
 	return policy.NewID("integrations", v.AccountID, "integration", v.ID.String())

@@ -294,12 +294,12 @@ func TestBuilderVMJSONNoTelemetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := te.store.CreateVM(ctx, store.VM{OrgID: te.org, NodeID: v.NodeID, UserID: &v.CreatedBy, Name: "builder", Kind: store.VMKindBuilder,
+	if _, err := te.store.CreateVM(ctx, store.VM{OrgID: te.org, AccountID: v.AccountID, NodeID: v.NodeID, Name: "builder", Kind: store.VMKindBuilder,
 		CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: v.CreatedBy}); err != nil {
 		t.Fatal(err)
 	}
 	var list struct{ VMs []vmUsageTest }
-	decode(t, te.do("GET", "/api/orgs/"+te.org.String()+"/builder-vms", te.adminTok), &list)
+	decode(t, te.do("GET", "/api/accounts/"+v.AccountID.String()+"/builder-vms", te.adminTok), &list)
 	if len(list.VMs) != 1 || list.VMs[0].CanTelemetry {
 		t.Fatalf("builder VMs: %+v", list.VMs)
 	}

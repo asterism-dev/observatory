@@ -77,7 +77,7 @@ func TestMigrateResumesAfterFailedHook(t *testing.T) {
 	if err := db.Migrate(ctx, url, hook); err != nil {
 		t.Fatal(err)
 	}
-	if v := version(t, pool); v != 36 || calls != 2 {
-		t.Fatalf("version %d, hook calls %d; want 36, 2", v, calls)
+	if v := version(t, pool); v != 37 || calls != 2 {
+		t.Fatalf("version %d, hook calls %d; want 37, 2", v, calls)
 	}
 }

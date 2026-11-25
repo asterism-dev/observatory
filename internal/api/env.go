@@ -10,7 +10,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/egress"
 	"github.com/asterism-dev/observatory/internal/fleet"
 	"github.com/asterism-dev/observatory/internal/policy"
@@ -24,16 +23,6 @@ const maxEnvValue = 64 << 10
 func validEnvName(s string) bool { return len(s) <= 128 && envNamePattern.MatchString(s) }
 
 func validEnvKind(k store.EnvKind) bool { return k == store.EnvPlain || k == store.EnvSecret }
-
-func envObject(scope store.EnvScope, owner *uuid.UUID) string {
-	switch scope {
-	case store.EnvScopeTeam:
-		return authz.TeamEnvObject(*owner)
-	case store.EnvScopeUser:
-		return authz.UserEnvObject(*owner)
-	}
-	return authz.ObjEnv
-}
 
 func envID(v store.EnvVar) policy.ID {
 	return policy.NewID("secrets", v.AccountID, "env", v.ID.String())

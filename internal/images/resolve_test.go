@@ -5,11 +5,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/images"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -39,68 +37,74 @@ func TestParseRef(t *testing.T) {
 	}
 }
 
-type grants map[string]bool
-
-func (g grants) Allowed(_ string, _ uuid.UUID, obj, act string) bool { return g[obj+" "+act] }
-
 type fixture struct {
-	s          *store.Store
-	org        store.Org
-	user, peer uuid.UUID
-	team       store.Team
-	r          images.Resolver
+	s       *store.Store
+	org     store.Org
+	user    uuid.UUID
+	def, ml store.Account
+	// denied names images the Use check refuses.
+	denied map[uuid.UUID]bool
+	r      images.Resolver
 }
 
-func newFixture(t *testing.T, g grants) fixture {
+func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	ctx := context.Background()
 	s := store.New(dbtest.New(t))
-	login := func(sub string) uuid.UUID {
-		res, err := s.Login(ctx, store.Identity{Subject: sub, Email: sub + "@x.io", Name: sub})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return res.User.ID
-	}
-	f := fixture{s: s, user: login("u"), peer: login("p")}
-	var err error
-	if f.org, err = s.CreateOrg(ctx, "O", f.user); err != nil {
-		t.Fatal(err)
-	}
-	tok, _, err := s.CreateInvite(ctx, f.org.ID, store.RoleMember, f.user, time.Hour)
+	res, err := s.Login(ctx, store.Identity{Subject: "u", Email: "u@x.io", Name: "u"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = s.AcceptInvite(ctx, tok, f.peer); err != nil {
+	f := &fixture{s: s, user: res.User.ID, denied: map[uuid.UUID]bool{}}
+	if f.org, err = s.CreateOrg(ctx, "O", f.user); err != nil {
 		t.Fatal(err)
 	}
-	if f.team, err = s.CreateTeam(ctx, f.org.ID, "core"); err != nil {
+	if _, err := s.CreateTeam(ctx, f.org.ID, "ml"); err != nil {
 		t.Fatal(err)
 	}
-	g[authz.ObjImages+" image:use"] = true
-	g[authz.UserImagesObject(f.user)+" image:use"] = true
-	g[authz.TeamImagesObject(f.team.ID)+" image:use"] = true
-	f.r = images.Resolver{Store: s, Authz: g}
+	snap, err := s.IAMSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := snap.Accounts
+	for _, a := range accounts {
+		switch {
+		case a.OrgID == f.org.ID && a.Name == "default":
+			f.def = a
+		case a.OrgID == f.org.ID && a.Name == "ml":
+			f.ml = a
+		}
+	}
+	f.r = images.Resolver{Store: s,
+		Account: func(org uuid.UUID, name string) (store.Account, bool) {
+			for _, a := range accounts {
+				if a.OrgID == org && a.Name == name && !a.Platform {
+					return a, true
+				}
+			}
+			return store.Account{}, false
+		},
+		Use: func(img store.Image) bool { return !f.denied[img.ID] }}
 	return f
 }
 
-func (f fixture) image(t *testing.T, scope store.EnvScope, owner *uuid.UUID, name string) store.Image {
+func (f *fixture) image(t *testing.T, acc store.Account, name string) store.Image {
 	t.Helper()
-	img, err := f.s.CreateImage(context.Background(), store.Image{OrgID: f.org.ID, Scope: scope, OwnerID: owner, Name: name, CreatedBy: f.user})
+	img, err := f.s.CreateImage(context.Background(), store.Image{OrgID: f.org.ID, AccountID: acc.ID, Name: name, CreatedBy: f.user})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return img
 }
 
-func (f fixture) setDefault(t *testing.T, scope store.EnvScope, owner *uuid.UUID, img store.Image, tag string) {
+func (f *fixture) setDefault(t *testing.T, acc store.Account, img store.Image, tag string) {
 	t.Helper()
-	if err := f.s.SetImageDefault(context.Background(), store.ImageDefault{OrgID: f.org.ID, Scope: scope, OwnerID: owner, ImageID: img.ID, Tag: tag}); err != nil {
+	if err := f.s.SetImageDefault(context.Background(), store.ImageDefault{OrgID: f.org.ID, AccountID: acc.ID, ImageID: img.ID, Tag: tag}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (f fixture) tag(t *testing.T, img store.Image, tag string) {
+func (f *fixture) tag(t *testing.T, img store.Image, tag string) {
 	t.Helper()
 	if err := f.s.AddImageVersion(context.Background(), store.ImageVersion{ImageID: img.ID, Digest: digest, Source: store.VersionFromPush}); err != nil {
 		t.Fatal(err)
@@ -110,136 +114,115 @@ func (f fixture) tag(t *testing.T, img store.Image, tag string) {
 	}
 }
 
-func TestResolveBareNameAmbiguous(t *testing.T) {
-	f := newFixture(t, grants{})
-	priv := f.image(t, store.EnvScopeUser, &f.user, "tools")
-	org := f.image(t, store.EnvScopeOrg, nil, "tools")
-	f.tag(t, priv, "latest")
-	f.tag(t, org, "latest")
-	_, err := f.r.Resolve(context.Background(), f.org.ID, f.user, images.Owner{UserID: &f.user}, "tools")
-	if !errors.Is(err, images.ErrAmbiguous) || !strings.Contains(err.Error(), "me/tools") || !strings.Contains(err.Error(), "org/tools") {
-		t.Fatalf("got %v", err)
+func TestResolveBareNameInAccountFirst(t *testing.T) {
+	f := newFixture(t)
+	own := f.image(t, f.def, "tools")
+	other := f.image(t, f.ml, "tools")
+	f.tag(t, own, "latest")
+	f.tag(t, other, "latest")
+	ctx := context.Background()
+	got, err := f.r.Resolve(ctx, f.def, "tools")
+	if err != nil || got.Image.ID != own.ID || got.Digest != digest || got.Source != images.SourceExplicit {
+		t.Fatalf("bare: %+v %v", got, err)
 	}
-	got, err := f.r.Resolve(context.Background(), f.org.ID, f.user, images.Owner{UserID: &f.user}, "me/tools:latest")
-	if err != nil || got.Image.ID != priv.ID || got.Digest != digest || got.Source != images.SourceExplicit {
+	got, err = f.r.Resolve(ctx, f.def, "ml/tools:latest")
+	if err != nil || got.Image.ID != other.ID {
 		t.Fatalf("qualified: %+v %v", got, err)
+	}
+	only := f.image(t, f.ml, "only")
+	f.tag(t, only, "latest")
+	if _, err := f.r.Resolve(ctx, f.def, "only"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("bare name of another account: %v", err)
 	}
 }
 
 func TestResolveTags(t *testing.T) {
-	f := newFixture(t, grants{})
-	img := f.image(t, store.EnvScopeOrg, nil, "tools")
-	owner := images.Owner{UserID: &f.user}
-	if _, err := f.r.Resolve(context.Background(), f.org.ID, f.user, owner, "tools:v9"); err == nil || !strings.Contains(err.Error(), `tag "v9": not found`) {
+	f := newFixture(t)
+	img := f.image(t, f.def, "tools")
+	ctx := context.Background()
+	if _, err := f.r.Resolve(ctx, f.def, "tools:v9"); err == nil || !strings.Contains(err.Error(), `tag "v9": not found`) {
 		t.Fatalf("missing tag: %v", err)
 	}
-	if _, err := f.r.Resolve(context.Background(), f.org.ID, f.user, owner, "tools@"+digest); err == nil || !strings.Contains(err.Error(), "not found") {
+	if _, err := f.r.Resolve(ctx, f.def, "tools@"+digest); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("unknown digest: %v", err)
 	}
 	f.tag(t, img, "latest")
-	got, err := f.r.Resolve(context.Background(), f.org.ID, f.user, owner, "tools@"+digest)
+	got, err := f.r.Resolve(ctx, f.def, "tools@"+digest)
 	if err != nil || got.Digest != digest || got.Image.ID != img.ID {
 		t.Fatalf("digest: %+v %v", got, err)
 	}
 }
 
-func TestResolveCascadePersonalVM(t *testing.T) {
-	f := newFixture(t, grants{})
-	ud := f.image(t, store.EnvScopeUser, &f.user, "mine")
-	td := f.image(t, store.EnvScopeTeam, &f.team.ID, "teams")
-	od := f.image(t, store.EnvScopeOrg, nil, "all")
-	for _, i := range []store.Image{ud, td, od} {
-		f.tag(t, i, "latest")
+func TestResolveAccountDefault(t *testing.T) {
+	f := newFixture(t)
+	mine, theirs := f.image(t, f.def, "mine"), f.image(t, f.ml, "theirs")
+	f.tag(t, mine, "latest")
+	f.tag(t, theirs, "latest")
+	f.setDefault(t, f.ml, theirs, "latest")
+	ctx := context.Background()
+	if got, err := f.r.Resolve(ctx, f.def, ""); err != nil || got.Source != images.SourcePlatform || got.Image != nil {
+		t.Fatalf("no default: %+v %v", got, err)
 	}
-	f.setDefault(t, store.EnvScopeOrg, nil, od, "latest")
-	f.setDefault(t, store.EnvScopeTeam, &f.team.ID, td, "latest")
-	got, err := f.r.Resolve(context.Background(), f.org.ID, f.user, images.Owner{UserID: &f.user}, "")
-	if err != nil || got.Source != images.SourceOrgDefault || got.Image.ID != od.ID {
-		t.Fatalf("org: %+v %v", got, err)
+	f.setDefault(t, f.def, mine, "latest")
+	f.denied[mine.ID] = true
+	got, err := f.r.Resolve(ctx, f.def, "")
+	if err != nil || got.Source != images.SourceAccountDefault || got.Image.ID != mine.ID || got.Digest != digest {
+		t.Fatalf("default skips the use check: %+v %v", got, err)
 	}
-	f.setDefault(t, store.EnvScopeUser, &f.user, ud, "latest")
-	got, err = f.r.Resolve(context.Background(), f.org.ID, f.user, images.Owner{UserID: &f.user}, "")
-	if err != nil || got.Source != images.SourceUserDefault || got.Image.ID != ud.ID || got.Digest != digest {
-		t.Fatalf("user: %+v %v", got, err)
-	}
-}
-
-func TestResolveCascadeTeamVM(t *testing.T) {
-	f := newFixture(t, grants{})
-	ud := f.image(t, store.EnvScopeUser, &f.user, "mine")
-	td := f.image(t, store.EnvScopeTeam, &f.team.ID, "teams")
-	od := f.image(t, store.EnvScopeOrg, nil, "all")
-	for _, i := range []store.Image{ud, td, od} {
-		f.tag(t, i, "latest")
-	}
-	f.setDefault(t, store.EnvScopeOrg, nil, od, "latest")
-	f.setDefault(t, store.EnvScopeUser, &f.user, ud, "latest")
-	owner := images.Owner{TeamID: &f.team.ID}
-	got, err := f.r.Resolve(context.Background(), f.org.ID, f.user, owner, "")
-	if err != nil || got.Source != images.SourceOrgDefault {
-		t.Fatalf("org: %+v %v", got, err)
-	}
-	f.setDefault(t, store.EnvScopeTeam, &f.team.ID, td, "latest")
-	got, err = f.r.Resolve(context.Background(), f.org.ID, f.user, owner, "")
-	if err != nil || got.Source != images.SourceTeamDefault || got.Image.ID != td.ID {
-		t.Fatalf("team: %+v %v", got, err)
+	if got, err := f.r.Resolve(ctx, f.ml, ""); err != nil || got.Image.ID != theirs.ID {
+		t.Fatalf("ml default: %+v %v", got, err)
 	}
 }
 
-func TestResolvePlatformFallback(t *testing.T) {
-	f := newFixture(t, grants{})
-	owner := images.Owner{UserID: &f.user}
-	for _, ref := range []string{"", "observatory/standard"} {
-		got, err := f.r.Resolve(context.Background(), f.org.ID, f.user, owner, ref)
+func TestResolvePlatform(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	for _, ref := range []string{"", "platform/standard", "observatory/standard", "standard"} {
+		got, err := f.r.Resolve(ctx, f.def, ref)
 		if err != nil || got.Image != nil || got.Digest != "" || got.Source != images.SourcePlatform {
 			t.Fatalf("%q: %+v %v", ref, got, err)
 		}
 	}
-}
-
-func TestResolveBrokenDefaultsFallBack(t *testing.T) {
-	f := newFixture(t, grants{})
-	ud := f.image(t, store.EnvScopeUser, &f.user, "mine")
-	od := f.image(t, store.EnvScopeOrg, nil, "all")
-	f.tag(t, ud, "latest")
-	f.tag(t, od, "latest")
-	f.setDefault(t, store.EnvScopeOrg, nil, od, "")
-	f.setDefault(t, store.EnvScopeUser, &f.user, ud, "v1")
-	owner := images.Owner{UserID: &f.user}
-	got, err := f.r.Resolve(context.Background(), f.org.ID, f.user, owner, "")
-	if err != nil || got.Source != images.SourceOrgDefault || got.Digest != digest || got.Tag != "latest" {
-		t.Fatalf("missing tag / empty tag: %+v %v", got, err)
-	}
-	if err := f.s.DeleteImage(context.Background(), f.org.ID, od.ID); err != nil {
-		t.Fatal(err)
-	}
-	got, err = f.r.Resolve(context.Background(), f.org.ID, f.user, owner, "")
-	if err != nil || got.Source != images.SourcePlatform {
-		t.Fatalf("gone image: %+v %v", got, err)
-	}
-}
-
-func TestResolvePlatformNotPinnable(t *testing.T) {
-	f := newFixture(t, grants{})
-	for _, ref := range []string{"observatory/standard:v2", "observatory/standard@" + digest} {
-		if _, err := f.r.Resolve(context.Background(), f.org.ID, f.user, images.Owner{UserID: &f.user}, ref); !errors.Is(err, images.ErrPlatformPinned) {
+	for _, ref := range []string{"platform/standard:v2", "standard@" + digest} {
+		if _, err := f.r.Resolve(ctx, f.def, ref); !errors.Is(err, images.ErrPlatformPinned) {
 			t.Fatalf("%q: %v", ref, err)
 		}
+	}
+	platform, err := f.s.PlatformImage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.setDefault(t, f.def, platform, "")
+	if got, err := f.r.Resolve(ctx, f.def, ""); err != nil || got.Image != nil || got.Source != images.SourceAccountDefault {
+		t.Fatalf("platform default: %+v %v", got, err)
+	}
+}
+
+func TestResolveBrokenDefaultFallsBack(t *testing.T) {
+	f := newFixture(t)
+	img := f.image(t, f.def, "all")
+	f.tag(t, img, "latest")
+	f.setDefault(t, f.def, img, "")
+	ctx := context.Background()
+	got, err := f.r.Resolve(ctx, f.def, "")
+	if err != nil || got.Source != images.SourceAccountDefault || got.Digest != digest || got.Tag != "latest" {
+		t.Fatalf("empty tag: %+v %v", got, err)
+	}
+	f.setDefault(t, f.def, img, "v1")
+	if got, err := f.r.Resolve(ctx, f.def, ""); err != nil || got.Source != images.SourcePlatform {
+		t.Fatalf("missing tag: %+v %v", got, err)
 	}
 }
 
 func TestResolveNoUseRight(t *testing.T) {
-	f := newFixture(t, grants{})
-	f.image(t, store.EnvScopeUser, &f.peer, "secret")
-	for _, ref := range []string{"secret", "me/secret", "secret:latest"} {
-		if _, err := f.r.Resolve(context.Background(), f.org.ID, f.user, images.Owner{UserID: &f.user}, ref); !errors.Is(err, store.ErrNotFound) {
+	f := newFixture(t)
+	own, other := f.image(t, f.def, "secret"), f.image(t, f.ml, "internal")
+	f.tag(t, own, "latest")
+	f.tag(t, other, "latest")
+	f.denied[own.ID], f.denied[other.ID] = true, true
+	for _, ref := range []string{"secret", "default/secret", "secret:latest", "ml/internal", "nope/internal"} {
+		if _, err := f.r.Resolve(context.Background(), f.def, ref); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("%q: %v", ref, err)
 		}
-	}
-	team := f.image(t, store.EnvScopeTeam, &f.team.ID, "internal")
-	f.tag(t, team, "latest")
-	f.r.Authz = grants{authz.ObjImages + " image:use": true}
-	if _, err := f.r.Resolve(context.Background(), f.org.ID, f.user, images.Owner{TeamID: &f.team.ID}, "core/internal"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("team without use: %v", err)
 	}
 }

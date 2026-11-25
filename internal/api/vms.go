@@ -310,12 +310,7 @@ func (h *api) createVM(w http.ResponseWriter, r *http.Request) {
 	if !h.authorize(w, r, acc.ID, "compute:node:use", policy.NewID("compute", node.AccountID, "node", node.ID.String()), resourceContext(node.Tags, node.CreatedBy)) {
 		return
 	}
-	// Until images move to accounts, a team account resolves like the team's VMs did and any other account like the caller's own VMs.
-	owner := images.Owner{TeamID: acc.TeamID}
-	if acc.TeamID == nil {
-		owner.UserID = &p.User.ID
-	}
-	if !h.resolveVMImage(w, r, &v, owner, body.Image) {
+	if !h.resolveVMImage(w, r, &v, acc, body.Image) {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
@@ -385,14 +380,13 @@ func (h *api) setVMTags(w http.ResponseWriter, r *http.Request) {
 	h.writeVM(w, r, http.StatusOK, v)
 }
 
-func (h *api) resolveVMImage(w http.ResponseWriter, r *http.Request, v *store.VM, owner images.Owner, ref string) bool {
+func (h *api) resolveVMImage(w http.ResponseWriter, r *http.Request, v *store.VM, acc store.Account, ref string) bool {
 	if _, err := images.ParseRef(ref); ref != "" && err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return false
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	res, err := h.resolver().Resolve(r.Context(), v.OrgID, p.User.ID, owner, ref)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, images.ErrAmbiguous) || errors.Is(err, images.ErrPlatformPinned) {
+	res, err := h.resolver(r, acc.ID).Resolve(r.Context(), acc, ref)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, images.ErrPlatformPinned) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return false
 	} else if err != nil {
@@ -406,12 +400,7 @@ func (h *api) resolveVMImage(w http.ResponseWriter, r *http.Request, v *store.VM
 	}
 	v.ImageID, v.ImageRef = &res.Image.ID, ref
 	if ref == "" {
-		teams, err := h.teamNames(r.Context(), v.OrgID)
-		if err != nil {
-			serverError(w, "teams", err)
-			return false
-		}
-		v.ImageRef = imageRef(*res.Image, teams, "", res.Digest)
+		v.ImageRef = h.imageRef(*res.Image, "", res.Digest)
 	}
 	return true
 }

@@ -21,9 +21,9 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/images"
 	"github.com/asterism-dev/observatory/internal/integrations"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -36,7 +36,7 @@ const (
 	maxRecipeBytes = 50 << 20
 	maxRecipeFiles = 1000
 	maxRecipeText  = 1 << 20
-	platformRef    = "observatory/standard"
+	platformRef    = "platform/standard"
 	latestTag      = "latest"
 )
 
@@ -66,33 +66,17 @@ var errRecipeChanged = httpError{http.StatusConflict, "the recipe changed since 
 
 var errRecipeHasSource = codedError{httpError{http.StatusConflict, "the recipe files come from GitHub; change them there"}, codeRecipeHasSource}
 
-func imageObject(scope store.EnvScope, owner *uuid.UUID) string {
-	switch scope {
-	case store.EnvScopeTeam:
-		return authz.TeamImagesObject(*owner)
-	case store.EnvScopeUser:
-		return authz.UserImagesObject(*owner)
-	}
-	return authz.ObjImages
-}
-
 func imageRepo(id uuid.UUID) string { return "i/" + id.String() }
 
-func sameOwner(a, b *uuid.UUID) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
-
-func scopeRank(s store.EnvScope) int {
-	switch s {
-	case store.EnvScopeUser:
-		return 0
-	case store.EnvScopeTeam:
-		return 1
-	}
-	return 2
+func imageID(img store.Image) policy.ID {
+	return policy.NewID("images", img.AccountID, "image", img.ID.String())
 }
 
+func imageContext(img store.Image) policy.Context { return resourceContext(img.Tags, img.CreatedBy) }
+
 func imageAudit(r *http.Request, action string, img store.Image) store.AuditEntry {
-	e := auditEntry(r, &img.OrgID, action, imageObject(img.Scope, img.OwnerID), store.ResultAllowed)
-	e.Details = map[string]any{"imageId": img.ID, "name": img.Name, "scope": img.Scope, "ownerId": img.OwnerID}
+	e := auditEntry(r, &img.OrgID, action, imageID(img).String(), store.ResultAllowed)
+	e.Details = map[string]any{"imageId": img.ID, "name": img.Name, "accountId": img.AccountID}
 	return e
 }
 
@@ -100,57 +84,44 @@ func validDescription(s string) bool {
 	return utf8.RuneCountInString(s) <= 1000 && store.SanitizeText(s) == s
 }
 
-// imageFromPath loads {id}; another member's private image is 404, and the platform image only allows reads.
-func (h *api) imageFromPath(w http.ResponseWriter, r *http.Request, act string) (store.Image, bool) {
-	m, ok := h.orgFromPath(w, r)
+// loadImage loads {id} of the path account, or the platform image, which every account lists; anything else is 404.
+func (h *api) loadImage(w http.ResponseWriter, r *http.Request) (store.Account, store.Image, bool) {
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
-		return store.Image{}, false
+		return acc, store.Image{}, false
 	}
 	id, ok := pathID(w, r, "id")
 	if !ok {
-		return store.Image{}, false
+		return acc, store.Image{}, false
 	}
-	img, err := h.store.Image(r.Context(), m.Org.ID, id)
-	p, _ := auth.PrincipalFrom(r.Context())
-	if errors.Is(err, store.ErrNotFound) || (err == nil && img.Scope == store.EnvScopeUser && *img.OwnerID != p.User.ID) {
+	img, err := h.store.AnyImage(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) || err == nil && img.AccountID != acc.ID && !img.Platform {
 		writeError(w, http.StatusNotFound, "not found")
-		return store.Image{}, false
+		return acc, store.Image{}, false
 	} else if err != nil {
 		serverError(w, "image", err)
-		return store.Image{}, false
+		return acc, store.Image{}, false
 	}
-	if img.Platform {
-		if act != "image:list" {
-			writeError(w, http.StatusForbidden, "the platform image is read-only")
-			return store.Image{}, false
-		}
-		return img, true
-	}
-	return img, h.authorizeOrg(w, r, m.Org.ID, imageObject(img.Scope, img.OwnerID), act)
+	return acc, img, true
 }
 
-func (h *api) teamNames(ctx context.Context, org uuid.UUID) (map[uuid.UUID]string, error) {
-	teams, err := h.store.Teams(ctx, org)
-	names := make(map[uuid.UUID]string, len(teams))
-	for _, t := range teams {
-		names[t.ID] = t.Name
+// imageFromPath is loadImage with action checked; the platform image only allows reads.
+func (h *api) imageFromPath(w http.ResponseWriter, r *http.Request, action string) (store.Account, store.Image, bool) {
+	acc, img, ok := h.loadImage(w, r)
+	if !ok {
+		return acc, img, false
 	}
-	return names, err
+	if img.Platform && action != "images:image:read" {
+		writeError(w, http.StatusForbidden, "the platform image is read-only")
+		return acc, img, false
+	}
+	return acc, img, h.authorize(w, r, acc.ID, action, imageID(img), imageContext(img))
 }
 
 // imageRef is the qualified reference users type for img, with tag or digest when given.
-func imageRef(img store.Image, teams map[uuid.UUID]string, tag, digest string) string {
-	if img.Platform {
-		return platformRef
-	}
-	q := "org"
-	switch img.Scope {
-	case store.EnvScopeTeam:
-		q = teams[*img.OwnerID]
-	case store.EnvScopeUser:
-		q = "me"
-	}
-	ref := q + "/" + img.Name
+func (h *api) imageRef(img store.Image, tag, digest string) string {
+	acc, _ := h.iam.Account(img.AccountID)
+	ref := acc.Name + "/" + img.Name
 	if digest != "" {
 		return ref + "@" + digest
 	}
@@ -162,20 +133,20 @@ func imageRef(img store.Image, teams map[uuid.UUID]string, tag, digest string) s
 
 type imageJSON struct {
 	ID             uuid.UUID         `json:"id"`
+	AccountID      uuid.UUID         `json:"accountId"`
 	Name           string            `json:"name"`
 	Description    string            `json:"description"`
 	Ref            string            `json:"ref"`
 	Repository     string            `json:"repository,omitempty"`
-	Scope          store.EnvScope    `json:"scope"`
-	OwnerID        *uuid.UUID        `json:"ownerId,omitempty"`
-	OwnerName      string            `json:"ownerName,omitempty"`
+	Tags           map[string]string `json:"tags"`
 	Platform       bool              `json:"platform"`
 	RecipeRevision *int              `json:"recipeRevision"`
-	Tags           map[string]string `json:"tags"`
+	VersionTags    map[string]string `json:"versionTags"`
 	LatestDigest   string            `json:"latestDigest"`
 	SizeBytes      int64             `json:"sizeBytes"`
 	LastBuildState string            `json:"lastBuildState"`
 	PushError      string            `json:"pushError"`
+	CreatedBy      uuid.UUID         `json:"createdBy"`
 	CreatedAt      time.Time         `json:"createdAt"`
 	CanEdit        bool              `json:"canEdit"`
 	CanBuild       bool              `json:"canBuild"`
@@ -197,11 +168,12 @@ type imageSourceJSON struct {
 }
 
 // ponytail: three queries per image; join them in the store if image lists get long.
-func (h *api) imageJSON(ctx context.Context, img store.Image, teams map[uuid.UUID]string) (imageJSON, error) {
-	j := imageJSON{ID: img.ID, Name: img.Name, Description: img.Description, Ref: imageRef(img, teams, "", ""), Scope: img.Scope,
-		Platform: img.Platform, RecipeRevision: img.RecipeRevision, Tags: map[string]string{}, PushError: img.PushError, CreatedAt: img.CreatedAt,
-		AutoSchedule: img.AutoSchedule, AutoOnBaseChange: img.AutoOnBaseChange, AutoError: img.AutoError, AutoLastAt: img.AutoLastAt,
-		AutoRevision: img.AutoRevision}
+func (h *api) imageJSON(r *http.Request, acting uuid.UUID, img store.Image) (imageJSON, error) {
+	ctx := r.Context()
+	j := imageJSON{ID: img.ID, AccountID: img.AccountID, Name: img.Name, Description: img.Description, Ref: h.imageRef(img, "", ""), Tags: img.Tags,
+		Platform: img.Platform, RecipeRevision: img.RecipeRevision, VersionTags: map[string]string{}, PushError: img.PushError,
+		CreatedBy: img.CreatedBy, CreatedAt: img.CreatedAt, AutoSchedule: img.AutoSchedule, AutoOnBaseChange: img.AutoOnBaseChange,
+		AutoError: img.AutoError, AutoLastAt: img.AutoLastAt, AutoRevision: img.AutoRevision}
 	if img.Source != (store.ImageSource{}) {
 		j.Source = &imageSourceJSON{Repo: img.Source.Repo, Ref: img.Source.Ref, Path: img.Source.Path}
 	}
@@ -215,21 +187,14 @@ func (h *api) imageJSON(ctx context.Context, img store.Image, teams map[uuid.UUI
 		}
 		j.AutoNeedsApproval = needsApproval(img, author)
 	}
-	p, _ := auth.PrincipalFrom(ctx)
-	sub, obj := authz.UserSubject(p.User.ID), imageObject(img.Scope, img.OwnerID)
-	j.Repository, j.OwnerID = imageRepo(img.ID), img.OwnerID
-	j.CanEdit, j.CanBuild = h.z.Allowed(sub, img.OrgID, obj, "image:edit"), h.z.Allowed(sub, img.OrgID, obj, "image:build")
-	switch img.Scope {
-	case store.EnvScopeTeam:
-		j.OwnerName = teams[*img.OwnerID]
-	case store.EnvScopeUser:
-		j.OwnerName = p.User.Name
-	}
+	j.Repository = imageRepo(img.ID)
+	j.CanEdit = h.can(r, acting, "images:image:edit", imageID(img), imageContext(img))
+	j.CanBuild = h.can(r, acting, "images:image:build", imageID(img), imageContext(img))
 	var err error
-	if j.Tags, err = h.store.ImageTags(ctx, img.ID); err != nil {
+	if j.VersionTags, err = h.store.ImageTags(ctx, img.ID); err != nil {
 		return j, err
 	}
-	if j.LatestDigest = j.Tags[latestTag]; j.LatestDigest != "" {
+	if j.LatestDigest = j.VersionTags[latestTag]; j.LatestDigest != "" {
 		v, err := h.store.ImageVersion(ctx, img.ID, j.LatestDigest)
 		if err != nil {
 			return j, err
@@ -243,8 +208,9 @@ func (h *api) imageJSON(ctx context.Context, img store.Image, teams map[uuid.UUI
 	return j, err
 }
 
+// listImages shows the account's images and the platform's.
 func (h *api) listImages(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -254,26 +220,25 @@ func (h *api) listImages(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "platform image", err)
 		return
 	}
-	list, err := h.store.ListImages(ctx, m.Org.ID)
+	list, err := h.store.AccountImages(ctx, acc.ID)
 	if err != nil {
 		serverError(w, "images", err)
 		return
 	}
-	teams, err := h.teamNames(ctx, m.Org.ID)
-	if err != nil {
-		serverError(w, "teams", err)
-		return
+	if acc.ID != platform.AccountID {
+		shared, err := h.store.AccountImages(ctx, platform.AccountID)
+		if err != nil {
+			serverError(w, "platform images", err)
+			return
+		}
+		list = append(shared, list...)
 	}
-	p, _ := auth.PrincipalFrom(ctx)
-	sub := authz.UserSubject(p.User.ID)
 	out := []imageJSON{}
-	for _, img := range append([]store.Image{platform}, list...) {
-		// Another member's private images are never listed, whatever rules a custom role grants.
-		if !img.Platform && ((img.Scope == store.EnvScopeUser && *img.OwnerID != p.User.ID) ||
-			!h.z.Allowed(sub, m.Org.ID, imageObject(img.Scope, img.OwnerID), "image:list")) {
+	for _, img := range list {
+		if !h.can(r, acc.ID, "images:image:read", imageID(img), imageContext(img)) {
 			continue
 		}
-		j, err := h.imageJSON(ctx, img, teams)
+		j, err := h.imageJSON(r, acc.ID, img)
 		if err != nil {
 			serverError(w, "image", err)
 			return
@@ -284,14 +249,13 @@ func (h *api) listImages(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) createImage(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
 	var body struct {
 		Name, Description string
-		Scope             store.EnvScope
-		TeamID            *uuid.UUID
+		Tags              map[string]string
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -304,31 +268,33 @@ func (h *api) createImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid description")
 		return
 	}
-	owner, ok := h.envTarget(w, r, m.Org.ID, body.Scope, body.TeamID)
-	if !ok || !h.authorizeOrg(w, r, m.Org.ID, imageObject(body.Scope, owner), "image:edit") {
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !h.authorize(w, r, acc.ID, "images:image:create", policy.NewID("images", acc.ID, "image", "-"), requestTagContext(nil, body.Tags)) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	img := store.Image{OrgID: m.Org.ID, Scope: body.Scope, OwnerID: owner, Name: body.Name, Description: body.Description, CreatedBy: p.User.ID}
+	img := store.Image{OrgID: acc.OrgID, AccountID: acc.ID, Tags: body.Tags, Name: body.Name, Description: body.Description, CreatedBy: p.User.ID}
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
 		if img, err = tx.CreateImage(r.Context(), img); err != nil {
 			return err
 		}
-		return tx.Audit(r.Context(), imageAudit(r, store.ActionImageCreate, img))
+		e := imageAudit(r, store.ActionImageCreate, img)
+		if len(img.Tags) > 0 {
+			e.Details["tags"] = img.Tags
+		}
+		return tx.Audit(r.Context(), e)
 	}) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": img.ID})
 }
 
-func (h *api) writeImage(w http.ResponseWriter, r *http.Request, img store.Image) {
-	teams, err := h.teamNames(r.Context(), img.OrgID)
-	if err != nil {
-		serverError(w, "teams", err)
-		return
-	}
-	j, err := h.imageJSON(r.Context(), img, teams)
+func (h *api) writeImage(w http.ResponseWriter, r *http.Request, acting uuid.UUID, img store.Image) {
+	j, err := h.imageJSON(r, acting, img)
 	if err != nil {
 		serverError(w, "image", err)
 		return
@@ -337,78 +303,61 @@ func (h *api) writeImage(w http.ResponseWriter, r *http.Request, img store.Image
 }
 
 func (h *api) getImage(w http.ResponseWriter, r *http.Request) {
-	if img, ok := h.imageFromPath(w, r, "image:list"); ok {
-		h.writeImage(w, r, img)
+	if acc, img, ok := h.imageFromPath(w, r, "images:image:read"); ok {
+		h.writeImage(w, r, acc.ID, img)
 	}
 }
 
-// refAllowed applies the scope rule: an image may only use references at its own level or broader.
-func refAllowed(ref store.RecipeRef, scope store.EnvScope, owner *uuid.UUID) bool {
-	switch ref.Scope {
-	case store.EnvScopeOrg:
-		return true
-	case store.EnvScopeTeam:
-		return scope == store.EnvScopeUser || (scope == store.EnvScopeTeam && sameOwner(ref.OwnerID, owner))
+func (h *api) setImageTags(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Tags map[string]string }
+	if !readJSON(w, r, &body) {
+		return
 	}
-	return scope == store.EnvScopeUser && sameOwner(ref.OwnerID, owner)
-}
-
-func describeRef(ref store.RecipeRef) string {
-	return ref.Kind + " " + string(ref.Scope) + "/" + ref.Name
-}
-
-// defaultSees reports whether a default at scope/owner may point at img.
-func defaultSees(ctx context.Context, s *store.Store, scope store.EnvScope, owner *uuid.UUID, img store.Image) (bool, error) {
-	if img.Platform || img.Scope == store.EnvScopeOrg {
-		return true, nil
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	switch {
-	case scope == store.EnvScopeTeam || img.Scope == store.EnvScopeUser:
-		return scope == img.Scope && sameOwner(owner, img.OwnerID), nil
-	case scope == store.EnvScopeUser:
-		members, err := s.TeamMembers(ctx, img.OrgID, *img.OwnerID)
-		return slices.ContainsFunc(members, func(m store.TeamMember) bool { return m.User.ID == *owner }), err
+	acc, img, ok := h.loadImage(w, r)
+	if !ok {
+		return
 	}
-	return false, nil
-}
-
-// dropBlindDefaults clears defaults that can no longer see img after a visibility change.
-func dropBlindDefaults(ctx context.Context, tx *store.Store, img store.Image) error {
-	ds, err := tx.ImageDefaults(ctx, img.OrgID)
-	if err != nil {
-		return err
+	if img.Platform {
+		writeError(w, http.StatusForbidden, "the platform image is read-only")
+		return
 	}
-	for _, d := range ds {
-		if d.ImageID != img.ID {
-			continue
-		}
-		ok, err := defaultSees(ctx, tx, d.Scope, d.OwnerID, img)
-		if err != nil {
+	if !h.authorize(w, r, acc.ID, "images:image:tag", imageID(img), requestTagContext(imageContext(img), body.Tags)) {
+		return
+	}
+	if body.Tags == nil {
+		body.Tags = map[string]string{}
+	}
+	if !h.commit(w, r, func(tx *store.Store) error {
+		var err error
+		if img, err = tx.SetImageTags(r.Context(), acc.ID, img.ID, body.Tags); err != nil {
 			return err
 		}
-		if !ok {
-			if err := tx.ClearImageDefault(ctx, d.OrgID, d.Scope, d.OwnerID); err != nil {
-				return err
-			}
-		}
+		e := imageAudit(r, store.ActionImageUpdate, img)
+		e.Details["tags"] = body.Tags
+		return tx.Audit(r.Context(), e)
+	}) {
+		return
 	}
-	return nil
+	h.writeImage(w, r, acc.ID, img)
 }
 
+func describeRef(ref store.RecipeRef) string { return ref.Kind + " " + ref.Name }
+
 func (h *api) updateImage(w http.ResponseWriter, r *http.Request) {
-	old, ok := h.imageFromPath(w, r, "image:edit")
+	acc, old, ok := h.imageFromPath(w, r, "images:image:edit")
 	if !ok {
 		return
 	}
 	ctx := r.Context()
 	var body struct {
-		Name, Description     *string
-		Scope                 *store.EnvScope
-		TeamID                *uuid.UUID
-		ConfirmDeleteVersions bool
-		AutoSchedule          *string
-		AutoOnBaseChange      *bool
-		ApproveRevision       *int
+		Name, Description *string
+		AutoSchedule      *string
+		AutoOnBaseChange  *bool
+		ApproveRevision   *int
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -427,7 +376,7 @@ func (h *api) updateImage(w http.ResponseWriter, r *http.Request) {
 			v.AutoOnBaseChange = *body.AutoOnBaseChange
 		}
 		// Automatic builds run as whoever set them up, so that person needs the build right too.
-		if !h.authorizeOrg(w, r, old.OrgID, imageObject(old.Scope, old.OwnerID), "image:build") {
+		if !h.authorize(w, r, acc.ID, "images:image:build", imageID(old), imageContext(old)) {
 			return
 		}
 		if old.RecipeRevision == nil && old.Source == (store.ImageSource{}) && (v.AutoSchedule != "" || v.AutoOnBaseChange) {
@@ -449,55 +398,7 @@ func (h *api) updateImage(w http.ResponseWriter, r *http.Request) {
 		}
 		v.Description = *body.Description
 	}
-	widening := false
-	if body.Scope != nil {
-		owner, ok := h.envTarget(w, r, old.OrgID, *body.Scope, body.TeamID)
-		if !ok {
-			return
-		}
-		v.Scope, v.OwnerID = *body.Scope, owner
-		if v.Scope != old.Scope || !sameOwner(v.OwnerID, old.OwnerID) {
-			if !h.authorizeOrg(w, r, old.OrgID, imageObject(v.Scope, v.OwnerID), "image:edit") {
-				return
-			}
-			// Moving to another team shares the versions with new people just like widening.
-			widening = scopeRank(v.Scope) >= scopeRank(old.Scope)
-			if old.RecipeRevision != nil {
-				rev, err := h.store.RecipeRevision(ctx, old.ID, *old.RecipeRevision)
-				if err != nil {
-					serverError(w, "recipe revision", err)
-					return
-				}
-				var bad []string
-				for _, ref := range rev.Refs {
-					if !refAllowed(ref, v.Scope, v.OwnerID) {
-						bad = append(bad, describeRef(ref))
-					}
-				}
-				if len(bad) > 0 {
-					writeError(w, http.StatusUnprocessableEntity, "the recipe references scopes narrower than the new visibility: "+strings.Join(bad, ", "))
-					return
-				}
-			}
-		}
-	}
-	var deleted []string
 	if !h.commit(w, r, func(tx *store.Store) error {
-		if widening {
-			vs, err := tx.ImageVersions(ctx, old.ID)
-			if err != nil {
-				return err
-			}
-			if len(vs) > 0 && !body.ConfirmDeleteVersions {
-				return codedError{httpError{http.StatusConflict, fmt.Sprintf("widening visibility deletes %d versions", len(vs))}, codeWidenDeletesVersions}
-			}
-			if err := tx.DeleteImageVersions(ctx, old.ID); err != nil {
-				return err
-			}
-			for _, ver := range vs {
-				deleted = append(deleted, ver.Digest)
-			}
-		}
 		p, _ := auth.PrincipalFrom(ctx)
 		if auto {
 			if err := tx.SetImageAuto(ctx, old.ID, v.AutoSchedule, v.AutoOnBaseChange, p.User.ID); err != nil {
@@ -516,12 +417,8 @@ func (h *api) updateImage(w http.ResponseWriter, r *http.Request) {
 		if v, err = tx.UpdateImage(ctx, v); err != nil {
 			return err
 		}
-		if err := dropBlindDefaults(ctx, tx, v); err != nil {
-			return err
-		}
 		e := imageAudit(r, store.ActionImageUpdate, v)
-		e.Details["previousName"], e.Details["previousScope"], e.Details["previousOwnerId"] = old.Name, old.Scope, old.OwnerID
-		e.Details["deletedVersions"] = len(deleted)
+		e.Details["previousName"] = old.Name
 		if auto {
 			e.Details["autoSchedule"], e.Details["autoOnBaseChange"] = v.AutoSchedule, v.AutoOnBaseChange
 		}
@@ -532,8 +429,7 @@ func (h *api) updateImage(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
-	h.deleteManifests(ctx, v.ID, deleted)
-	h.writeImage(w, r, v)
+	h.writeImage(w, r, acc.ID, v)
 }
 
 func (h *api) putImageSource(w http.ResponseWriter, r *http.Request) {
@@ -556,10 +452,10 @@ func (h *api) deleteImageSource(w http.ResponseWriter, r *http.Request) {
 	h.setImageSource(w, r, store.ImageSource{})
 }
 
-// setImageSource needs image:build too: automatic builds of the source run as the caller.
+// setImageSource needs the build right too: automatic builds of the source run as the caller.
 func (h *api) setImageSource(w http.ResponseWriter, r *http.Request, src store.ImageSource) {
-	img, ok := h.imageFromPath(w, r, "image:edit")
-	if !ok || !h.authorizeOrg(w, r, img.OrgID, imageObject(img.Scope, img.OwnerID), "image:build") {
+	acc, img, ok := h.imageFromPath(w, r, "images:image:edit")
+	if !ok || !h.authorize(w, r, acc.ID, "images:image:build", imageID(img), imageContext(img)) {
 		return
 	}
 	ctx := r.Context()
@@ -579,11 +475,11 @@ func (h *api) setImageSource(w http.ResponseWriter, r *http.Request, src store.I
 		serverError(w, "image", err)
 		return
 	}
-	h.writeImage(w, r, img)
+	h.writeImage(w, r, acc.ID, img)
 }
 
 func (h *api) deleteImage(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:edit")
+	_, img, ok := h.imageFromPath(w, r, "images:image:delete")
 	if !ok {
 		return
 	}
@@ -597,7 +493,7 @@ func (h *api) deleteImage(w http.ResponseWriter, r *http.Request) {
 			digests = append(digests, v.Digest)
 		}
 		// Defaults, tags and builds go with the image; VMs only keep their digest and are untouched.
-		if err := tx.DeleteImage(r.Context(), img.OrgID, img.ID); err != nil {
+		if err := tx.DeleteImage(r.Context(), img.AccountID, img.ID); err != nil {
 			return err
 		}
 		return tx.Audit(r.Context(), imageAudit(r, store.ActionImageDelete, img))
@@ -644,41 +540,58 @@ func ownedImageVersions(ctx context.Context, s *store.Store, org uuid.UUID, scop
 }
 
 type recipeRefJSON struct {
-	Kind   string         `json:"kind"`
-	Scope  store.EnvScope `json:"scope"`
-	TeamID *uuid.UUID     `json:"teamId,omitempty"`
-	Name   string         `json:"name"`
+	Kind string `json:"kind"`
+	Name string `json:"name"`
 }
 
 func toRefJSON(refs []store.RecipeRef) []recipeRefJSON {
 	out := []recipeRefJSON{}
 	for _, ref := range refs {
-		j := recipeRefJSON{Kind: ref.Kind, Scope: ref.Scope, Name: ref.Name}
-		if ref.Scope == store.EnvScopeTeam {
-			j.TeamID = ref.OwnerID
-		}
-		out = append(out, j)
+		out = append(out, recipeRefJSON(ref))
 	}
 	return out
 }
 
-// checkRefs validates requested references for img: scope rule, the caller's use right, and existence.
-func (h *api) checkRefs(w http.ResponseWriter, r *http.Request, img store.Image, in []recipeRefJSON) ([]store.RecipeRef, bool) {
-	ctx := r.Context()
-	p, _ := auth.PrincipalFrom(ctx)
-	var envs []store.EnvVar
-	var igs []store.Integration
-	out := []store.RecipeRef{}
-	for _, j := range in {
-		ref := store.RecipeRef{Kind: j.Kind, Scope: j.Scope, Name: j.Name}
-		switch j.Scope {
-		case store.EnvScopeTeam:
-			ref.OwnerID = j.TeamID
-		case store.EnvScopeUser:
-			ref.OwnerID = &p.User.ID
+// refTarget is what a recipe reference gives a build: a variable or an integration of the image's account, with the use right it takes.
+type refTarget struct {
+	ref    store.RecipeRef
+	found  bool
+	action string
+	id     policy.ID
+	ctx    policy.Context
+}
+
+// recipeTargets resolves refs for a build of img by user; integrations owned by someone else are never found.
+func recipeTargets(ctx context.Context, s *store.Store, img store.Image, user uuid.UUID, refs []store.RecipeRef) ([]refTarget, error) {
+	envs, err := s.ImageEnvVars(ctx, img.ID)
+	if err != nil {
+		return nil, err
+	}
+	igs, err := s.ImageIntegrations(ctx, img.ID, user)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]refTarget, 0, len(refs))
+	for _, ref := range refs {
+		t := refTarget{ref: ref}
+		if ref.Kind == "secret" {
+			if i := slices.IndexFunc(envs, func(v store.EnvVar) bool { return v.Name == ref.Name }); i >= 0 {
+				t.found, t.action, t.id, t.ctx = true, "secrets:env:use", envID(envs[i]), resourceContext(envs[i].Tags, envs[i].CreatedBy)
+			}
+		} else if g, ok := store.RecipeIntegration(igs, ref.Name, user); ok {
+			t.found, t.action, t.id, t.ctx = true, "integrations:integration:use", integrationID(g), resourceContext(g.Tags, g.CreatedBy)
 		}
-		validScope := j.Scope == store.EnvScopeOrg || j.Scope == store.EnvScopeUser || (j.Scope == store.EnvScopeTeam && j.TeamID != nil)
-		if (j.Kind != "secret" && j.Kind != "integration") || !validScope || j.Name == "" {
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// checkRefs validates requested references for img: each must exist in the image's account and be usable by the caller.
+func (h *api) checkRefs(w http.ResponseWriter, r *http.Request, img store.Image, in []recipeRefJSON) ([]store.RecipeRef, bool) {
+	refs := []store.RecipeRef{}
+	for _, j := range in {
+		ref := store.RecipeRef(j)
+		if (j.Kind != "secret" && j.Kind != "integration") || j.Name == "" {
 			writeError(w, http.StatusUnprocessableEntity, "invalid reference")
 			return nil, false
 		}
@@ -686,51 +599,26 @@ func (h *api) checkRefs(w http.ResponseWriter, r *http.Request, img store.Image,
 			writeError(w, http.StatusUnprocessableEntity, "gcloud cannot be used in builds")
 			return nil, false
 		}
-		if !refAllowed(ref, img.Scope, img.OwnerID) {
-			writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("reference %s is not allowed for a %s image", describeRef(ref), img.Scope))
-			return nil, false
+		if !slices.Contains(refs, ref) {
+			refs = append(refs, ref)
 		}
-		// The build sees a reference by name only, so two scopes of one name would collide.
-		if slices.ContainsFunc(out, func(o store.RecipeRef) bool {
-			return o.Kind == ref.Kind && o.Name == ref.Name && (o.Scope != ref.Scope || !sameOwner(o.OwnerID, ref.OwnerID))
-		}) {
-			writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("the recipe references two %ss named %s; keep one", ref.Kind, ref.Name))
-			return nil, false
-		}
-		var found bool
-		var err error
-		if j.Kind == "secret" {
-			if !h.authorizeOrg(w, r, img.OrgID, envObject(ref.Scope, ref.OwnerID), "env:use") {
-				return nil, false
-			}
-			if envs == nil {
-				envs, err = h.store.ImageEnvVars(ctx, img.ID)
-			}
-			found = slices.ContainsFunc(envs, func(v store.EnvVar) bool {
-				return v.Scope == ref.Scope && sameOwner(v.OwnerID, ref.OwnerID) && v.Name == ref.Name
-			})
-		} else {
-			if !h.authorizeOrg(w, r, img.OrgID, integrationObject(ref.Scope, ref.OwnerID), "integration:use") {
-				return nil, false
-			}
-			if igs == nil {
-				igs, err = h.store.ImageIntegrations(ctx, img.ID, p.User.ID)
-			}
-			found = slices.ContainsFunc(igs, func(v store.Integration) bool {
-				return v.Scope == ref.Scope && sameOwner(v.OwnerID, ref.OwnerID) && string(v.Kind) == ref.Name
-			})
-		}
-		if err != nil {
-			serverError(w, "recipe references", err)
-			return nil, false
-		}
-		if !found {
-			writeError(w, http.StatusUnprocessableEntity, "unknown reference "+describeRef(ref))
-			return nil, false
-		}
-		out = append(out, ref)
 	}
-	return out, true
+	p, _ := auth.PrincipalFrom(r.Context())
+	targets, err := recipeTargets(r.Context(), h.store, img, p.User.ID, refs)
+	if err != nil {
+		serverError(w, "recipe references", err)
+		return nil, false
+	}
+	for _, t := range targets {
+		if !t.found {
+			writeError(w, http.StatusUnprocessableEntity, "unknown reference "+describeRef(t.ref))
+			return nil, false
+		}
+		if !h.authorize(w, r, img.AccountID, t.action, t.id, t.ctx) {
+			return nil, false
+		}
+	}
+	return refs, true
 }
 
 func currentRevision(img store.Image) int {
@@ -824,7 +712,7 @@ func readRecipeTar(rd io.Reader) ([]store.RecipeFile, *httpError) {
 }
 
 func (h *api) putRecipe(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:edit")
+	_, img, ok := h.imageFromPath(w, r, "images:image:edit")
 	if !ok {
 		return
 	}
@@ -853,7 +741,7 @@ func (h *api) putRecipe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) editRecipe(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:edit")
+	_, img, ok := h.imageFromPath(w, r, "images:image:edit")
 	if !ok {
 		return
 	}
@@ -879,7 +767,7 @@ func (h *api) editRecipe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A references edit on a sourced image makes the editor the user automatic builds run as.
-	if sourced && !h.authorizeOrg(w, r, img.OrgID, imageObject(img.Scope, img.OwnerID), "image:build") {
+	if sourced && !h.authorize(w, r, img.AccountID, "images:image:build", imageID(img), imageContext(img)) {
 		return
 	}
 	if body.Base != currentRevision(img) {
@@ -938,7 +826,7 @@ func (h *api) saveRecipe(w http.ResponseWriter, r *http.Request, img store.Image
 	p, _ := auth.PrincipalFrom(ctx)
 	var n int
 	if !h.commit(w, r, func(tx *store.Store) error {
-		cur, err := tx.LockImage(ctx, img.OrgID, img.ID)
+		cur, err := tx.LockImage(ctx, img.AccountID, img.ID)
 		if err != nil {
 			return err
 		}
@@ -963,7 +851,7 @@ func (h *api) saveRecipe(w http.ResponseWriter, r *http.Request, img store.Image
 }
 
 func (h *api) getRecipe(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:list")
+	_, img, ok := h.imageFromPath(w, r, "images:image:read")
 	if !ok {
 		return
 	}
@@ -998,7 +886,7 @@ func (h *api) getRecipe(w http.ResponseWriter, r *http.Request) {
 
 // ponytail: loads the whole revision to serve one file; add a single-file store query if recipes get big.
 func (h *api) getRecipeFile(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:list")
+	_, img, ok := h.imageFromPath(w, r, "images:image:read")
 	if !ok {
 		return
 	}
@@ -1022,7 +910,7 @@ func (h *api) getRecipeFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) listImageVersions(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:list")
+	_, img, ok := h.imageFromPath(w, r, "images:image:read")
 	if !ok {
 		return
 	}
@@ -1060,7 +948,7 @@ func (h *api) listImageVersions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) deleteImageVersion(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:edit")
+	_, img, ok := h.imageFromPath(w, r, "images:image:edit")
 	if !ok {
 		return
 	}
@@ -1090,7 +978,7 @@ func tagFromPath(w http.ResponseWriter, r *http.Request) (string, bool) {
 }
 
 func (h *api) setImageTag(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:edit")
+	_, img, ok := h.imageFromPath(w, r, "images:image:edit")
 	if !ok {
 		return
 	}
@@ -1106,7 +994,7 @@ func (h *api) setImageTag(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) deleteImageTag(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:edit")
+	_, img, ok := h.imageFromPath(w, r, "images:image:edit")
 	if !ok {
 		return
 	}
@@ -1132,80 +1020,41 @@ func (h *api) commitTag(w http.ResponseWriter, r *http.Request, img store.Image,
 	w.WriteHeader(http.StatusNoContent)
 }
 
-type defaultLevel struct {
-	org   uuid.UUID
-	scope store.EnvScope
-	owner *uuid.UUID
-	vmFor images.Owner
+func (h *api) resolver(r *http.Request, acting uuid.UUID) images.Resolver {
+	return images.Resolver{Store: h.store, Account: h.iam.AccountByName, Use: func(img store.Image) bool {
+		return h.can(r, acting, "images:image:use", imageID(img), imageContext(img))
+	}}
 }
 
-// defaultLevelFromPath reads org, team/{team} or user (always the caller's own) and checks act on that level.
-func (h *api) defaultLevelFromPath(w http.ResponseWriter, r *http.Request, act string) (defaultLevel, bool) {
-	m, ok := h.orgFromPath(w, r)
-	if !ok {
-		return defaultLevel{}, false
-	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	l := defaultLevel{org: m.Org.ID}
-	switch {
-	case r.PathValue("team") != "":
-		id, ok := pathID(w, r, "team")
-		if !ok {
-			return l, false
-		}
-		if _, err := h.store.Team(r.Context(), m.Org.ID, id); errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not found")
-			return l, false
-		} else if err != nil {
-			serverError(w, "team", err)
-			return l, false
-		}
-		l.scope, l.owner, l.vmFor = store.EnvScopeTeam, &id, images.Owner{TeamID: &id}
-	case r.PathValue("level") == "org":
-		l.scope = store.EnvScopeOrg
-	case r.PathValue("level") == "user":
-		l.scope, l.owner, l.vmFor = store.EnvScopeUser, &p.User.ID, images.Owner{UserID: &p.User.ID}
-	default:
-		writeError(w, http.StatusNotFound, "not found")
-		return l, false
-	}
-	return l, h.authorizeOrg(w, r, m.Org.ID, imageObject(l.scope, l.owner), act)
+// defaultFromPath checks action on the path account's images for its one default image.
+func (h *api) defaultFromPath(w http.ResponseWriter, r *http.Request, action string) (store.Account, bool) {
+	acc, ok := h.accountFromPath(w, r)
+	return acc, ok && h.authorize(w, r, acc.ID, action, policy.NewID("images", acc.ID, "image", "-"), nil)
 }
-
-func (h *api) resolver() images.Resolver { return images.Resolver{Store: h.store, Authz: h.z} }
 
 func (h *api) getImageDefault(w http.ResponseWriter, r *http.Request) {
-	l, ok := h.defaultLevelFromPath(w, r, "image:list")
+	acc, ok := h.defaultFromPath(w, r, "images:image:list")
 	if !ok {
 		return
 	}
 	ctx := r.Context()
-	p, _ := auth.PrincipalFrom(ctx)
-	teams, err := h.teamNames(ctx, l.org)
-	if err != nil {
-		serverError(w, "teams", err)
-		return
-	}
-	ds, err := h.store.ImageDefaults(ctx, l.org)
-	if err != nil {
-		serverError(w, "image defaults", err)
-		return
-	}
 	type configuredJSON struct {
 		Ref     string `json:"ref"`
 		Removed bool   `json:"removed"`
 	}
 	var configured *configuredJSON
-	for _, d := range ds {
-		if d.Scope != l.scope || !sameOwner(d.OwnerID, l.owner) {
-			continue
-		}
-		img, err := h.store.Image(ctx, l.org, d.ImageID)
+	d, err := h.store.ImageDefault(ctx, acc.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		serverError(w, "image default", err)
+		return
+	}
+	if err == nil {
+		img, err := h.store.AnyImage(ctx, d.ImageID)
 		if err != nil {
 			serverError(w, "image", err)
 			return
 		}
-		// The row outlives the version or tag it names; the cascade then skips it.
+		// The row outlives the version or tag it names; resolving then falls back to the platform image.
 		removed := false
 		if !img.Platform {
 			if d.Digest != "" {
@@ -1218,18 +1067,18 @@ func (h *api) getImageDefault(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		configured = &configuredJSON{imageRef(img, teams, d.Tag, d.Digest), removed}
+		configured = &configuredJSON{h.imageRef(img, d.Tag, d.Digest), removed}
 	}
-	res, err := h.resolver().Resolve(ctx, l.org, p.User.ID, l.vmFor, "")
+	res, err := h.resolver(r, acc.ID).Resolve(ctx, acc, "")
 	if err != nil {
 		serverError(w, "resolve default", err)
 		return
 	}
 	effective := map[string]any{"ref": platformRef, "source": res.Source, "digest": res.Digest}
 	if res.Image != nil {
-		ref := imageRef(*res.Image, teams, res.Tag, "")
+		ref := h.imageRef(*res.Image, res.Tag, "")
 		if res.Tag == "" {
-			ref = imageRef(*res.Image, teams, "", res.Digest)
+			ref = h.imageRef(*res.Image, "", res.Digest)
 		}
 		effective["ref"], effective["imageId"] = ref, res.Image.ID
 	}
@@ -1237,7 +1086,7 @@ func (h *api) getImageDefault(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) setImageDefault(w http.ResponseWriter, r *http.Request) {
-	l, ok := h.defaultLevelFromPath(w, r, "image:default")
+	acc, ok := h.defaultFromPath(w, r, "images:image:default")
 	if !ok {
 		return
 	}
@@ -1251,17 +1100,16 @@ func (h *api) setImageDefault(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	p, _ := auth.PrincipalFrom(ctx)
-	// The resolver only finds images the caller may use, so image:use is checked here.
-	res, err := h.resolver().Resolve(ctx, l.org, p.User.ID, l.vmFor, body.Ref)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, images.ErrAmbiguous) || errors.Is(err, images.ErrPlatformPinned) {
+	// The resolver only finds images the caller may use, so the use right is checked here.
+	res, err := h.resolver(r, acc.ID).Resolve(ctx, acc, body.Ref)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, images.ErrPlatformPinned) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	} else if err != nil {
 		serverError(w, "resolve image", err)
 		return
 	}
-	d := store.ImageDefault{OrgID: l.org, Scope: l.scope, OwnerID: l.owner}
+	d := store.ImageDefault{OrgID: acc.OrgID, AccountID: acc.ID}
 	if res.Image == nil {
 		platform, err := h.store.PlatformImage(ctx)
 		if err != nil {
@@ -1270,15 +1118,6 @@ func (h *api) setImageDefault(w http.ResponseWriter, r *http.Request) {
 		}
 		d.ImageID = platform.ID
 	} else {
-		sees, err := defaultSees(ctx, h.store, l.scope, l.owner, *res.Image)
-		if err != nil {
-			serverError(w, "team members", err)
-			return
-		}
-		if !sees {
-			writeError(w, http.StatusUnprocessableEntity, "this image is not visible at this level")
-			return
-		}
 		d.ImageID = res.Image.ID
 		if parsed.Digest != "" {
 			d.Digest = res.Digest
@@ -1286,25 +1125,24 @@ func (h *api) setImageDefault(w http.ResponseWriter, r *http.Request) {
 			d.Tag = res.Tag
 		}
 	}
-	h.commitDefault(w, r, l, func(tx *store.Store) error { return tx.SetImageDefault(ctx, d) }, map[string]any{"imageId": d.ImageID, "tag": d.Tag, "digest": d.Digest})
+	h.commitDefault(w, r, acc, func(tx *store.Store) error { return tx.SetImageDefault(ctx, d) }, map[string]any{"imageId": d.ImageID, "tag": d.Tag, "digest": d.Digest})
 }
 
 func (h *api) clearImageDefault(w http.ResponseWriter, r *http.Request) {
-	l, ok := h.defaultLevelFromPath(w, r, "image:default")
+	acc, ok := h.defaultFromPath(w, r, "images:image:default")
 	if !ok {
 		return
 	}
-	h.commitDefault(w, r, l, func(tx *store.Store) error { return tx.ClearImageDefault(r.Context(), l.org, l.scope, l.owner) }, map[string]any{"cleared": true})
+	h.commitDefault(w, r, acc, func(tx *store.Store) error { return tx.ClearImageDefault(r.Context(), acc.ID) }, map[string]any{"cleared": true})
 }
 
-func (h *api) commitDefault(w http.ResponseWriter, r *http.Request, l defaultLevel, fn func(tx *store.Store) error, details map[string]any) {
+func (h *api) commitDefault(w http.ResponseWriter, r *http.Request, acc store.Account, fn func(tx *store.Store) error, details map[string]any) {
 	if !h.commit(w, r, func(tx *store.Store) error {
 		if err := fn(tx); err != nil {
 			return err
 		}
-		e := auditEntry(r, &l.org, store.ActionImageDefault, imageObject(l.scope, l.owner), store.ResultAllowed)
+		e := auditEntry(r, &acc.OrgID, store.ActionImageDefault, policy.NewID("images", acc.ID, "image", "-").String(), store.ResultAllowed)
 		e.Details = details
-		e.Details["scope"], e.Details["ownerId"] = l.scope, l.owner
 		return tx.Audit(r.Context(), e)
 	}) {
 		return

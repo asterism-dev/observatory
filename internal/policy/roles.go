@@ -12,7 +12,7 @@ var Actions = []string{
 	"compute:network:read", "compute:network:list", "compute:network:create", "compute:network:delete", "compute:network:use", "compute:network:tag",
 	"secrets:env:read", "secrets:env:list", "secrets:env:set", "secrets:env:delete", "secrets:env:use", "secrets:env:tag",
 	"integrations:integration:read", "integrations:integration:list", "integrations:integration:set", "integrations:integration:delete", "integrations:integration:use", "integrations:integration:tag",
-	"images:image:read", "images:image:list", "images:image:use", "images:image:build", "images:image:edit", "images:image:default",
+	"images:image:read", "images:image:list", "images:image:create", "images:image:use", "images:image:build", "images:image:edit", "images:image:delete", "images:image:default", "images:image:tag",
 	"telemetry:dashboard:read", "telemetry:dashboard:list", "telemetry:dashboard:create", "telemetry:dashboard:edit",
 	"telemetry:logs:read", "telemetry:token:create",
 }

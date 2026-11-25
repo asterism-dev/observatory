@@ -67,15 +67,19 @@ func TestServiceRights(t *testing.T) {
 	if len(b.Accounts) != 1 || len(b.Accounts[id["a1"]]) != len(policy.BuiltinRole("member")) {
 		t.Fatalf("bob = %v", b.Accounts)
 	}
-	if len(b.Shares) != 1 || b.Shares[0].Owner != id["a2"] {
+	if len(b.Shares) != 2 || b.Shares[0].Owner != id["a2"] || b.Shares[1].Owner != id["platform"] {
 		t.Fatalf("bob shares = %v", b.Shares)
+	}
+	platformImage := policy.NewID("images", id["platform"], "image", "std")
+	if !s.Can(id["bob"], id["a1"], "images:image:use", platformImage, nil).Allowed || s.Can(id["bob"], id["a1"], "images:image:edit", platformImage, nil).Allowed {
+		t.Fatal("every account uses, but does not edit, platform images")
 	}
 
 	c := s.Rights(id["carol"])
 	if got, want := len(c.Accounts[id["a2"]]), 1+len(policy.BuiltinRole("member"))+1; got != want {
 		t.Fatalf("carol rules = %d, want %d (cycle-safe flatten)", got, want)
 	}
-	if len(c.Shares) != 1 || c.Shares[0].Owner != id["a1"] {
+	if len(c.Shares) != 2 || c.Shares[0].Owner != id["a1"] {
 		t.Fatalf("carol shares = %v", c.Shares)
 	}
 	if !s.Can(id["carol"], id["a2"], "compute:vm:read", policy.ID{Service: "compute", Account: id["a1"], Path: "vm/1"}, nil).Allowed {

@@ -168,17 +168,10 @@ func (s *Scheduler) start(ctx context.Context, b store.ImageBuild) error {
 		return err
 	}
 	_, digest, _ := strings.Cut(s.builder, "@")
-	v := store.VM{OrgID: img.OrgID, NodeID: node, Name: "build-" + strings.ReplaceAll(b.ID.String(), "-", ""), Kind: store.VMKindBuilder,
+	// The builder acts as the build's starter in the image's account.
+	v := store.VM{OrgID: img.OrgID, AccountID: img.AccountID, NodeID: node, Name: "build-" + strings.ReplaceAll(b.ID.String(), "-", ""), Kind: store.VMKindBuilder,
 		CPUs: s.Size.CPUs, MemoryMB: s.Size.MemoryMB, DiskGB: s.Size.DiskGB, CreatedBy: b.StartedBy,
 		ImageRef: s.builder, ImageDigest: digest, ImageSource: store.VMKindBuilder}
-	switch img.Scope {
-	case store.EnvScopeTeam:
-		v.TeamID = img.OwnerID
-	case store.EnvScopeUser:
-		v.UserID = img.OwnerID
-	default:
-		v.UserID = &b.StartedBy
-	}
 	secret, err := s.store.BuildSecret(ctx, img.OrgID, b.ID)
 	if err != nil {
 		return err
@@ -317,9 +310,7 @@ func (s *Scheduler) BootEnv(ctx context.Context, v store.VM) (map[string]string,
 			if !slices.Contains(secrets, ref.Name) {
 				secrets = append(secrets, ref.Name)
 			}
-			i := slices.IndexFunc(envs, func(e store.EnvVar) bool {
-				return e.Scope == ref.Scope && sameOwner(e.OwnerID, ref.OwnerID) && e.Name == ref.Name
-			})
+			i := slices.IndexFunc(envs, func(e store.EnvVar) bool { return e.Name == ref.Name })
 			if i < 0 {
 				continue
 			}
@@ -330,23 +321,21 @@ func (s *Scheduler) BootEnv(ctx context.Context, v store.VM) (map[string]string,
 			if !slices.Contains(kinds, ref.Name) {
 				kinds = append(kinds, ref.Name)
 			}
-			i := slices.IndexFunc(igs, func(g store.Integration) bool {
-				return g.Scope == ref.Scope && sameOwner(g.OwnerID, ref.OwnerID) && string(g.Kind) == ref.Name
-			})
+			g, ok := store.RecipeIntegration(igs, ref.Name, b.StartedBy)
 			// The real Google token must never reach a guest; the API refuses such recipes too.
-			if i < 0 || igs[i].Kind == integrations.GCloud {
+			if !ok || g.Kind == integrations.GCloud {
 				continue
 			}
-			tok, err := s.store.IntegrationToken(ctx, igs[i])
+			tok, err := s.store.IntegrationToken(ctx, g)
 			if err != nil {
 				return nil, nil, err
 			}
-			if !igs[i].WasInVM {
-				if err := s.store.MarkIntegrationInVM(ctx, igs[i]); err != nil {
+			if !g.WasInVM {
+				if err := s.store.MarkIntegrationInVM(ctx, g); err != nil {
 					return nil, nil, err
 				}
 			}
-			tokens = append(tokens, proto.IntegrationToken{Kind: ref.Name, Token: tok, ExpiresAt: igs[i].AccessExpiresAt})
+			tokens = append(tokens, proto.IntegrationToken{Kind: ref.Name, Token: tok, ExpiresAt: g.AccessExpiresAt})
 		}
 	}
 	// Set last, so a secret of the same name cannot redirect the agent.
@@ -358,5 +347,3 @@ func (s *Scheduler) BootEnv(ctx context.Context, v store.VM) (map[string]string,
 	env["OBSERVATORY_BUILD_INTEGRATIONS"] = strings.Join(kinds, ",")
 	return env, tokens, nil
 }
-
-func sameOwner(a, b *uuid.UUID) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }

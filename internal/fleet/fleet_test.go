@@ -1949,7 +1949,7 @@ func TestDesiredVMImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.f.PullImagesFrom(&url.URL{Scheme: "https", Host: "hub.test"}, iss)
-	img, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, Scope: store.EnvScopeOrg, Name: "tools", CreatedBy: e.owner})
+	img, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Name: "tools", CreatedBy: e.owner})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1970,7 +1970,7 @@ func TestDesiredVMImage(t *testing.T) {
 	e.vm(e.org.ID, n.ID, "plain", &e.owner, nil)
 	gone := e.vm(e.org.ID, n.ID, "gone", &e.owner, nil)
 	setImage(gone, "org/gone", unknown)
-	other, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, Scope: store.EnvScopeOrg, Name: "other", CreatedBy: e.owner})
+	other, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Name: "other", CreatedBy: e.owner})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2030,7 +2030,7 @@ func TestDesiredVMImageIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.f.PullImagesFrom(&url.URL{Scheme: "https", Host: "hub.test"}, iss)
-	img, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, Scope: store.EnvScopeOrg, Name: "tools", CreatedBy: e.owner})
+	img, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Name: "tools", CreatedBy: e.owner})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2085,7 +2085,7 @@ func TestImagePullRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.f.PullImagesFrom(&url.URL{Scheme: "https", Host: "hub.test"}, iss)
-	img, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, Scope: store.EnvScopeOrg, Name: "tools", CreatedBy: e.owner})
+	img, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Name: "tools", CreatedBy: e.owner})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2173,7 +2173,7 @@ func TestDesiredImageNodeURL(t *testing.T) {
 		}
 		hub, _ := url.Parse(tc.hub)
 		e.f.PullImagesFrom(hub, iss)
-		img, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, Scope: store.EnvScopeOrg, Name: "tools", CreatedBy: e.owner})
+		img, err := e.s.CreateImage(ctx, store.Image{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Name: "tools", CreatedBy: e.owner})
 		if err != nil {
 			t.Fatal(err)
 		}

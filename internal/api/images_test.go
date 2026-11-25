@@ -6,16 +6,15 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
 )
@@ -83,22 +82,37 @@ func (e *env) withManifests() *fakeManifests {
 
 type imageListJSON []struct {
 	ID           uuid.UUID
-	Name, Scope  string
+	Name         string
 	Ref          string
 	Platform     bool
-	OwnerID      *uuid.UUID
+	AccountID    uuid.UUID
 	Tags         map[string]string
+	VersionTags  map[string]string
 	LatestDigest string
 	SizeBytes    int64
 }
 
-func imagesPath(org uuid.UUID) string { return "/api/orgs/" + org.String() + "/images" }
+func (e *env) imagesPath(org uuid.UUID) string { return accImagesPath(e.orgAccount(org)) }
 
-func imagePath(org, id uuid.UUID) string { return imagesPath(org) + "/" + id.String() }
+// imagePath serves id under its own account.
+func (e *env) imagePath(id uuid.UUID) string {
+	e.t.Helper()
+	var acc uuid.UUID
+	if err := e.pool.QueryRow(context.Background(), "SELECT account_id FROM images WHERE id = $1", id).Scan(&acc); err != nil {
+		e.t.Fatal(err)
+	}
+	return accImagesPath(acc) + "/" + id.String()
+}
 
+// createImage creates in org's default account, or in the team's account for a body naming a teamId.
 func (e *env) createImage(tok string, org uuid.UUID, body string) uuid.UUID {
 	e.t.Helper()
-	rec := e.send("POST", imagesPath(org), tok, body)
+	path := e.imagesPath(org)
+	var b struct{ TeamID *uuid.UUID }
+	if err := json.Unmarshal([]byte(body), &b); err == nil && b.TeamID != nil {
+		path = accImagesPath(e.teamAccount(*b.TeamID))
+	}
+	rec := e.send("POST", path, tok, body)
 	if rec.Code != 201 {
 		e.t.Fatalf("create image %s: %d %s", body, rec.Code, rec.Body.String())
 	}
@@ -109,7 +123,7 @@ func (e *env) createImage(tok string, org uuid.UUID, body string) uuid.UUID {
 
 func (e *env) listImages(tok string, org uuid.UUID) imageListJSON {
 	e.t.Helper()
-	rec := e.do("GET", imagesPath(org), tok)
+	rec := e.do("GET", e.imagesPath(org), tok)
 	if rec.Code != 200 {
 		e.t.Fatalf("list images: %d %s", rec.Code, rec.Body.String())
 	}
@@ -163,7 +177,7 @@ func recipeTar(t *testing.T, entries ...tarEntry) []byte {
 }
 
 func (e *env) putRecipe(tok string, org, id uuid.UUID, body []byte, refs string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest("PUT", imagePath(org, id)+"/recipe", bytes.NewReader(body))
+	req := httptest.NewRequest("PUT", e.imagePath(id)+"/recipe", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/gzip")
 	if refs != "" {
@@ -176,57 +190,74 @@ func (e *env) putRecipe(tok string, org, id uuid.UUID, body []byte, refs string)
 
 var dockerfile = tarEntry{"Dockerfile", []byte("FROM scratch\n")}
 
-func TestCreateImageScopes(t *testing.T) {
+func TestCreateImageInAccount(t *testing.T) {
 	e := newEnv(t)
 	_, aliceTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	carol, carolTok := e.user("carol")
 	org := e.createOrg(aliceTok, "Acme")
-	e.addMember(org, bob, store.RoleMember)
-	e.addMember(org, carol, store.RoleMember)
+	acc := e.orgAccount(org)
 	team := e.createTeam(aliceTok, org, "core")
-	e.makeTeamAdmin(aliceTok, org, team, carol)
+	for _, u := range []store.User{bob, carol} {
+		e.addMember(org, u, store.RoleMember)
+	}
+	e.bindAccount(acc, bob, "member")
+	e.bindAccount(acc, carol, "viewer")
 
-	e.createImage(aliceTok, org, `{"name":"base","description":"shared","scope":"org"}`)
-	if rec := e.send("POST", imagesPath(org), bobTok, `{"name":"mine","scope":"org"}`); rec.Code != 403 {
-		t.Fatalf("member creates org image: %d", rec.Code)
+	base := e.createImage(aliceTok, org, `{"name":"base","description":"shared","tags":{"team":"core"}}`)
+	e.createImage(bobTok, org, `{"name":"mine"}`)
+	if rec := e.send("POST", e.imagesPath(org), carolTok, `{"name":"nope"}`); rec.Code != 403 {
+		t.Fatalf("viewer creates: %d", rec.Code)
 	}
-	private := e.createImage(bobTok, org, `{"name":"base","scope":"user"}`)
-	if rec := e.send("POST", imagesPath(org), bobTok, `{"name":"t","scope":"team","teamId":"`+team.String()+`"}`); rec.Code != 403 {
-		t.Fatalf("non-maintainer creates team image: %d", rec.Code)
-	}
-	e.createImage(carolTok, org, `{"name":"base","scope":"team","teamId":"`+team.String()+`"}`)
-	if rec := e.send("POST", imagesPath(org), aliceTok, `{"name":"base","scope":"org"}`); rec.Code != 409 {
+	e.createImage(aliceTok, org, `{"name":"base","teamId":"`+team.String()+`"}`)
+	if rec := e.send("POST", e.imagesPath(org), aliceTok, `{"name":"base"}`); rec.Code != 409 {
 		t.Fatalf("duplicate: %d", rec.Code)
 	}
-	for _, body := range []string{`{"name":"Bad Name","scope":"org"}`, `{"name":"x","scope":"galaxy"}`, `{"name":"x","scope":"team","teamId":"` + uuid.NewString() + `"}`} {
-		if rec := e.send("POST", imagesPath(org), aliceTok, body); rec.Code != 400 {
+	for _, body := range []string{`{"name":"Bad Name"}`, `{"name":"x","tags":{"obs:owner":"x"}}`} {
+		if rec := e.send("POST", e.imagesPath(org), aliceTok, body); rec.Code != 400 {
 			t.Fatalf("invalid %s: %d", body, rec.Code)
 		}
 	}
-	if es := e.audit(store.ActionImageCreate); len(es) != 3 {
-		t.Fatalf("audit: %d", len(es))
+	es := e.audit(store.ActionImageCreate)
+	if len(es) != 3 || es[2].Resource != "obs:images:"+acc.String()+":image/"+base.String() || es[2].Details["tags"] == nil {
+		t.Fatalf("audit: %+v", es)
 	}
+	var refs []string
+	for _, i := range e.listImages(carolTok, org) {
+		refs = append(refs, i.Ref)
+	}
+	if got := strings.Join(refs, ","); got != "platform/standard,default/base,default/mine" {
+		t.Fatalf("viewer sees %s", got)
+	}
+	if rec := e.do("GET", e.imagePath(base), carolTok); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"tags":{"team":"core"}`) {
+		t.Fatalf("viewer reads: %d %s", rec.Code, rec.Body)
+	}
+}
 
-	scopes := func(l imageListJSON) string {
-		var s []string
-		for _, i := range l {
-			s = append(s, i.Ref)
+func TestImageTags(t *testing.T) {
+	e := newEnv(t)
+	_, aliceTok := e.user("alice")
+	bob, bobTok := e.user("bob")
+	org := e.createOrg(aliceTok, "Acme")
+	e.addMember(org, bob, store.RoleMember)
+	e.bindAccount(e.orgAccount(org), bob, "viewer")
+	id := e.createImage(aliceTok, org, `{"name":"base"}`)
+	path := e.imagePath(id) + "/tags"
+	for _, body := range []string{`{"tags":{"obs:owner":"x"}}`, `{"tags":{"a b":"x"}}`} {
+		if rec := e.send("PUT", path, aliceTok, body); rec.Code != 400 {
+			t.Fatalf("%s: %d", body, rec.Code)
 		}
-		slices.Sort(s[1:])
-		return strings.Join(s, ",")
 	}
-	if got := scopes(e.listImages(aliceTok, org)); got != "observatory/standard,core/base,org/base" {
-		t.Fatalf("alice sees %s", got)
+	if rec := e.send("PUT", path, bobTok, `{"tags":{"env":"prod"}}`); rec.Code != 403 {
+		t.Fatalf("viewer tags: %d", rec.Code)
 	}
-	if got := scopes(e.listImages(bobTok, org)); got != "observatory/standard,me/base,org/base" {
-		t.Fatalf("bob sees %s", got)
+	rec := e.send("PUT", path, aliceTok, `{"tags":{"env":"prod"}}`)
+	var got struct {
+		Tags        map[string]string
+		VersionTags map[string]string
 	}
-	if rec := e.do("GET", imagePath(org, private), carolTok); rec.Code != 404 {
-		t.Fatalf("other member reads private image: %d", rec.Code)
-	}
-	if rec := e.do("GET", imagePath(org, private), bobTok); rec.Code != 200 {
-		t.Fatalf("owner reads private image: %d", rec.Code)
+	if decode(t, rec, &got); rec.Code != 200 || got.Tags["env"] != "prod" || len(got.Tags) != 1 || got.VersionTags == nil {
+		t.Fatalf("set: %d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -251,7 +282,7 @@ func TestRecipeUploadTarLimits(t *testing.T) {
 	if rec := e.putRecipe(tok, org, id, recipeTar(t, dockerfile, tarEntry{"./bin/tool", []byte{0xff, 0xfe}}), ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"revision":1`) {
 		t.Fatalf("valid: %d %s", rec.Code, rec.Body.String())
 	}
-	rec := e.do("GET", imagePath(org, id)+"/recipe", tok)
+	rec := e.do("GET", e.imagePath(id)+"/recipe", tok)
 	var got struct {
 		Revision int
 		Files    []struct {
@@ -265,7 +296,7 @@ func TestRecipeUploadTarLimits(t *testing.T) {
 		*got.Files[0].Content != "FROM scratch\n" || got.Files[1].Path != "bin/tool" || got.Files[1].Content != nil || got.Files[1].Size != 2 {
 		t.Fatalf("recipe: %s", rec.Body.String())
 	}
-	rec = e.do("GET", imagePath(org, id)+"/recipe/files/bin/tool", tok)
+	rec = e.do("GET", e.imagePath(id)+"/recipe/files/bin/tool", tok)
 	if rec.Code != 200 || rec.Body.String() != "\xff\xfe" || rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Content-Disposition") != "attachment" {
 		t.Fatalf("raw file: %d %q %v", rec.Code, rec.Body.String(), rec.Header())
 	}
@@ -277,7 +308,7 @@ func TestRecipeEditConflict(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	id := e.createImage(tok, org, `{"name":"base","scope":"org"}`)
 	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
-	path := imagePath(org, id) + "/recipe/edits"
+	path := e.imagePath(id) + "/recipe/edits"
 
 	if rec := e.send("POST", path, tok, `{"base":0,"put":[{"path":"Dockerfile","content":"`+b64("FROM scratch\n")+`"},{"path":"a.sh","mode":493,"content":"`+b64("echo")+`"}]}`); rec.Code != 200 {
 		t.Fatalf("first edit: %d %s", rec.Code, rec.Body.String())
@@ -297,54 +328,37 @@ func TestRecipeEditConflict(t *testing.T) {
 	}
 }
 
-func TestRefsScopeRule(t *testing.T) {
+func TestRefsInImageAccount(t *testing.T) {
 	e := newEnv(t)
 	alice, aliceTok := e.user("alice")
-	bob, bobTok := e.user("bob")
 	org := e.createOrg(aliceTok, "Acme")
-	e.addMember(org, bob, store.RoleMember)
 	team := e.createTeam(aliceTok, org, "core")
-	other := e.createTeam(aliceTok, org, "other")
-	e.makeTeamAdmin(aliceTok, org, team, bob)
-	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret","scope":"org"}`)
+	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret"}`)
 	e.legacyEnv(org, alice.ID, store.EnvScopeTeam, team, "TEAM_TOKEN")
-	e.createEnv(aliceTok, org, `{"name":"SHARED","value":"v","kind":"secret","scope":"org"}`)
-	e.legacyEnv(org, alice.ID, store.EnvScopeTeam, team, "SHARED")
-	e.legacyEnv(org, alice.ID, store.EnvScopeTeam, other, "OTHER_TOKEN")
-	orgImg := e.createImage(aliceTok, org, `{"name":"base","scope":"org"}`)
-	teamImg := e.createImage(bobTok, org, `{"name":"base","scope":"team","teamId":"`+team.String()+`"}`)
-	privImg := e.createImage(bobTok, org, `{"name":"base","scope":"user"}`)
+	orgImg := e.createImage(aliceTok, org, `{"name":"base"}`)
+	teamImg := e.createImage(aliceTok, org, `{"name":"base","teamId":"`+team.String()+`"}`)
 	ctx := recipeTar(t, dockerfile)
-	ref := func(name, scope string, teamID uuid.UUID) string {
-		s := `{"kind":"secret","scope":"` + scope + `","name":"` + name + `"`
-		if scope == "team" {
-			s += `,"teamId":"` + teamID.String() + `"`
-		}
-		return s + `}`
-	}
-
 	for _, c := range []struct {
-		tok  string
 		img  uuid.UUID
 		refs string
 		want int
 	}{
-		{aliceTok, orgImg, `[` + ref("TEAM_TOKEN", "team", team) + `]`, 422},
-		{aliceTok, orgImg, `[` + ref("MISSING", "org", team) + `]`, 422},
-		{aliceTok, orgImg, `[{"kind":"integration","scope":"org","name":"github"}]`, 422},
-		{aliceTok, orgImg, `[` + ref("ORG_TOKEN", "org", team) + `]`, 200},
-		{bobTok, teamImg, `[` + ref("OTHER_TOKEN", "team", other) + `]`, 422},
-		{bobTok, teamImg, `[` + ref("TEAM_TOKEN", "team", team) + `]`, 200},
-		// The org variable lives in the default account; a team image sees only its team's account.
-		{bobTok, teamImg, `[` + ref("ORG_TOKEN", "org", team) + `]`, 422},
-		{bobTok, teamImg, `[` + ref("SHARED", "team", team) + `,` + ref("SHARED", "org", team) + `]`, 422},
-		{bobTok, privImg, `[` + ref("OTHER_TOKEN", "team", other) + `]`, 403},
-		// A private image lives in the default account and no longer reaches the team's.
-		{bobTok, privImg, `[` + ref("TEAM_TOKEN", "team", team) + `]`, 422},
+		{orgImg, `[{"kind":"secret","name":"TEAM_TOKEN"}]`, 422},
+		{orgImg, `[{"kind":"secret","name":"MISSING"}]`, 422},
+		{orgImg, `[{"kind":"integration","name":"github"}]`, 422},
+		{orgImg, `[{"kind":"other","name":"ORG_TOKEN"}]`, 422},
+		{orgImg, `[{"kind":"secret","name":"ORG_TOKEN"},{"kind":"secret","name":"ORG_TOKEN"}]`, 200},
+		{teamImg, `[{"kind":"secret","name":"TEAM_TOKEN"}]`, 200},
+		{teamImg, `[{"kind":"secret","name":"ORG_TOKEN"}]`, 422},
 	} {
-		if rec := e.putRecipe(c.tok, org, c.img, ctx, c.refs); rec.Code != c.want {
+		if rec := e.putRecipe(aliceTok, org, c.img, ctx, c.refs); rec.Code != c.want {
 			t.Fatalf("%s: %d %s", c.refs, rec.Code, rec.Body.String())
 		}
+	}
+	var recipe struct{ Refs []recipeRefJSON }
+	decode(t, e.do("GET", e.imagePath(orgImg)+"/recipe", aliceTok), &recipe)
+	if len(recipe.Refs) != 1 || recipe.Refs[0] != (recipeRefJSON{"secret", "ORG_TOKEN"}) {
+		t.Fatalf("refs: %+v", recipe.Refs)
 	}
 }
 
@@ -360,85 +374,20 @@ func TestRefsRefuseGcloud(t *testing.T) {
 	}
 }
 
-func TestWidenVisibilityNeedsConfirm(t *testing.T) {
-	e := newEnv(t)
-	m := e.withManifests()
-	_, aliceTok := e.user("alice")
-	bob, bobTok := e.user("bob")
-	org := e.createOrg(aliceTok, "Acme")
-	e.addMember(org, bob, store.RoleMember)
-	team := e.createTeam(aliceTok, org, "core")
-	e.makeTeamAdmin(aliceTok, org, team, bob)
-	id := e.createImage(bobTok, org, `{"name":"tools","scope":"user"}`)
-	e.addVersion(id, 1, "latest")
-	e.addVersion(id, 2)
-
-	if rec := e.send("PATCH", imagePath(org, id), bobTok, `{"scope":"org"}`); rec.Code != 403 {
-		t.Fatalf("member widens to org: %d", rec.Code)
-	}
-	body := `{"scope":"team","teamId":"` + team.String() + `"`
-	rec := e.send("PATCH", imagePath(org, id), bobTok, body+`}`)
-	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "widening visibility deletes 2 versions") {
-		t.Fatalf("unconfirmed: %d %s", rec.Code, rec.Body.String())
-	}
-	var conflict struct{ Code string }
-	if decode(t, rec, &conflict); conflict.Code != "widen_deletes_versions" {
-		t.Fatalf("conflict code: %s", rec.Body.String())
-	}
-	if rec := e.send("PATCH", imagePath(org, id), bobTok, body+`,"confirmDeleteVersions":true}`); rec.Code != 200 {
-		t.Fatalf("confirmed: %d %s", rec.Code, rec.Body.String())
-	}
-	vs, err := e.store.ImageVersions(context.Background(), id)
-	if err != nil || len(vs) != 0 {
-		t.Fatalf("versions left: %v %v", vs, err)
-	}
-	if len(m.deleted) != 2 || !strings.HasPrefix(m.deleted[0], "i/"+id.String()+"@sha256:") {
-		t.Fatalf("manifests: %v", m.deleted)
-	}
-	e.addVersion(id, 3)
-	if rec := e.send("PATCH", imagePath(org, id), bobTok, `{"scope":"user"}`); rec.Code != 200 {
-		t.Fatalf("narrowing keeps versions without confirm: %d %s", rec.Code, rec.Body.String())
-	}
-	if vs, _ := e.store.ImageVersions(context.Background(), id); len(vs) != 1 {
-		t.Fatalf("narrowing deleted versions: %v", vs)
-	}
-}
-
-func TestWidenRefusedWithPrivateRefs(t *testing.T) {
-	e := newEnv(t)
-	_, aliceTok := e.user("alice")
-	bob, bobTok := e.user("bob")
-	org := e.createOrg(aliceTok, "Acme")
-	e.addMember(org, bob, store.RoleMember)
-	team := e.createTeam(aliceTok, org, "core")
-	e.makeTeamAdmin(aliceTok, org, team, bob)
-	e.legacyEnv(org, bob.ID, store.EnvScopeUser, bob.ID, "MY_TOKEN")
-	id := e.createImage(bobTok, org, `{"name":"tools","scope":"user"}`)
-	if rec := e.putRecipe(bobTok, org, id, recipeTar(t, dockerfile), `[{"kind":"secret","scope":"user","name":"MY_TOKEN"}]`); rec.Code != 200 {
-		t.Fatalf("recipe: %d %s", rec.Code, rec.Body.String())
-	}
-	rec := e.send("PATCH", imagePath(org, id), bobTok, `{"scope":"team","teamId":"`+team.String()+`","confirmDeleteVersions":true}`)
-	if rec.Code != 422 || !strings.Contains(rec.Body.String(), "MY_TOKEN") {
-		t.Fatalf("widen with private ref: %d %s", rec.Code, rec.Body.String())
-	}
-}
-
 func TestDeleteImageUsedByVMAndDefault(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	m := e.withManifests()
 	alice, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	base := e.createImage(tok, org, `{"name":"base","scope":"org"}`)
+	acc := e.orgAccount(org)
+	base := e.createImage(tok, org, `{"name":"base"}`)
 	d := e.addVersion(base, 1, "latest")
-	tools := e.createImage(tok, org, `{"name":"tools","scope":"org"}`)
+	tools := e.createImage(tok, org, `{"name":"tools"}`)
 	td := e.addVersion(tools, 2, "latest")
-	defaults := "/api/orgs/" + org.String() + "/image-defaults/"
-	if rec := e.send("PUT", defaults+"org", tok, `{"ref":"base"}`); rec.Code != 204 {
-		t.Fatalf("set org default: %d %s", rec.Code, rec.Body.String())
-	}
-	if rec := e.send("PUT", defaults+"user", tok, `{"ref":"org/tools@`+td+`"}`); rec.Code != 204 {
-		t.Fatalf("set user default: %d %s", rec.Code, rec.Body.String())
+	defaults := "/api/accounts/" + acc.String() + "/image-default"
+	if rec := e.send("PUT", defaults, tok, `{"ref":"default/tools@`+td+`"}`); rec.Code != 204 {
+		t.Fatalf("set default: %d %s", rec.Code, rec.Body.String())
 	}
 	type defaultsJSON struct {
 		Configured *struct {
@@ -447,18 +396,18 @@ func TestDeleteImageUsedByVMAndDefault(t *testing.T) {
 		}
 		Effective struct{ Ref, Source, Digest string }
 	}
-	get := func(level string) defaultsJSON {
+	get := func() defaultsJSON {
 		t.Helper()
-		rec := e.do("GET", defaults+level, tok)
+		rec := e.do("GET", defaults, tok)
 		if rec.Code != 200 {
-			t.Fatalf("get %s: %d %s", level, rec.Code, rec.Body.String())
+			t.Fatalf("get: %d %s", rec.Code, rec.Body.String())
 		}
 		var got defaultsJSON
 		decode(t, rec, &got)
 		return got
 	}
-	if got := get("user"); got.Configured == nil || got.Configured.Ref != "org/tools@"+td || got.Effective.Source != "user-default" {
-		t.Fatalf("user default: %+v", got)
+	if got := get(); got.Configured == nil || got.Configured.Ref != "default/tools@"+td || got.Effective.Source != "account-default" || got.Effective.Digest != td {
+		t.Fatalf("default: %+v", got)
 	}
 
 	node, ntok, err := e.store.CreateNode(ctx, store.Node{OrgID: org, Name: "n1", CreatedBy: alice.ID})
@@ -468,27 +417,30 @@ func TestDeleteImageUsedByVMAndDefault(t *testing.T) {
 	if _, _, err := e.store.EnrollNode(ctx, ntok); err != nil {
 		t.Fatal(err)
 	}
-	vm, err := e.store.CreateVM(ctx, store.VM{OrgID: org, NodeID: node.ID, UserID: &alice.ID, Name: "v", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: alice.ID})
+	vm, err := e.store.CreateVM(ctx, store.VM{OrgID: org, AccountID: acc, NodeID: node.ID, Name: "v", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: alice.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.exec("UPDATE vms SET image = $2 WHERE id = $1", vm.ID, "i/"+base.String()+"@"+d)
 
-	if rec := e.do("DELETE", imagePath(org, tools)+"/versions/"+td, tok); rec.Code != 204 {
+	if rec := e.do("DELETE", e.imagePath(tools)+"/versions/"+td, tok); rec.Code != 204 {
 		t.Fatalf("delete version: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := get("user"); got.Configured == nil || !got.Configured.Removed || got.Effective.Source != "org-default" || got.Effective.Digest != d {
-		t.Fatalf("user default after version delete: %+v", got)
+	if got := get(); got.Configured == nil || !got.Configured.Removed || got.Effective.Source != "platform" {
+		t.Fatalf("default after version delete: %+v", got)
 	}
-	if rec := e.do("DELETE", imagePath(org, base), tok); rec.Code != 204 {
+	if rec := e.send("PUT", defaults, tok, `{"ref":"base"}`); rec.Code != 204 {
+		t.Fatalf("set default: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.do("DELETE", e.imagePath(base), tok); rec.Code != 204 {
 		t.Fatalf("delete image: %d %s", rec.Code, rec.Body.String())
 	}
 	got, err := e.store.VM(ctx, org, vm.ID)
 	if err != nil || got.Image != "i/"+base.String()+"@"+d {
 		t.Fatalf("vm changed: %+v %v", got, err)
 	}
-	if got := get("org"); got.Configured != nil || got.Effective.Source != "platform" || got.Effective.Ref != "observatory/standard" {
-		t.Fatalf("org default after delete: %+v", got)
+	if got := get(); got.Configured != nil || got.Effective.Source != "platform" || got.Effective.Ref != "platform/standard" {
+		t.Fatalf("default after delete: %+v", got)
 	}
 	if len(m.deleted) != 2 || m.deleted[0] != "i/"+tools.String()+"@"+td || m.deleted[1] != "i/"+base.String()+"@"+d {
 		t.Fatalf("manifests: %v", m.deleted)
@@ -501,7 +453,7 @@ func TestPlatformImageReadOnly(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	e.listImages(tok, org)
 	l := e.listImages(tok, org)
-	if len(l) != 1 || !l[0].Platform || l[0].Ref != "observatory/standard" {
+	if len(l) != 1 || !l[0].Platform || l[0].Ref != "platform/standard" {
 		t.Fatalf("list: %+v", l)
 	}
 	var n int
@@ -509,10 +461,12 @@ func TestPlatformImageReadOnly(t *testing.T) {
 		t.Fatalf("platform rows: %d %v", n, err)
 	}
 	id := l[0].ID
-	if rec := e.do("GET", imagePath(org, id), tok); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"platform":true`) {
+	// The platform image is reached through the caller's account, whose built-in share covers it.
+	path := e.imagesPath(org) + "/" + id.String()
+	if rec := e.do("GET", path, tok); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"platform":true`) {
 		t.Fatalf("get: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.do("GET", imagePath(org, id)+"/recipe", tok); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"files":[]`) {
+	if rec := e.do("GET", path+"/recipe", tok); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"files":[]`) {
 		t.Fatalf("recipe: %d %s", rec.Code, rec.Body.String())
 	}
 	for _, c := range []struct{ method, path, body string }{
@@ -522,22 +476,25 @@ func TestPlatformImageReadOnly(t *testing.T) {
 		{"PUT", "/tags/v1", `{"digest":"` + digestN(1) + `"}`},
 		{"DELETE", "/tags/v1", ""},
 		{"DELETE", "/versions/" + digestN(1), ""},
+		{"PUT", "/tags", `{"tags":{}}`},
+		{"PUT", "/source", sourceBody},
+		{"POST", "/builds", ""},
 	} {
-		if rec := e.send(c.method, imagePath(org, id)+c.path, tok, c.body); rec.Code != 403 || !strings.Contains(rec.Body.String(), "read-only") {
+		if rec := e.send(c.method, path+c.path, tok, c.body); rec.Code != 403 || !strings.Contains(rec.Body.String(), "read-only") {
 			t.Fatalf("%s %s: %d %s", c.method, c.path, rec.Code, rec.Body.String())
 		}
 	}
 	if rec := e.putRecipe(tok, org, id, recipeTar(t, dockerfile), ""); rec.Code != 403 {
 		t.Fatalf("recipe put: %d", rec.Code)
 	}
-	defaults := "/api/orgs/" + org.String() + "/image-defaults/org"
-	if rec := e.send("PUT", defaults, tok, `{"ref":"observatory/standard:v1"}`); rec.Code != 422 {
+	defaults := "/api/accounts/" + e.orgAccount(org).String() + "/image-default"
+	if rec := e.send("PUT", defaults, tok, `{"ref":"platform/standard:v1"}`); rec.Code != 422 {
 		t.Fatalf("pinned platform default: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.send("PUT", defaults, tok, `{"ref":"observatory/standard"}`); rec.Code != 204 {
+	if rec := e.send("PUT", defaults, tok, `{"ref":"platform/standard"}`); rec.Code != 204 {
 		t.Fatalf("platform default: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.do("GET", defaults, tok); !strings.Contains(rec.Body.String(), `"configured":{"ref":"observatory/standard","removed":false}`) {
+	if rec := e.do("GET", defaults, tok); !strings.Contains(rec.Body.String(), `"configured":{"ref":"platform/standard","removed":false}`) {
 		t.Fatalf("get default: %s", rec.Body.String())
 	}
 }
@@ -550,7 +507,7 @@ func TestImageTagsAndVersions(t *testing.T) {
 	id := e.createImage(tok, org, `{"name":"base","scope":"org"}`)
 	d1 := e.addVersion(id, 1)
 	d2 := e.addVersion(id, 2, "latest")
-	tags := imagePath(org, id) + "/tags/"
+	tags := e.imagePath(id) + "/tags/"
 	if rec := e.send("PUT", tags+"stable", tok, `{"digest":"`+d1+`"}`); rec.Code != 204 {
 		t.Fatalf("set tag: %d %s", rec.Code, rec.Body.String())
 	}
@@ -571,10 +528,10 @@ func TestImageTagsAndVersions(t *testing.T) {
 		t.Fatalf("unknown digest: %d", rec.Code)
 	}
 	l := e.listImages(tok, org)
-	if len(l) != 2 || l[1].LatestDigest != d2 || l[1].SizeBytes != 2 || l[1].Tags["stable"] != d1 {
+	if len(l) != 2 || l[1].LatestDigest != d2 || l[1].SizeBytes != 2 || l[1].VersionTags["stable"] != d1 {
 		t.Fatalf("list: %+v", l)
 	}
-	rec := e.do("GET", imagePath(org, id)+"/versions", tok)
+	rec := e.do("GET", e.imagePath(id)+"/versions", tok)
 	var vs []struct {
 		Digest string
 		Tags   []string
@@ -596,84 +553,99 @@ func TestImageDefaultsIntegrity(t *testing.T) {
 	_, aliceTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(aliceTok, "Acme")
+	acc, core := e.orgAccount(org), e.newAccount(org, "core")
 	e.addMember(org, bob, store.RoleMember)
-	core := e.createTeam(aliceTok, org, "core")
-	other := e.createTeam(aliceTok, org, "other")
-	foreign := e.createTeam(aliceTok, e.createOrg(aliceTok, "Elsewhere"), "core")
-	e.addVersion(e.createImage(aliceTok, org, `{"name":"coreimg","scope":"team","teamId":"`+core.String()+`"}`), 1, "latest")
-	e.addVersion(e.createImage(aliceTok, org, `{"name":"base","scope":"org"}`), 2, "latest")
-	e.addVersion(e.createImage(bobTok, org, `{"name":"mine","scope":"user"}`), 3, "latest")
-	defaults := "/api/orgs/" + org.String() + "/image-defaults/"
-
+	e.bindAccount(acc, bob, "member")
+	e.addVersion(e.createImageIn(aliceTok, core, "coreimg"), 1, "latest")
+	e.addVersion(e.createImage(aliceTok, org, `{"name":"base"}`), 2, "latest")
+	defaults := func(a uuid.UUID) string { return "/api/accounts/" + a.String() + "/image-default" }
+	e.bindAccount(core, bob, "viewer")
 	for _, c := range []struct {
-		tok, level, ref string
-		want            int
+		tok  string
+		acc  uuid.UUID
+		ref  string
+		want int
 	}{
-		{bobTok, "org", "base", 403},
-		{aliceTok, "org", "core/coreimg", 422},
-		{aliceTok, "team/" + other.String(), "core/coreimg", 422},
-		{aliceTok, "team/" + foreign.String(), "base", 404},
-		{aliceTok, "team/" + core.String(), "core/coreimg", 204},
-		{bobTok, "user", "core/coreimg", 422},
-		{bobTok, "user", "nope", 422},
-		{bobTok, "user", "mine", 204},
-		{aliceTok, "org", "base", 204},
+		{bobTok, core, "coreimg", 403},
+		{bobTok, acc, "core/coreimg", 422},
+		{bobTok, acc, "coreimg", 422},
+		{bobTok, acc, "nope", 422},
+		{bobTok, acc, "platform/standard:v1", 422},
+		{bobTok, acc, "base", 204},
+		{aliceTok, core, "coreimg", 204},
 	} {
-		if rec := e.send("PUT", defaults+c.level, c.tok, `{"ref":"`+c.ref+`"}`); rec.Code != c.want {
-			t.Fatalf("%s %s: %d %s", c.level, c.ref, rec.Code, rec.Body.String())
+		if rec := e.send("PUT", defaults(c.acc), c.tok, `{"ref":"`+c.ref+`"}`); rec.Code != c.want {
+			t.Fatalf("%s %s: %d %s", c.acc, c.ref, rec.Code, rec.Body.String())
 		}
 	}
-	if rec := e.do("DELETE", defaults+"org", bobTok); rec.Code != 403 {
-		t.Fatalf("member clears org default: %d", rec.Code)
+	if rec := e.do("DELETE", defaults(core), bobTok); rec.Code != 403 {
+		t.Fatalf("viewer clears default: %d", rec.Code)
 	}
-	if rec := e.do("DELETE", defaults+"user", bobTok); rec.Code != 204 {
-		t.Fatalf("clear own default: %d", rec.Code)
+	if rec := e.do("GET", defaults(acc), bobTok); !strings.Contains(rec.Body.String(), `"source":"account-default"`) {
+		t.Fatalf("default: %s", rec.Body.String())
 	}
-	if rec := e.do("GET", defaults+"user", bobTok); !strings.Contains(rec.Body.String(), `"source":"org-default"`) {
+	if rec := e.do("DELETE", defaults(acc), bobTok); rec.Code != 204 {
+		t.Fatalf("clear default: %d", rec.Code)
+	}
+	if rec := e.do("GET", defaults(acc), bobTok); !strings.Contains(rec.Body.String(), `"source":"platform"`) {
 		t.Fatalf("fallback: %s", rec.Body.String())
+	}
+	if es := e.audit(store.ActionImageDefault); len(es) != 3 || es[0].Resource != "obs:images:"+acc.String()+":image/-" {
+		t.Fatalf("audit: %+v", es)
 	}
 }
 
-// A former private image is an account resource; its creator leaving keeps it and its manifests.
+// A former private image is an account resource; its creator leaving keeps it, its manifests and the account default.
 func TestRemoveMemberKeepsPrivateImages(t *testing.T) {
 	e := newEnv(t)
 	m := e.withManifests()
 	_, aliceTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(aliceTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
-	id := e.createImage(bobTok, org, `{"name":"tools","scope":"user"}`)
+	e.bindAccount(acc, bob, "member")
+	id := e.createImage(bobTok, org, `{"name":"tools"}`)
 	d := e.addVersion(id, 1, "latest")
-	if rec := e.send("PUT", "/api/orgs/"+org.String()+"/image-defaults/user", bobTok, `{"ref":"tools"}`); rec.Code != 204 {
+	if rec := e.send("PUT", "/api/accounts/"+acc.String()+"/image-default", bobTok, `{"ref":"tools"}`); rec.Code != 204 {
 		t.Fatalf("default: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := e.do("DELETE", "/api/orgs/"+org.String()+"/members/"+bob.ID.String(), aliceTok); rec.Code != 204 {
 		t.Fatalf("remove: %d %s", rec.Code, rec.Body.String())
 	}
-	if _, err := e.store.Image(context.Background(), org, id); err != nil {
+	if _, err := e.store.AccountImage(context.Background(), acc, id); err != nil {
 		t.Fatalf("image deleted with its creator: %v", err)
+	}
+	if _, err := e.store.ImageDefault(context.Background(), acc); err != nil {
+		t.Fatalf("default dropped with its setter: %v", err)
 	}
 	if len(m.deleted) != 0 {
 		t.Fatalf("manifests %v deleted, %s kept", m.deleted, d)
 	}
 }
 
+// Deleting a team keeps the images of its account; legacy team-owned rows still cascade with their manifests.
 func TestDeleteTeamDeletesImageManifests(t *testing.T) {
 	e := newEnv(t)
 	m := e.withManifests()
 	_, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
 	team := e.createTeam(aliceTok, org, "core")
-	id := e.createImage(aliceTok, org, `{"name":"tools","scope":"team","teamId":"`+team.String()+`"}`)
-	d := e.addVersion(id, 1, "latest")
-	e.addVersion(e.createImage(aliceTok, org, `{"name":"kept","scope":"org"}`), 2)
+	legacy := e.createImage(aliceTok, org, `{"name":"tools","teamId":"`+team.String()+`"}`)
+	e.exec("UPDATE images SET scope = 'team', team_id = $2 WHERE id = $1", legacy, team)
+	d := e.addVersion(legacy, 1, "latest")
+	kept := e.createImage(aliceTok, org, `{"name":"kept","teamId":"`+team.String()+`"}`)
+	e.addVersion(kept, 2)
 	if rec := e.do("DELETE", teamPath(org, team), aliceTok); rec.Code != 204 {
 		t.Fatalf("delete team: %d %s", rec.Code, rec.Body.String())
 	}
-	if _, err := e.store.Image(context.Background(), org, id); err != store.ErrNotFound {
-		t.Fatalf("team image kept: %v", err)
+	if _, err := e.store.ImageByID(context.Background(), legacy); err != store.ErrNotFound {
+		t.Fatalf("legacy team image kept: %v", err)
 	}
-	if len(m.deleted) != 1 || m.deleted[0] != "i/"+id.String()+"@"+d {
+	if _, err := e.store.ImageByID(context.Background(), kept); err != nil {
+		t.Fatalf("account image deleted: %v", err)
+	}
+	if len(m.deleted) != 1 || m.deleted[0] != "i/"+legacy.String()+"@"+d {
 		t.Fatalf("manifests: %v", m.deleted)
 	}
 }
@@ -687,11 +659,10 @@ func (e *env) imageByID(id uuid.UUID) store.Image {
 	return img
 }
 
-// editOnly binds a role to user that denies image:build.
-func (e *env) editOnly(tok string, org, user uuid.UUID) {
+// editOnly adds a role to user in org's default account that denies building images.
+func (e *env) editOnly(_ string, org, user uuid.UUID) {
 	e.t.Helper()
-	role := e.createRole(tok, org, `{"name":"edit only","rules":[{"effect":"deny","object":"org/images","action":"image:build"}]}`)
-	e.bind(tok, org, authz.UserSubject(user), role)
+	e.denyIn(e.orgAccount(org), user, "images:image:build")
 }
 
 const sourceBody = `{"github":{"repo":"o/r","ref":"main","path":"img"}}`
@@ -702,7 +673,7 @@ func TestImageSourceSetAndClear(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	id := e.createImage(tok, org, `{"name":"base","scope":"org"}`)
 
-	rec := e.send("PUT", imagePath(org, id)+"/source", tok, sourceBody)
+	rec := e.send("PUT", e.imagePath(id)+"/source", tok, sourceBody)
 	var got imageJSON
 	decode(t, rec, &got)
 	if rec.Code != 200 || got.Source == nil || *got.Source != (imageSourceJSON{Repo: "o/r", Ref: "main", Path: "img"}) {
@@ -715,7 +686,7 @@ func TestImageSourceSetAndClear(t *testing.T) {
 		t.Fatalf("audit: %+v", es)
 	}
 
-	rec = e.do("DELETE", imagePath(org, id)+"/source", tok)
+	rec = e.do("DELETE", e.imagePath(id)+"/source", tok)
 	got = imageJSON{}
 	if decode(t, rec, &got); rec.Code != 200 || got.Source != nil || !strings.Contains(rec.Body.String(), `"source":null`) {
 		t.Fatalf("clear: %d %s", rec.Code, rec.Body.String())
@@ -737,11 +708,11 @@ func TestImageSourceValidation(t *testing.T) {
 		`{"github":{"repo":"o/."}}`, `{"github":{"repo":"-o/r"}}`, `{"github":{"repo":"o//r"}}`, `{"github":{"repo":"o/r","path":"../x"}}`,
 		`{"github":{"repo":"o/r","path":"/abs"}}`, `{"github":{"repo":"o/r","ref":"a b"}}`, `{"github":{"repo":"o/r","ref":"a..b"}}`}
 	for _, body := range bad {
-		if rec := e.send("PUT", imagePath(org, id)+"/source", tok, body); rec.Code != 422 {
+		if rec := e.send("PUT", e.imagePath(id)+"/source", tok, body); rec.Code != 422 {
 			t.Errorf("%s: %d %s", body, rec.Code, rec.Body.String())
 		}
 	}
-	if rec := e.send("PUT", imagePath(org, id)+"/source", tok, `{"github":{"repo":"o/r"}}`); rec.Code != 200 {
+	if rec := e.send("PUT", e.imagePath(id)+"/source", tok, `{"github":{"repo":"o/r"}}`); rec.Code != 200 {
 		t.Fatalf("repo only: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -755,11 +726,11 @@ func TestImageSourceNeedsBuildRight(t *testing.T) {
 	e.editOnly(tok, org, bob.ID)
 	id := e.createImage(tok, org, `{"name":"base","scope":"org"}`)
 
-	if rec := e.send("PUT", imagePath(org, id)+"/source", bobTok, sourceBody); rec.Code != 403 {
+	if rec := e.send("PUT", e.imagePath(id)+"/source", bobTok, sourceBody); rec.Code != 403 {
 		t.Fatalf("put: %d", rec.Code)
 	}
-	e.send("PUT", imagePath(org, id)+"/source", tok, sourceBody)
-	if rec := e.do("DELETE", imagePath(org, id)+"/source", bobTok); rec.Code != 403 {
+	e.send("PUT", e.imagePath(id)+"/source", tok, sourceBody)
+	if rec := e.do("DELETE", e.imagePath(id)+"/source", bobTok); rec.Code != 403 {
 		t.Fatalf("delete: %d", rec.Code)
 	}
 }
@@ -778,7 +749,7 @@ func TestRecipeLockedBySource(t *testing.T) {
 	if _, err := e.store.AddRecipeRevision(context.Background(), store.RecipeRevision{ImageID: id, Files: files, Source: "github:o/r@" + strings.Repeat("a", 40) + ":img", CreatedBy: alice.ID}); err != nil {
 		t.Fatal(err)
 	}
-	e.send("PUT", imagePath(org, id)+"/source", tok, sourceBody)
+	e.send("PUT", e.imagePath(id)+"/source", tok, sourceBody)
 
 	locked := func(rec *httptest.ResponseRecorder, what string) {
 		t.Helper()
@@ -788,7 +759,7 @@ func TestRecipeLockedBySource(t *testing.T) {
 		}
 	}
 	locked(e.putRecipe(tok, org, id, recipeTar(t, dockerfile), ""), "put")
-	path := imagePath(org, id) + "/recipe/edits"
+	path := e.imagePath(id) + "/recipe/edits"
 	locked(e.send("POST", path, tok, `{"base":2,"put":[{"path":"x","content":"eA=="}]}`), "edit put")
 	locked(e.send("POST", path, tok, `{"base":2,"delete":["Dockerfile"]}`), "edit delete")
 
@@ -803,7 +774,7 @@ func TestRecipeLockedBySource(t *testing.T) {
 		t.Fatalf("image: %+v", i)
 	}
 	var recipe struct{ Source string }
-	if decode(t, e.do("GET", imagePath(org, id)+"/recipe", tok), &recipe); recipe.Source != rev.Source {
+	if decode(t, e.do("GET", e.imagePath(id)+"/recipe", tok), &recipe); recipe.Source != rev.Source {
 		t.Fatalf("recipe source: %q", recipe.Source)
 	}
 }
@@ -822,12 +793,12 @@ func TestRefsEditOnSourcedImageMakesEditorAutoBy(t *testing.T) {
 			t.Fatalf("recipe: %d", rec.Code)
 		}
 	}
-	e.send("PUT", imagePath(org, sourced)+"/source", tok, sourceBody)
+	e.send("PUT", e.imagePath(sourced)+"/source", tok, sourceBody)
 
-	if rec := e.send("POST", imagePath(org, sourced)+"/recipe/edits", bobTok, `{"base":1,"refs":[]}`); rec.Code != 403 {
+	if rec := e.send("POST", e.imagePath(sourced)+"/recipe/edits", bobTok, `{"base":1,"refs":[]}`); rec.Code != 403 {
 		t.Fatalf("sourced: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.send("POST", imagePath(org, plain)+"/recipe/edits", bobTok, `{"base":1,"refs":[]}`); rec.Code != 200 {
+	if rec := e.send("POST", e.imagePath(plain)+"/recipe/edits", bobTok, `{"base":1,"refs":[]}`); rec.Code != 200 {
 		t.Fatalf("plain: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -841,7 +812,7 @@ func TestEditAfterSourceRemovedDropsSource(t *testing.T) {
 	if _, err := e.store.AddRecipeRevision(context.Background(), store.RecipeRevision{ImageID: id, Files: files, Source: "github:o/r@" + strings.Repeat("a", 40) + ":img", CreatedBy: alice.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if rec := e.send("POST", imagePath(org, id)+"/recipe/edits", tok, `{"base":1,"put":[{"path":"x","content":"eA=="}]}`); rec.Code != 200 {
+	if rec := e.send("POST", e.imagePath(id)+"/recipe/edits", tok, `{"base":1,"put":[{"path":"x","content":"eA=="}]}`); rec.Code != 200 {
 		t.Fatalf("edit: %d %s", rec.Code, rec.Body.String())
 	}
 	if rev, err := e.store.RecipeRevision(context.Background(), id, 2); err != nil || rev.Source != "" {

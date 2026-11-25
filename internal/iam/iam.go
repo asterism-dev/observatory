@@ -90,8 +90,9 @@ func build(snap store.IAMSnapshot) *state {
 			add(b.UserID, b.AccountID, policy.BuiltinRole(b.Builtin))
 		}
 	}
+	shares := append(slices.Clone(snap.Shares), platformImages(snap.Accounts)...)
 	for user, r := range st.rights {
-		for _, sh := range snap.Shares {
+		for _, sh := range shares {
 			if slices.ContainsFunc(sh.Grantees, func(g uuid.UUID) bool { _, ok := r.Accounts[g]; return ok }) {
 				r.Shares = append(r.Shares, sh)
 			}
@@ -99,6 +100,23 @@ func build(snap store.IAMSnapshot) *state {
 		st.rights[user] = r
 	}
 	return st
+}
+
+// platformImages is the built-in share that lets every account use the platform's images.
+func platformImages(accounts []store.Account) []policy.Share {
+	sh := policy.Share{Rule: policy.Rule{Effect: policy.Allow, Actions: []string{"images:image:use", "images:image:read", "images:image:list"},
+		Resources: []string{"obs:images:${account}:image/*"}}}
+	for _, a := range accounts {
+		if a.Platform {
+			sh.Owner = a.ID
+		} else {
+			sh.Grantees = append(sh.Grantees, a.ID)
+		}
+	}
+	if sh.Owner == uuid.Nil {
+		return nil
+	}
+	return []policy.Share{sh}
 }
 
 func (st *state) flatten(id uuid.UUID, seen map[uuid.UUID]bool) []policy.Rule {
@@ -145,6 +163,16 @@ func (s *Service) AccountsOf(user uuid.UUID) []store.Account {
 		}
 	}
 	return out
+}
+
+// AccountByName finds the account of org with that name.
+func (s *Service) AccountByName(org uuid.UUID, name string) (store.Account, bool) {
+	for _, a := range s.cur.Load().snap.Accounts {
+		if !a.Platform && a.OrgID == org && a.Name == name {
+			return a, true
+		}
+	}
+	return store.Account{}, false
 }
 
 func (s *Service) Account(id uuid.UUID) (store.Account, bool) {

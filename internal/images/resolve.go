@@ -4,35 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
 const (
-	SourceExplicit    = "explicit"
-	SourceUserDefault = "user-default"
-	SourceTeamDefault = "team-default"
-	SourceOrgDefault  = "org-default"
-	SourcePlatform    = "platform"
+	SourceExplicit       = "explicit"
+	SourceAccountDefault = "account-default"
+	SourcePlatform       = "platform"
 
-	platformRef = "observatory/standard"
-	latestTag   = "latest"
+	// PlatformQualifier names the platform account in references; observatory/ is how references named it before accounts.
+	PlatformQualifier = "platform"
+	legacyQualifier   = "observatory"
+	latestTag         = "latest"
 )
 
-var (
-	ErrAmbiguous      = errors.New("image name is ambiguous")
-	ErrPlatformPinned = errors.New("platform image is not pinnable")
-)
-
-type Checker interface {
-	Allowed(sub string, org uuid.UUID, obj, act string) bool
-}
-
-type Owner struct{ UserID, TeamID *uuid.UUID }
+var ErrPlatformPinned = errors.New("platform image is not pinnable")
 
 type Resolved struct {
 	Image  *store.Image
@@ -41,33 +30,80 @@ type Resolved struct {
 	Source string
 }
 
+// Resolver finds the image a reference names for an account.
 type Resolver struct {
 	Store *store.Store
-	Authz Checker
+	// Account returns the account of org with that name.
+	Account func(org uuid.UUID, name string) (store.Account, bool)
+	// Use reports whether the caller, acting in the resolving account, may use img.
+	Use func(img store.Image) bool
 }
 
-func (r Resolver) Resolve(ctx context.Context, org, caller uuid.UUID, owner Owner, ref string) (Resolved, error) {
+// Resolve looks a bare name up in acc, then in the platform account; other accounts only when the reference names them.
+func (r Resolver) Resolve(ctx context.Context, acc store.Account, ref string) (Resolved, error) {
 	if ref == "" {
-		return r.cascade(ctx, org, owner)
-	}
-	if ref == platformRef {
-		return Resolved{Source: SourcePlatform}, nil
-	}
-	if strings.HasPrefix(ref, platformRef+":") || strings.HasPrefix(ref, platformRef+"@") {
-		return Resolved{}, ErrPlatformPinned
+		return r.accountDefault(ctx, acc)
 	}
 	p, err := ParseRef(ref)
 	if err != nil {
 		return Resolved{}, err
 	}
-	img, err := r.find(ctx, org, caller, owner, p)
+	img, err := r.find(ctx, acc, p)
 	if err != nil {
 		return Resolved{}, err
 	}
-	res := Resolved{Image: &img, Tag: p.Tag, Digest: p.Digest, Source: SourceExplicit}
-	if p.Digest != "" {
-		if _, err := r.Store.ImageVersion(ctx, img.ID, p.Digest); errors.Is(err, store.ErrNotFound) {
-			return Resolved{}, fmt.Errorf("digest %q: %w", p.Digest, store.ErrNotFound)
+	if img.Platform {
+		if p.Tag != "" || p.Digest != "" {
+			return Resolved{}, ErrPlatformPinned
+		}
+		return Resolved{Source: SourcePlatform}, nil
+	}
+	return r.pin(ctx, Resolved{Image: &img, Tag: p.Tag, Digest: p.Digest, Source: SourceExplicit})
+}
+
+func (r Resolver) find(ctx context.Context, acc store.Account, p Ref) (store.Image, error) {
+	var search []uuid.UUID
+	switch p.Qualifier {
+	case "":
+		search = append(search, acc.ID, uuid.Nil)
+	case PlatformQualifier, legacyQualifier:
+		search = append(search, uuid.Nil)
+	default:
+		if a, ok := r.Account(acc.OrgID, p.Qualifier); ok {
+			search = append(search, a.ID)
+		}
+	}
+	for _, id := range search {
+		if id == uuid.Nil {
+			platform, err := r.Store.PlatformImage(ctx)
+			if err != nil {
+				return store.Image{}, err
+			}
+			id = platform.AccountID
+		}
+		img, err := r.Store.ImageByName(ctx, id, p.Name)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		} else if err != nil {
+			return store.Image{}, err
+		}
+		// An image the caller may not use counts as missing, so names in other accounts do not leak.
+		if r.Use(img) {
+			return img, nil
+		}
+	}
+	name := p.Name
+	if p.Qualifier != "" {
+		name = p.Qualifier + "/" + name
+	}
+	return store.Image{}, fmt.Errorf("image %q: %w", name, store.ErrNotFound)
+}
+
+// pin checks the digest or resolves the tag (latest when none) to one.
+func (r Resolver) pin(ctx context.Context, res Resolved) (Resolved, error) {
+	if res.Digest != "" {
+		if _, err := r.Store.ImageVersion(ctx, res.Image.ID, res.Digest); errors.Is(err, store.ErrNotFound) {
+			return Resolved{}, fmt.Errorf("digest %q: %w", res.Digest, store.ErrNotFound)
 		} else if err != nil {
 			return Resolved{}, err
 		}
@@ -76,139 +112,31 @@ func (r Resolver) Resolve(ctx context.Context, org, caller uuid.UUID, owner Owne
 	if res.Tag == "" {
 		res.Tag = latestTag
 	}
-	if res.Digest, err = r.Store.ResolveImageTag(ctx, img.ID, res.Tag); errors.Is(err, store.ErrNotFound) {
+	var err error
+	if res.Digest, err = r.Store.ResolveImageTag(ctx, res.Image.ID, res.Tag); errors.Is(err, store.ErrNotFound) {
 		return Resolved{}, fmt.Errorf("tag %q: %w", res.Tag, store.ErrNotFound)
+	}
+	return res, err
+}
+
+// accountDefault skips the use check, as whoever set the default was allowed to; one whose version is gone falls back to the platform image.
+func (r Resolver) accountDefault(ctx context.Context, acc store.Account) (Resolved, error) {
+	d, err := r.Store.ImageDefault(ctx, acc.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return Resolved{Source: SourcePlatform}, nil
 	} else if err != nil {
 		return Resolved{}, err
 	}
-	return res, nil
-}
-
-func (r Resolver) find(ctx context.Context, org, caller uuid.UUID, owner Owner, p Ref) (store.Image, error) {
-	switch p.Qualifier {
-	case "me":
-		return r.lookup(ctx, org, caller, store.EnvScopeUser, &caller, p.Name)
-	case "org":
-		return r.lookup(ctx, org, caller, store.EnvScopeOrg, nil, p.Name)
-	case "":
-		return r.findBare(ctx, org, caller, owner, p.Name)
-	}
-	teams, err := r.Store.Teams(ctx, org)
-	if err != nil {
-		return store.Image{}, err
-	}
-	for _, t := range teams {
-		if t.Name == p.Qualifier {
-			return r.lookup(ctx, org, caller, store.EnvScopeTeam, &t.ID, p.Name)
-		}
-	}
-	return store.Image{}, fmt.Errorf("image %q: %w", p.Qualifier+"/"+p.Name, store.ErrNotFound)
-}
-
-func (r Resolver) findBare(ctx context.Context, org, caller uuid.UUID, owner Owner, name string) (store.Image, error) {
-	var found []store.Image
-	var forms []string
-	add := func(scope store.EnvScope, id *uuid.UUID, form string) error {
-		img, err := r.lookup(ctx, org, caller, scope, id, name)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		found, forms = append(found, img), append(forms, form+"/"+name)
-		return nil
-	}
-	if err := add(store.EnvScopeUser, &caller, "me"); err != nil {
-		return store.Image{}, err
-	}
-	if owner.TeamID != nil {
-		t, err := r.Store.Team(ctx, org, *owner.TeamID)
-		if err != nil {
-			return store.Image{}, err
-		}
-		if err := add(store.EnvScopeTeam, owner.TeamID, t.Name); err != nil {
-			return store.Image{}, err
-		}
-	}
-	if err := add(store.EnvScopeOrg, nil, "org"); err != nil {
-		return store.Image{}, err
-	}
-	switch len(found) {
-	case 0:
-		return store.Image{}, fmt.Errorf("image %q: %w", name, store.ErrNotFound)
-	case 1:
-		return found[0], nil
-	}
-	return store.Image{}, fmt.Errorf("%w: use one of %s", ErrAmbiguous, strings.Join(forms, ", "))
-}
-
-// An image the caller may not use is reported as not found so private names do not leak.
-func (r Resolver) lookup(ctx context.Context, org, caller uuid.UUID, scope store.EnvScope, id *uuid.UUID, name string) (store.Image, error) {
-	img, err := r.Store.ImageByName(ctx, org, scope, id, name)
-	if err != nil {
-		return store.Image{}, err
-	}
-	obj := authz.ObjImages
-	switch scope {
-	case store.EnvScopeTeam:
-		obj = authz.TeamImagesObject(*id)
-	case store.EnvScopeUser:
-		obj = authz.UserImagesObject(*id)
-	}
-	if !r.Authz.Allowed(authz.UserSubject(caller), org, obj, "image:use") {
-		return store.Image{}, store.ErrNotFound
-	}
-	return img, nil
-}
-
-// Defaults skip image:use because they are set by someone allowed to set them.
-func (r Resolver) cascade(ctx context.Context, org uuid.UUID, owner Owner) (Resolved, error) {
-	defaults, err := r.Store.ImageDefaults(ctx, org)
-	if err != nil {
-		return Resolved{}, err
-	}
-	steps := []struct {
-		scope  store.EnvScope
-		id     *uuid.UUID
-		source string
-	}{{store.EnvScopeUser, owner.UserID, SourceUserDefault}, {store.EnvScopeTeam, owner.TeamID, SourceTeamDefault}, {store.EnvScopeOrg, nil, SourceOrgDefault}}
-	for _, st := range steps {
-		if st.scope != store.EnvScopeOrg && st.id == nil {
-			continue
-		}
-		for _, d := range defaults {
-			if d.Scope != st.scope || !sameID(d.OwnerID, st.id) {
-				continue
-			}
-			res, err := r.resolveDefault(ctx, org, d, st.source)
-			if errors.Is(err, store.ErrNotFound) {
-				break
-			}
-			return res, err
-		}
-	}
-	return Resolved{Source: SourcePlatform}, nil
-}
-
-func (r Resolver) resolveDefault(ctx context.Context, org uuid.UUID, d store.ImageDefault, source string) (Resolved, error) {
-	img, err := r.Store.Image(ctx, org, d.ImageID)
+	img, err := r.Store.AnyImage(ctx, d.ImageID)
 	if err != nil {
 		return Resolved{}, err
 	}
 	if img.Platform {
-		return Resolved{Source: source}, nil
+		return Resolved{Source: SourceAccountDefault}, nil
 	}
-	res := Resolved{Image: &img, Tag: d.Tag, Digest: d.Digest, Source: source}
-	if d.Digest != "" {
-		_, err = r.Store.ImageVersion(ctx, img.ID, d.Digest)
-		return res, err
+	res, err := r.pin(ctx, Resolved{Image: &img, Tag: d.Tag, Digest: d.Digest, Source: SourceAccountDefault})
+	if errors.Is(err, store.ErrNotFound) {
+		return Resolved{Source: SourcePlatform}, nil
 	}
-	if res.Tag == "" {
-		res.Tag = latestTag
-	}
-	res.Digest, err = r.Store.ResolveImageTag(ctx, img.ID, res.Tag)
 	return res, err
 }
-
-func sameID(a, b *uuid.UUID) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }

@@ -41,7 +41,7 @@ func (e *env) registryHandlerGC(upstream string, builds BuildCredentials, gc *re
 	}
 	up, _ := url.Parse(upstream)
 	mux := http.NewServeMux()
-	RegistryEndpoints(mux, e.store, e.z, Registry{Upstream: up, PublicURL: &url.URL{Scheme: "https", Host: "hub.test"}, Issuer: iss, Builds: builds, GC: gc})
+	RegistryEndpoints(mux, e.store, e.api.iam, Registry{Upstream: up, PublicURL: &url.URL{Scheme: "https", Host: "hub.test"}, Issuer: iss, Builds: builds, GC: gc})
 	return mux
 }
 
@@ -110,30 +110,34 @@ func TestTokenScopes(t *testing.T) {
 	e := newEnv(t)
 	alice, aliceTok := e.user("alice")
 	bob, bobTok := e.user("bob")
-	_, carolTok := e.user("carol")
+	carol, carolTok := e.user("carol")
 	org := e.createOrg(aliceTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
+	e.addMember(org, carol, store.RoleMember)
+	e.bindAccount(e.orgAccount(org), bob, "member")
+	e.bindAccount(e.orgAccount(org), carol, "viewer")
 	other := e.createOrg(carolTok, "Other")
-	a := e.createImage(aliceTok, org, `{"name":"a","scope":"org"}`)
-	b := e.createImage(aliceTok, org, `{"name":"b","scope":"org"}`)
-	bobPriv := e.createImage(bobTok, org, `{"name":"mine","scope":"user"}`)
-	foreign := e.createImage(carolTok, other, `{"name":"f","scope":"org"}`)
+	a := e.createImage(aliceTok, org, `{"name":"a"}`)
+	b := e.createImage(aliceTok, org, `{"name":"b"}`)
+	bobs := e.createImage(bobTok, org, `{"name":"mine"}`)
+	foreign := e.createImage(carolTok, other, `{"name":"f"}`)
+	e.denyIn(e.orgAccount(org), bob.ID, "images:image:build")
 	platform, err := e.store.PlatformImage(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	builds := fakeBuilds{"build-a": {ID: uuid.New(), ImageID: a}}
 	h := e.registryHandler("http://registry.invalid", builds)
-	aliceCred, bobCred := e.registryCredential(e.cliSession(alice)), e.registryCredential(e.cliSession(bob))
+	aliceCred, bobCred, carolCred := e.registryCredential(e.cliSession(alice)), e.registryCredential(e.cliSession(bob)), e.registryCredential(e.cliSession(carol))
 
 	for _, c := range []struct {
 		name, user, secret, scope string
 		want                      []string
 	}{
 		{"admin pushes org image", "observatory", aliceCred, repoScope(a, "pull,push"), []string{"pull", "push"}},
-		{"member only pulls org image", "observatory", bobCred, repoScope(a, "pull,push"), []string{"pull"}},
-		{"owner pushes private image", "observatory", bobCred, repoScope(bobPriv, "pull,push"), []string{"pull", "push"}},
-		{"admin cannot pull member's private image", "observatory", aliceCred, repoScope(bobPriv, "pull"), nil},
+		{"member without build pushes with edit", "observatory", bobCred, repoScope(a, "pull,push"), []string{"pull", "push"}},
+		{"admin pulls a member's image", "observatory", aliceCred, repoScope(bobs, "pull,push"), []string{"pull", "push"}},
+		{"viewer cannot pull", "observatory", carolCred, repoScope(a, "pull"), nil},
 		{"org X credential for org Y repo", "observatory", aliceCred, repoScope(foreign, "pull"), nil},
 		{"builder of A pushes A", "observatory", "build-a", repoScope(a, "pull,push"), []string{"pull", "push"}},
 		{"builder of A asks push on B", "observatory", "build-a", repoScope(b, "pull,push"), nil},

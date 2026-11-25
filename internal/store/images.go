@@ -41,18 +41,19 @@ const (
 	buildLogCapMarker = "\n--- log limit reached, further output dropped ---\n"
 )
 
-// Image of the platform has a nil org in the database; OrgID is then the zero uuid.
+// Image of the platform has a nil org in the database; OrgID is then the zero uuid. Scope and OwnerID are the old model's, kept for team deletion until it goes.
 type Image struct {
-	ID, OrgID      uuid.UUID
-	Scope          EnvScope
-	OwnerID        *uuid.UUID
-	Name           string
-	Description    string
-	RecipeRevision *int
-	Platform       bool
-	PushError      string
-	CreatedBy      uuid.UUID
-	CreatedAt      time.Time
+	ID, OrgID, AccountID uuid.UUID
+	Tags                 map[string]string
+	Scope                EnvScope
+	OwnerID              *uuid.UUID
+	Name                 string
+	Description          string
+	RecipeRevision       *int
+	Platform             bool
+	PushError            string
+	CreatedBy            uuid.UUID
+	CreatedAt            time.Time
 
 	AutoSchedule     string // "", AutoDaily or AutoWeekly
 	AutoOnBaseChange bool
@@ -75,12 +76,10 @@ type RecipeFile struct {
 	Content []byte
 }
 
-// RecipeRef names a secret (by variable name) or an integration (by kind) the build may use.
+// RecipeRef names a secret (by variable name) or an integration (by kind) of the image's account the build may use.
 type RecipeRef struct {
-	Kind    string
-	Scope   EnvScope
-	OwnerID *uuid.UUID
-	Name    string
+	Kind string
+	Name string
 }
 
 type RecipeRevision struct {
@@ -132,18 +131,16 @@ type ImageBuild struct {
 }
 
 type ImageDefault struct {
-	OrgID       uuid.UUID
-	Scope       EnvScope
-	OwnerID     *uuid.UUID
-	ImageID     uuid.UUID
-	Tag, Digest string
+	OrgID, AccountID uuid.UUID
+	ImageID          uuid.UUID
+	Tag, Digest      string
 }
 
-const imageCols = "id, coalesce(org_id, '00000000-0000-0000-0000-000000000000'::uuid), scope, coalesce(team_id, user_id), name, description, recipe_revision, platform, push_error, coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, " +
+const imageCols = "id, coalesce(org_id, '00000000-0000-0000-0000-000000000000'::uuid), coalesce(account_id, '00000000-0000-0000-0000-000000000000'::uuid), tags, scope, coalesce(team_id, user_id), name, description, recipe_revision, platform, push_error, coalesce(created_by, '00000000-0000-0000-0000-000000000000'::uuid), created_at, " +
 	"auto_schedule, auto_on_base_change, auto_by, auto_revision, auto_approved_at, auto_error, auto_last_at, auto_checked_at, source_repo, source_ref, source_path"
 
 func scanImage(r pgx.Row) (v Image, err error) {
-	err = r.Scan(&v.ID, &v.OrgID, &v.Scope, &v.OwnerID, &v.Name, &v.Description, &v.RecipeRevision, &v.Platform, &v.PushError, &v.CreatedBy, &v.CreatedAt,
+	err = r.Scan(&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Scope, &v.OwnerID, &v.Name, &v.Description, &v.RecipeRevision, &v.Platform, &v.PushError, &v.CreatedBy, &v.CreatedAt,
 		&v.AutoSchedule, &v.AutoOnBaseChange, &v.AutoBy, &v.AutoRevision, &v.AutoApprovedAt, &v.AutoError, &v.AutoLastAt, &v.AutoCheckedAt, &v.Source.Repo, &v.Source.Ref, &v.Source.Path)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
@@ -151,20 +148,16 @@ func scanImage(r pgx.Row) (v Image, err error) {
 	return v, err
 }
 
-func imageOwner(v Image) EnvVar { return EnvVar{OrgID: v.OrgID, Scope: v.Scope, OwnerID: v.OwnerID} }
-
 func (s *Store) CreateImage(ctx context.Context, v Image) (Image, error) {
-	err := s.InTx(ctx, func(tx *Store) error {
-		if err := tx.lockEnvOwner(ctx, imageOwner(v)); err != nil {
-			return err
-		}
-		teamID, userID := envOwnerColumns(imageOwner(v))
-		var err error
-		v, err = scanImage(tx.q.QueryRow(ctx, `
-			INSERT INTO images (org_id, scope, team_id, user_id, name, description, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7)
-			RETURNING `+imageCols, v.OrgID, v.Scope, teamID, userID, v.Name, v.Description, v.CreatedBy))
-		return err
-	})
+	if v.AccountID == uuid.Nil {
+		return Image{}, ErrNoAccount
+	}
+	if v.Tags == nil {
+		v.Tags = map[string]string{}
+	}
+	v, err := scanImage(s.q.QueryRow(ctx, `
+		INSERT INTO images (org_id, account_id, tags, scope, name, description, created_by) VALUES ($1, $2, $3, 'org', $4, $5, $6)
+		RETURNING `+imageCols, v.OrgID, v.AccountID, v.Tags, v.Name, v.Description, v.CreatedBy))
 	if isUniqueViolation(err) {
 		return Image{}, ErrImageExists
 	}
@@ -176,14 +169,23 @@ func (s *Store) Image(ctx context.Context, org, id uuid.UUID) (Image, error) {
 	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE (org_id = $1 OR platform) AND id = $2", org, id))
 }
 
+func (s *Store) AccountImage(ctx context.Context, account, id uuid.UUID) (Image, error) {
+	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE account_id = $1 AND id = $2", account, id))
+}
+
+// AnyImage finds an image of any account, the platform's included.
+func (s *Store) AnyImage(ctx context.Context, id uuid.UUID) (Image, error) {
+	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE id = $1", id))
+}
+
 // ImageByID finds an org image without knowing its org, for registry repositories that only carry the id.
 func (s *Store) ImageByID(ctx context.Context, id uuid.UUID) (Image, error) {
 	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE id = $1 AND NOT platform", id))
 }
 
-// LockImage locks the org's image row for the rest of the transaction.
-func (s *Store) LockImage(ctx context.Context, org, id uuid.UUID) (Image, error) {
-	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE org_id = $1 AND id = $2 FOR UPDATE", org, id))
+// LockImage locks the account's image row for the rest of the transaction.
+func (s *Store) LockImage(ctx context.Context, account, id uuid.UUID) (Image, error) {
+	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE account_id = $1 AND id = $2 FOR UPDATE", account, id))
 }
 
 // PlatformImage returns the one global platform image, creating it on first use.
@@ -209,38 +211,39 @@ func (s *Store) PlatformImage(ctx context.Context) (Image, error) {
 	return img, err
 }
 
-func (s *Store) ImageByName(ctx context.Context, org uuid.UUID, scope EnvScope, owner *uuid.UUID, name string) (Image, error) {
-	teamID, userID := envOwnerColumns(EnvVar{Scope: scope, OwnerID: owner})
-	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+` FROM images WHERE org_id = $1 AND scope = $2
-		AND coalesce(team_id, user_id) IS NOT DISTINCT FROM coalesce($3::uuid, $4::uuid) AND name = $5`, org, scope, teamID, userID, name))
+func (s *Store) ImageByName(ctx context.Context, account uuid.UUID, name string) (Image, error) {
+	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE account_id = $1 AND name = $2", account, name))
 }
 
 func (s *Store) ListImages(ctx context.Context, org uuid.UUID) ([]Image, error) {
-	rows, err := s.q.Query(ctx, "SELECT "+imageCols+" FROM images WHERE org_id = $1 ORDER BY name, id", org)
+	return s.images(ctx, "org_id = $1", org)
+}
+
+func (s *Store) AccountImages(ctx context.Context, account uuid.UUID) ([]Image, error) {
+	return s.images(ctx, "account_id = $1", account)
+}
+
+func (s *Store) images(ctx context.Context, where string, id uuid.UUID) ([]Image, error) {
+	rows, err := s.q.Query(ctx, "SELECT "+imageCols+" FROM images WHERE "+where+" ORDER BY name, id", id)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Image, error) { return scanImage(r) })
 }
 
-// UpdateImage changes name, description and visibility; versions are the caller's business.
+// UpdateImage changes name and description.
 func (s *Store) UpdateImage(ctx context.Context, v Image) (Image, error) {
-	var out Image
-	err := s.InTx(ctx, func(tx *Store) error {
-		if err := tx.lockEnvOwner(ctx, imageOwner(v)); err != nil {
-			return err
-		}
-		teamID, userID := envOwnerColumns(imageOwner(v))
-		var err error
-		out, err = scanImage(tx.q.QueryRow(ctx, `
-			UPDATE images SET name = $3, description = $4, scope = $5, team_id = $6, user_id = $7 WHERE org_id = $1 AND id = $2
-			RETURNING `+imageCols, v.OrgID, v.ID, v.Name, v.Description, v.Scope, teamID, userID))
-		return err
-	})
+	out, err := scanImage(s.q.QueryRow(ctx, `UPDATE images SET name = $3, description = $4 WHERE account_id = $1 AND id = $2 RETURNING `+imageCols,
+		v.AccountID, v.ID, v.Name, v.Description))
 	if isUniqueViolation(err) {
 		return Image{}, ErrImageExists
 	}
 	return out, err
+}
+
+// SetImageTags replaces the tags of account's image id.
+func (s *Store) SetImageTags(ctx context.Context, account, id uuid.UUID, tags map[string]string) (Image, error) {
+	return scanImage(s.q.QueryRow(ctx, "UPDATE images SET tags = $3 WHERE account_id = $1 AND id = $2 RETURNING "+imageCols, account, id, tags))
 }
 
 // SetImageAuto changes the settings and clears the error; by becomes the user automatic builds run as, keeping an approval only if it was by's.
@@ -342,8 +345,8 @@ func (s *Store) SetImageAutoChecked(ctx context.Context, image uuid.UUID, at tim
 	return err
 }
 
-func (s *Store) DeleteImage(ctx context.Context, org, id uuid.UUID) error {
-	tag, err := s.q.Exec(ctx, "DELETE FROM images WHERE org_id = $1 AND id = $2", org, id)
+func (s *Store) DeleteImage(ctx context.Context, account, id uuid.UUID) error {
+	tag, err := s.q.Exec(ctx, "DELETE FROM images WHERE account_id = $1 AND id = $2", account, id)
 	if err != nil {
 		return err
 	}
@@ -779,46 +782,100 @@ func (s *Store) BuildLog(ctx context.Context, build uuid.UUID) ([]byte, error) {
 }
 
 func (s *Store) SetImageDefault(ctx context.Context, d ImageDefault) error {
-	return s.InTx(ctx, func(tx *Store) error {
-		if err := tx.lockEnvOwner(ctx, EnvVar{OrgID: d.OrgID, Scope: d.Scope, OwnerID: d.OwnerID}); err != nil {
-			return err
-		}
-		teamID, userID := envOwnerColumns(EnvVar{Scope: d.Scope, OwnerID: d.OwnerID})
-		_, err := tx.q.Exec(ctx, `
-			INSERT INTO image_defaults (org_id, scope, team_id, user_id, image_id, tag, digest) VALUES ($1, $2, $3, $4, $5, $6, $7)
-			ON CONFLICT (org_id, scope, (coalesce(team_id, user_id, '00000000-0000-0000-0000-000000000000'::uuid)))
-			DO UPDATE SET image_id = EXCLUDED.image_id, tag = EXCLUDED.tag, digest = EXCLUDED.digest`,
-			d.OrgID, d.Scope, teamID, userID, d.ImageID, d.Tag, d.Digest)
-		return err
-	})
-}
-
-func (s *Store) ClearImageDefault(ctx context.Context, org uuid.UUID, scope EnvScope, owner *uuid.UUID) error {
-	teamID, userID := envOwnerColumns(EnvVar{Scope: scope, OwnerID: owner})
-	_, err := s.q.Exec(ctx, `DELETE FROM image_defaults WHERE org_id = $1 AND scope = $2
-		AND coalesce(team_id, user_id) IS NOT DISTINCT FROM coalesce($3::uuid, $4::uuid)`, org, scope, teamID, userID)
+	_, err := s.q.Exec(ctx, `
+		INSERT INTO image_defaults (org_id, account_id, scope, image_id, tag, digest) VALUES ($1, $2, 'org', $3, $4, $5)
+		ON CONFLICT (account_id) DO UPDATE SET image_id = EXCLUDED.image_id, tag = EXCLUDED.tag, digest = EXCLUDED.digest`,
+		d.OrgID, d.AccountID, d.ImageID, d.Tag, d.Digest)
 	return err
 }
 
-func (s *Store) ImageDefaults(ctx context.Context, org uuid.UUID) ([]ImageDefault, error) {
-	rows, err := s.q.Query(ctx, "SELECT org_id, scope, coalesce(team_id, user_id), image_id, tag, digest FROM image_defaults WHERE org_id = $1 ORDER BY scope, image_id", org)
-	if err != nil {
+func (s *Store) ClearImageDefault(ctx context.Context, account uuid.UUID) error {
+	_, err := s.q.Exec(ctx, "DELETE FROM image_defaults WHERE account_id = $1", account)
+	return err
+}
+
+// ImageDefault returns the account's default, else ErrNotFound.
+func (s *Store) ImageDefault(ctx context.Context, account uuid.UUID) (d ImageDefault, err error) {
+	err = s.q.QueryRow(ctx, "SELECT org_id, account_id, image_id, tag, digest FROM image_defaults WHERE account_id = $1", account).
+		Scan(&d.OrgID, &d.AccountID, &d.ImageID, &d.Tag, &d.Digest)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return d, err
+}
+
+// ImageStorage is a stored image storage limit and its usage.
+type ImageStorage struct {
+	Scope   string
+	LimitGB int
+	Used    int64
+}
+
+// ImageStorageUse returns the image storage limits of the account's org and of the account with their usage, counting extra layers as if recorded.
+func (s *Store) ImageStorageUse(ctx context.Context, account uuid.UUID, extra ...ImageLayer) ([]ImageStorage, error) {
+	var org uuid.UUID
+	var orgLimit, accLimit *int
+	err := s.q.QueryRow(ctx, `
+		SELECT acc.org_id, (SELECT image_storage_gb FROM limits WHERE org_id = acc.org_id AND scope = 'org'),
+			-- Migrated team limits keep their team scope but name the account.
+			(SELECT image_storage_gb FROM limits WHERE org_id = acc.org_id AND account_id = acc.id ORDER BY scope LIKE 'account:%' DESC LIMIT 1)
+		FROM accounts acc WHERE acc.id = $1 AND NOT acc.platform`, account).Scan(&org, &orgLimit, &accLimit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	} else if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (d ImageDefault, err error) {
-		err = r.Scan(&d.OrgID, &d.Scope, &d.OwnerID, &d.ImageID, &d.Tag, &d.Digest)
-		return
-	})
+	var out []ImageStorage
+	for _, c := range []struct {
+		scope, col string
+		limit      *int
+		id         uuid.UUID
+	}{{ScopeOrg, "org_id", orgLimit, org}, {AccountScope(account), "account_id", accLimit, account}} {
+		if c.limit == nil {
+			continue
+		}
+		used, err := s.imageUsage(ctx, "i."+c.col+" = $1", c.id, extra)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ImageStorage{Scope: c.scope, LimitGB: *c.limit, Used: used})
+	}
+	return out, nil
 }
 
 // OrgImageUsage sums each layer digest once however many versions share it, counting extra layers as if recorded.
 func (s *Store) OrgImageUsage(ctx context.Context, org uuid.UUID, extra ...ImageLayer) (int64, error) {
+	return s.imageUsage(ctx, "i.org_id = $1", org, extra)
+}
+
+func (s *Store) imageUsage(ctx context.Context, where string, id uuid.UUID, extra []ImageLayer) (int64, error) {
 	digests, sizes := layerColumns(extra)
 	var n int64
 	err := s.q.QueryRow(ctx, `
 		SELECT coalesce(sum(size), 0)::bigint FROM (
 			SELECT DISTINCT ON (digest) size FROM (
-				SELECT l.digest, l.size FROM image_version_layers l JOIN images i ON i.id = l.image_id WHERE i.org_id = $1
-				UNION ALL SELECT * FROM unnest($2::text[], $3::bigint[])) a) d`, org, digests, sizes).Scan(&n)
+				SELECT l.digest, l.size FROM image_version_layers l JOIN images i ON i.id = l.image_id WHERE `+where+`
+				UNION ALL SELECT * FROM unnest($2::text[], $3::bigint[])) a) d`, id, digests, sizes).Scan(&n)
 	return n, err
+}
+
+// RecipeIntegration picks what a reference to kind gives a build of user among the image's integrations: the one user owns, else the oldest unowned one.
+func RecipeIntegration(igs []Integration, kind string, user uuid.UUID) (Integration, bool) {
+	var unowned *Integration
+	for i, g := range igs {
+		if string(g.Kind) != kind {
+			continue
+		}
+		owner, owned := g.Tags[OwnerTag]
+		if owned && owner == user.String() {
+			return g, true
+		}
+		if !owned && unowned == nil {
+			unowned = &igs[i]
+		}
+	}
+	if unowned == nil {
+		return Integration{}, false
+	}
+	return *unowned, true
 }

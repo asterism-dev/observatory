@@ -18,8 +18,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/builds"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/telemetry"
 )
@@ -61,7 +61,7 @@ func buildAudit(r *http.Request, action string, img store.Image, b store.ImageBu
 }
 
 func (h *api) startBuild(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:build")
+	_, img, ok := h.imageFromPath(w, r, "images:image:build")
 	if !ok {
 		return
 	}
@@ -87,16 +87,18 @@ func (h *api) startBuild(w http.ResponseWriter, r *http.Request) {
 	if !h.checkRefUse(w, r, img, refs) {
 		return
 	}
-	if over, err := overImageStorageLimit(ctx, h.store, img.OrgID); err != nil {
+	if over, err := overImageStorageLimit(ctx, h.store, img.AccountID); err != nil {
 		serverError(w, "image storage", err)
 		return
 	} else if over {
-		writeError(w, http.StatusConflict, "the org is over its image storage limit")
+		writeError(w, http.StatusConflict, errImageStorageFull)
 		return
 	}
 	p, _ := auth.PrincipalFrom(ctx)
-	sub := authz.UserSubject(p.User.ID)
-	rev, fetchLog, err := fetchSource(ctx, h.store, h.github, func(obj, act string) bool { return h.z.Enforcer().Allowed(sub, img.OrgID, obj, act) }, img, p.User.ID)
+	may := func(action string, id policy.ID, c policy.Context) bool {
+		return h.can(r, img.AccountID, action, id, c)
+	}
+	rev, fetchLog, err := fetchSource(ctx, h.store, h.github, may, img, p.User.ID)
 	var he httpError
 	if errors.As(err, &he) {
 		writeError(w, he.status, he.msg)
@@ -126,8 +128,8 @@ func (h *api) startBuild(w http.ResponseWriter, r *http.Request) {
 func (h *api) checkRefUse(w http.ResponseWriter, r *http.Request, img store.Image, refs []store.RecipeRef) bool {
 	denied := false
 	p, _ := auth.PrincipalFrom(r.Context())
-	msg, err := refsUsable(r.Context(), h.store, img, p.User.ID, refs, func(obj, act string) bool {
-		denied = !h.authorizeOrg(w, r, img.OrgID, obj, act)
+	msg, err := refsUsable(r.Context(), h.store, img, p.User.ID, refs, func(action string, id policy.ID, c policy.Context) bool {
+		denied = !h.authorize(w, r, img.AccountID, action, id, c)
 		return !denied
 	})
 	switch {
@@ -142,42 +144,28 @@ func (h *api) checkRefUse(w http.ResponseWriter, r *http.Request, img store.Imag
 	return false
 }
 
-// refsUsable returns why refs cannot be used in a build: a use right allowed denies or a reference that no longer exists.
-func refsUsable(ctx context.Context, s *store.Store, img store.Image, user uuid.UUID, refs []store.RecipeRef, allowed func(obj, act string) bool) (string, error) {
-	envs, err := s.ImageEnvVars(ctx, img.ID)
+// mayFunc checks action on a resource for a fixed user acting in the image's account.
+type mayFunc func(action string, id policy.ID, ctx policy.Context) bool
+
+// refsUsable returns why refs cannot be used in a build by user: a use right may denies or a reference that no longer exists.
+func refsUsable(ctx context.Context, s *store.Store, img store.Image, user uuid.UUID, refs []store.RecipeRef, may mayFunc) (string, error) {
+	targets, err := recipeTargets(ctx, s, img, user, refs)
 	if err != nil {
 		return "", err
 	}
-	igs, err := s.ImageIntegrations(ctx, img.ID, user)
-	if err != nil {
-		return "", err
-	}
-	for _, ref := range refs {
-		var found bool
-		if ref.Kind == "secret" {
-			if !allowed(envObject(ref.Scope, ref.OwnerID), "env:use") {
-				return "no right to use " + describeRef(ref), nil
-			}
-			for _, v := range envs {
-				found = found || v.Scope == ref.Scope && sameOwner(v.OwnerID, ref.OwnerID) && v.Name == ref.Name
-			}
-		} else {
-			if !allowed(integrationObject(ref.Scope, ref.OwnerID), "integration:use") {
-				return "no right to use " + describeRef(ref), nil
-			}
-			for _, v := range igs {
-				found = found || v.Scope == ref.Scope && sameOwner(v.OwnerID, ref.OwnerID) && string(v.Kind) == ref.Name
-			}
+	for _, t := range targets {
+		if !t.found {
+			return "the recipe references " + describeRef(t.ref) + ", which no longer exists", nil
 		}
-		if !found {
-			return "the recipe references " + describeRef(ref) + ", which no longer exists", nil
+		if !may(t.action, t.id, t.ctx) {
+			return "no right to use " + describeRef(t.ref), nil
 		}
 	}
 	return "", nil
 }
 
 func (h *api) listBuilds(w http.ResponseWriter, r *http.Request) {
-	img, ok := h.imageFromPath(w, r, "image:list")
+	_, img, ok := h.imageFromPath(w, r, "images:image:read")
 	if !ok {
 		return
 	}
@@ -193,8 +181,8 @@ func (h *api) listBuilds(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (h *api) buildFromPath(w http.ResponseWriter, r *http.Request, act string) (store.Image, store.ImageBuild, bool) {
-	img, ok := h.imageFromPath(w, r, act)
+func (h *api) buildFromPath(w http.ResponseWriter, r *http.Request, action string) (store.Image, store.ImageBuild, bool) {
+	_, img, ok := h.imageFromPath(w, r, action)
 	if !ok {
 		return img, store.ImageBuild{}, false
 	}
@@ -214,13 +202,13 @@ func (h *api) buildFromPath(w http.ResponseWriter, r *http.Request, act string) 
 }
 
 func (h *api) getBuild(w http.ResponseWriter, r *http.Request) {
-	if _, b, ok := h.buildFromPath(w, r, "image:list"); ok {
+	if _, b, ok := h.buildFromPath(w, r, "images:image:read"); ok {
 		writeJSON(w, http.StatusOK, toBuildJSON(b))
 	}
 }
 
 func (h *api) cancelBuild(w http.ResponseWriter, r *http.Request) {
-	img, b, ok := h.buildFromPath(w, r, "image:build")
+	img, b, ok := h.buildFromPath(w, r, "images:image:build")
 	if !ok {
 		return
 	}
@@ -244,7 +232,7 @@ func (h *api) cancelBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) buildLog(w http.ResponseWriter, r *http.Request) {
-	_, b, ok := h.buildFromPath(w, r, "image:list")
+	_, b, ok := h.buildFromPath(w, r, "images:image:read")
 	if !ok {
 		return
 	}
@@ -321,29 +309,27 @@ func (h *api) followBuildLog(w http.ResponseWriter, r *http.Request, id uuid.UUI
 	}
 }
 
+// listBuilderVMs shows the account's hidden builder VMs.
 func (h *api) listBuilderVMs(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
-	if !privileged(m.Role) {
-		h.auditDenied(r, m.Org.ID, authz.ObjVMs, "vm:builders")
-		writeError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	vms, err := h.store.BuilderVMs(r.Context(), m.Org.ID)
+	vms, err := h.store.BuilderVMs(r.Context(), acc.OrgID)
 	if err != nil {
 		serverError(w, "builder vms", err)
 		return
 	}
-	names, err := h.vmNames(r, m.Org.ID, uuid.Nil)
+	names, err := h.vmNames(r, acc.OrgID, acc.ID)
 	if err != nil {
 		serverError(w, "vm names", err)
 		return
 	}
 	out := []vmJSON{}
 	for _, v := range vms {
-		out = append(out, h.vmJSON(r, v, names))
+		if v.AccountID == acc.ID && h.can(r, acc.ID, "compute:vm:read", vmID(v), resourceContext(v.Tags, v.CreatedBy)) {
+			out = append(out, h.vmJSON(r, v, names))
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"vms": out})
 }

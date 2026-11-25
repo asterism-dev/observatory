@@ -46,7 +46,7 @@ func TestOwnerOnlyChangesOwnSubscription(t *testing.T) {
 	}
 }
 
-// Until images move to accounts, a recipe sees only its image's account, and never another user's subscription.
+// A recipe sees only its image's account, and never another user's subscription.
 func TestRecipeSeesOnlyImageAccount(t *testing.T) {
 	e := newEnv(t).withBuilds()
 	_, aliceTok := e.user("alice")
@@ -54,16 +54,17 @@ func TestRecipeSeesOnlyImageAccount(t *testing.T) {
 	org := e.createOrg(aliceTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
 	team := e.createTeam(aliceTok, org, "core")
-	e.makeTeamAdmin(aliceTok, org, team, bob)
 	e.connect(aliceTok, org, claudeSetupBody())
 	e.createEnv(aliceTok, org, `{"name":"A_SECRET","value":"alice-only","kind":"secret"}`)
 
-	teamImg := e.createImage(bobTok, org, `{"name":"t","scope":"team","teamId":"`+team.String()+`"}`)
-	if rec := e.putRecipe(bobTok, org, teamImg, recipeTar(t, dockerfile), `[{"kind":"secret","scope":"org","name":"A_SECRET"}]`); rec.Code != 422 {
+	e.bindAccount(e.orgAccount(org), bob, "member")
+	e.bindAccount(e.teamAccount(team), bob, "member")
+	teamImg := e.createImage(bobTok, org, `{"name":"t","teamId":"`+team.String()+`"}`)
+	if rec := e.putRecipe(bobTok, org, teamImg, recipeTar(t, dockerfile), `[{"kind":"secret","name":"A_SECRET"}]`); rec.Code != 422 {
 		t.Fatalf("secret of another account: %d %s", rec.Code, rec.Body)
 	}
-	userImg := e.createImage(bobTok, org, `{"name":"u","scope":"user"}`)
-	if rec := e.putRecipe(bobTok, org, userImg, recipeTar(t, dockerfile), `[{"kind":"integration","scope":"org","name":"claude"}]`); rec.Code != 422 {
+	userImg := e.createImage(bobTok, org, `{"name":"u"}`)
+	if rec := e.putRecipe(bobTok, org, userImg, recipeTar(t, dockerfile), `[{"kind":"integration","name":"claude"}]`); rec.Code != 422 {
 		t.Fatalf("alice's subscription: %d %s", rec.Code, rec.Body)
 	}
 
@@ -72,7 +73,7 @@ func TestRecipeSeesOnlyImageAccount(t *testing.T) {
 	}
 	b, _ := e.running(bobTok, org, userImg)
 	// A revision stored before this rule must still not hand alice's token to bob's build.
-	e.exec(`UPDATE recipe_revisions SET refs = '[{"Kind":"integration","Scope":"org","Name":"claude"}]' WHERE image_id = $1`, userImg)
+	e.exec(`UPDATE recipe_revisions SET refs = '[{"Kind":"integration","Name":"claude"}]' WHERE image_id = $1`, userImg)
 	ctx := context.Background()
 	v, err := e.store.VM(ctx, org, *b.VMID)
 	if err != nil {

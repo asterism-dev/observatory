@@ -650,7 +650,7 @@ func TestCreateVMWithImageRef(t *testing.T) {
 	}
 
 	got = e.createVM(tok, e.orgAccount(org), imageVMBody("b", node, "observatory/standard"))
-	if v = e.vmImage(org, got.ID); v.ImageRef != "observatory/standard" || v.ImageDigest != "" || v.ImageID != nil || got.ImageSource != "platform" {
+	if v = e.vmImage(org, got.ID); v.ImageRef != "platform/standard" || v.ImageDigest != "" || v.ImageID != nil || got.ImageSource != "platform" {
 		t.Fatalf("platform: %+v %+v", got, v)
 	}
 
@@ -661,67 +661,44 @@ func TestCreateVMWithImageRef(t *testing.T) {
 	}
 }
 
-func TestCreateVMUsesUserDefault(t *testing.T) {
+func TestCreateVMUsesAccountDefault(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	orgImg := e.createImage(tok, org, `{"name":"base","scope":"org"}`)
-	e.addVersion(orgImg, 1, "latest")
-	mine := e.createImage(tok, org, `{"name":"mine","scope":"user"}`)
-	d := e.addVersion(mine, 2, "latest")
-	defaults := "/api/orgs/" + org.String() + "/image-defaults/"
-	if rec := e.send("PUT", defaults+"org", tok, `{"ref":"base"}`); rec.Code != 204 {
-		t.Fatal(rec.Code, rec.Body.String())
-	}
-	if rec := e.send("PUT", defaults+"user", tok, `{"ref":"mine"}`); rec.Code != 204 {
+	e.addVersion(e.createImage(tok, org, `{"name":"other"}`), 1, "latest")
+	img := e.createImage(tok, org, `{"name":"base"}`)
+	d := e.addVersion(img, 2, "latest")
+	if rec := e.send("PUT", "/api/accounts/"+e.orgAccount(org).String()+"/image-default", tok, `{"ref":"base"}`); rec.Code != 204 {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
 	got := e.createVM(tok, e.orgAccount(org), vmBody("a", node))
 	v := e.vmImage(org, got.ID)
-	if got.ImageSource != "user-default" || v.ImageRef != "me/mine@"+d || v.ImageDigest != d || v.ImageID == nil || *v.ImageID != mine {
+	if got.ImageSource != "account-default" || v.ImageRef != "default/base@"+d || v.ImageDigest != d || v.ImageID == nil || *v.ImageID != img {
 		t.Fatalf("json %+v, stored %+v", got, v)
 	}
 }
 
-func TestCreateTeamVMUsesTeamDefault(t *testing.T) {
+func TestCreateTeamVMUsesItsAccountDefault(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
 	team := e.createTeam(tok, org, "core")
-	userImg := e.createImage(tok, org, `{"name":"mine","scope":"user"}`)
-	e.addVersion(userImg, 1, "latest")
-	teamImg := e.createImage(tok, org, `{"name":"shared","scope":"team","teamId":"`+team.String()+`"}`)
+	e.addVersion(e.createImage(tok, org, `{"name":"base"}`), 1, "latest")
+	teamImg := e.createImage(tok, org, `{"name":"shared","teamId":"`+team.String()+`"}`)
 	d := e.addVersion(teamImg, 2, "latest")
-	defaults := "/api/orgs/" + org.String() + "/image-defaults/"
-	if rec := e.send("PUT", defaults+"user", tok, `{"ref":"mine"}`); rec.Code != 204 {
+	if rec := e.send("PUT", "/api/accounts/"+e.orgAccount(org).String()+"/image-default", tok, `{"ref":"base"}`); rec.Code != 204 {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
-	if rec := e.send("PUT", defaults+"team/"+team.String(), tok, `{"ref":"core/shared"}`); rec.Code != 204 {
+	if rec := e.send("PUT", "/api/accounts/"+e.teamAccount(team).String()+"/image-default", tok, `{"ref":"shared"}`); rec.Code != 204 {
 		t.Fatal(rec.Code, rec.Body.String())
 	}
 	e.moveNode(node, e.teamAccount(team))
 	got := e.createVM(tok, e.teamAccount(team), vmBody("a", node))
 	v := e.vmImage(org, got.ID)
-	if got.ImageSource != "team-default" || v.ImageRef != "core/shared@"+d || v.ImageDigest != d || *v.ImageID != teamImg {
+	if got.ImageSource != "account-default" || v.ImageRef != "core/shared@"+d || v.ImageDigest != d || *v.ImageID != teamImg {
 		t.Fatalf("json %+v, stored %+v", got, v)
-	}
-}
-
-func TestCreateVMAmbiguousImage(t *testing.T) {
-	e := newEnv(t)
-	_, tok := e.user("alice")
-	org := e.createOrg(tok, "Acme")
-	node := e.enrolledNode(tok, org, "n1")
-	e.addVersion(e.createImage(tok, org, `{"name":"base","scope":"org"}`), 1, "latest")
-	e.addVersion(e.createImage(tok, org, `{"name":"base","scope":"user"}`), 2, "latest")
-	rec := e.send("POST", vmsPath(e.orgAccount(org)), tok, imageVMBody("a", node, "base"))
-	if rec.Code != 422 || !strings.Contains(rec.Body.String(), "me/base") || !strings.Contains(rec.Body.String(), "org/base") {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	if rec := e.send("POST", vmsPath(e.orgAccount(org)), tok, imageVMBody("a", node, "org/base")); rec.Code != 201 {
-		t.Fatalf("qualified: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -27,7 +27,7 @@ func (e *env) eventsHandler(m *fakeManifests) http.Handler {
 		e.t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	RegistryEndpoints(mux, e.store, e.z, Registry{PublicURL: &url.URL{Scheme: "https", Host: "hub.test"}, Issuer: iss, Manifests: m, Tags: e.api.tags, EventsSecret: eventsSecret})
+	RegistryEndpoints(mux, e.store, e.api.iam, Registry{PublicURL: &url.URL{Scheme: "https", Host: "hub.test"}, Issuer: iss, Manifests: m, Tags: e.api.tags, EventsSecret: eventsSecret})
 	return mux
 }
 
@@ -263,7 +263,7 @@ func TestPushEventDeletedImage(t *testing.T) {
 	_, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
 	img := e.createImage(aliceTok, org, `{"name":"a","scope":"org"}`)
-	if err := e.store.DeleteImage(context.Background(), org, img); err != nil {
+	if err := e.store.DeleteImage(context.Background(), e.orgAccount(org), img); err != nil {
 		t.Fatal(err)
 	}
 	repo := "i/" + img.String()
