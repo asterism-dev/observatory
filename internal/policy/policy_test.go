@@ -149,16 +149,20 @@ func TestDecideOwnerTaggedIntegration(t *testing.T) {
 		return Rights{UserID: uid, Accounts: map[uuid.UUID][]Rule{accA: {allow([]string{"*"}, mine)}}}
 	}
 	res := NewID("integrations", accA, "integration", "i1")
-	check := func(uid, action, tag, want string) {
+	check := func(uid, action string, tag []string, want string) {
 		t.Helper()
-		q := Request{Acting: accA, Action: action, Resource: res, Context: Context{"obs:ResourceTag/obs:owner": []string{tag}}}
+		q := Request{Acting: accA, Action: action, Resource: res, Context: Context{"obs:ResourceTag/obs:owner": tag}}
 		if d := Decide(admin(uid), q); d.Reason != want {
-			t.Errorf("%q %s tag=%q = %+v, want %s", uid, action, tag, d, want)
+			t.Errorf("%q %s tag=%v = %+v, want %s", uid, action, tag, d, want)
 		}
 	}
-	check("bob", "integrations:integration:use", "alice", "owner-only")
-	check("alice", "integrations:integration:use", "alice", "allow")
-	check("bob", "integrations:integration:read", "alice", "allow")
-	check("", "integrations:integration:use", "", "owner-only")
-	check("bob", "integrations:integration:use", "", "owner-only")
+	check("bob", "integrations:integration:use", []string{"alice"}, "owner-only")
+	check("alice", "integrations:integration:use", []string{"alice"}, "allow")
+	check("bob", "integrations:integration:read", []string{"alice"}, "allow")
+	check("", "integrations:integration:use", []string{""}, "owner-only")
+	check("bob", "integrations:integration:use", []string{""}, "owner-only")
+	for _, uid := range []string{"alice", "bob"} {
+		check(uid, "integrations:integration:use", []string{"alice", "bob"}, "owner-only")
+		check(uid, "integrations:integration:use", []string{}, "owner-only")
+	}
 }

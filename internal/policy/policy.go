@@ -107,7 +107,7 @@ func Decide(r Rights, q Request) Decision {
 		return Decision{Reason: "invalid-resource"}
 	}
 	if owners, tagged := q.Context["obs:ResourceTag/obs:owner"]; tagged && q.Action == "integrations:integration:use" &&
-		strings.HasPrefix(q.Resource.Path, "integration/") && (r.UserID == "" || !slices.Contains(owners, r.UserID)) {
+		strings.HasPrefix(q.Resource.Path, "integration/") && (r.UserID == "" || len(owners) != 1 || owners[0] != r.UserID) {
 		return Decision{Reason: "owner-only"}
 	}
 	a, b := q.Acting, q.Resource.Account
