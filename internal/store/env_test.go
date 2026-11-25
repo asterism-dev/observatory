@@ -44,9 +44,18 @@ func mustCreateOrg(t *testing.T, s *store.Store, name string, owner uuid.UUID) s
 	return org
 }
 
+func inDefault(t *testing.T, s *store.Store, v store.EnvVar) store.EnvVar {
+	t.Helper()
+	if v.AccountID == uuid.Nil {
+		v.AccountID = defaultAccount(t, s, v.OrgID)
+	}
+	return v
+}
+
+// mustCreateEnv creates v, in its org's default account when it names none.
 func mustCreateEnv(t *testing.T, s *store.Store, v store.EnvVar, value string) store.EnvVar {
 	t.Helper()
-	got, err := s.CreateEnvVar(context.Background(), v, value)
+	got, err := s.CreateEnvVar(context.Background(), inDefault(t, s, v), value)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +103,7 @@ func TestEnvVarRoundTrip(t *testing.T) {
 	}
 	cases[1].Tags = map[string]string{"team": "infra"}
 	for _, c := range cases {
-		v, err := s.CreateEnvVar(ctx, c, "val-"+c.Name)
+		v, err := s.CreateEnvVar(ctx, inDefault(t, s, c), "val-"+c.Name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -114,9 +123,6 @@ func TestEnvVarRoundTrip(t *testing.T) {
 	list, err := s.EnvVars(ctx, def)
 	if err != nil || len(list) != 2 || list[0].Name != "A" || list[1].Name != "B" || list[1].Tags["team"] != "infra" {
 		t.Fatalf("list: %+v %v", list, err)
-	}
-	if all, err := s.OrgEnvVars(ctx, org.ID); err != nil || len(all) != 4 {
-		t.Fatalf("org list: %+v %v", all, err)
 	}
 	if _, err := s.EnvVar(ctx, teamAcc, list[0].ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("other account: %v", err)
@@ -144,7 +150,7 @@ func TestEnvVarDuplicate(t *testing.T) {
 	if _, err := s.CreateEnvVar(ctx, envVar(org, uid, store.EnvSecret, teamAcc, "X"), "2"); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate: %v", err)
 	}
-	if _, err := s.CreateEnvVar(ctx, envVar(org, uid, store.EnvPlain, uuid.Nil, "X"), "3"); err != nil {
+	if _, err := s.CreateEnvVar(ctx, inDefault(t, s, envVar(org, uid, store.EnvPlain, uuid.Nil, "X")), "3"); err != nil {
 		t.Fatalf("other account: %v", err)
 	}
 }
@@ -172,7 +178,7 @@ func TestEnvVarRowSwap(t *testing.T) {
 func TestEnvVarWrongMasterKey(t *testing.T) {
 	ctx := context.Background()
 	s, u, org, _ := newEnvStore(t)
-	v, err := s.CreateEnvVar(ctx, envVar(org, u.User.ID, store.EnvSecret, uuid.Nil, "A"), "a")
+	v, err := s.CreateEnvVar(ctx, inDefault(t, s, envVar(org, u.User.ID, store.EnvSecret, uuid.Nil, "A")), "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +304,7 @@ func TestOrgKeyNotPlain(t *testing.T) {
 	u := login(t, s, "key")
 	org := mustCreateOrg(t, s, "K", u.User.ID)
 	for _, n := range []string{"A", "B"} {
-		if _, err := s.CreateEnvVar(ctx, envVar(org, u.User.ID, store.EnvSecret, uuid.Nil, n), "x"); err != nil {
+		if _, err := s.CreateEnvVar(ctx, inDefault(t, s, envVar(org, u.User.ID, store.EnvSecret, uuid.Nil, n)), "x"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -417,7 +423,7 @@ func TestEnvHostsOnlySecret(t *testing.T) {
 	org := mustCreateOrg(t, s, "E", u.User.ID)
 	bad := envVar(org, u.User.ID, store.EnvPlain, uuid.Nil, "P")
 	bad.Hosts = []string{"a.test"}
-	if _, err := s.CreateEnvVar(ctx, bad, "0123456789abcdef"); !errors.Is(err, store.ErrHostsNeedSecret) {
+	if _, err := s.CreateEnvVar(ctx, inDefault(t, s, bad), "0123456789abcdef"); !errors.Is(err, store.ErrHostsNeedSecret) {
 		t.Fatalf("got %v", err)
 	}
 	mustCreateEnv(t, s, envVar(org, u.User.ID, store.EnvPlain, uuid.Nil, "Q"), "x")
@@ -430,7 +436,7 @@ func TestEnvHostsValueTooShort(t *testing.T) {
 	ctx := context.Background()
 	s, u, org, _ := newEnvStore(t)
 	uid := u.User.ID
-	if _, err := s.CreateEnvVar(ctx, boundVar(org, uid, uuid.Nil, "A", "a.test"), "12345678901"); !errors.Is(err, store.ErrValueTooShort) {
+	if _, err := s.CreateEnvVar(ctx, inDefault(t, s, boundVar(org, uid, uuid.Nil, "A", "a.test")), "12345678901"); !errors.Is(err, store.ErrValueTooShort) {
 		t.Fatalf("got %v", err)
 	}
 	old := mustCreateEnv(t, s, envVar(org, uid, store.EnvSecret, uuid.Nil, "B"), "12345678")
@@ -534,7 +540,7 @@ func TestEnvHostsNormalized(t *testing.T) {
 	if got := mustEnvVar(t, s, v); !slices.Equal(got.Hosts, []string{"a.test", "b.test"}) {
 		t.Fatalf("hosts %v", got.Hosts)
 	}
-	if _, err := s.CreateEnvVar(ctx, boundVar(org, u.User.ID, uuid.Nil, "B", "*.test"), "0123456789abcdef"); !errors.Is(err, egress.ErrInvalidHost) {
+	if _, err := s.CreateEnvVar(ctx, inDefault(t, s, boundVar(org, u.User.ID, uuid.Nil, "B", "*.test")), "0123456789abcdef"); !errors.Is(err, egress.ErrInvalidHost) {
 		t.Fatalf("got %v", err)
 	}
 }

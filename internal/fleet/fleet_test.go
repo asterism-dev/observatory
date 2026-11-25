@@ -137,7 +137,7 @@ func (e *env) sshKey(user uuid.UUID) string {
 
 func (e *env) envVar(name, value string) store.EnvVar {
 	e.t.Helper()
-	v, err := e.s.CreateEnvVar(context.Background(), store.EnvVar{OrgID: e.org.ID, Kind: store.EnvSecret, Scope: store.EnvScopeOrg, Name: name, CreatedBy: e.owner, UpdatedBy: e.owner}, value)
+	v, err := e.s.CreateEnvVar(context.Background(), store.EnvVar{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Kind: store.EnvSecret, Name: name, CreatedBy: e.owner, UpdatedBy: e.owner}, value)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -430,7 +430,7 @@ func TestDesiredRetriedAfterBuildFailure(t *testing.T) {
 	node := e.connect(cred)
 	first := node.desired()
 	// Sealed under another master key, the variable makes building the list fail until it is deleted.
-	bad, err := e.s.WithMasterKey(seal.Key{2}).CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, Kind: store.EnvSecret, Scope: store.EnvScopeOrg, Name: "BAD", CreatedBy: e.owner, UpdatedBy: e.owner}, "x")
+	bad, err := e.s.WithMasterKey(seal.Key{2}).CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Kind: store.EnvSecret, Name: "BAD", CreatedBy: e.owner, UpdatedBy: e.owner}, "x")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -556,7 +556,7 @@ func TestBootEnvOfVMAccountOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, Kind: store.EnvSecret, Name: "DEFAULT", CreatedBy: e.owner, UpdatedBy: e.owner}, "default-only"); err != nil {
+	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: e.defaultAccount(e.org.ID), Kind: store.EnvSecret, Name: "DEFAULT", CreatedBy: e.owner, UpdatedBy: e.owner}, "default-only"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: e.teamAccount(team.ID), Kind: store.EnvSecret, Name: "TEAM", CreatedBy: e.owner, UpdatedBy: e.owner}, "shared"); err != nil {
@@ -1237,7 +1237,7 @@ func TestDisconnectFailsSnapshotWaitingForCopies(t *testing.T) {
 func (e *env) privateVar(org, user uuid.UUID, name, value string, hosts ...string) store.EnvVar {
 	e.t.Helper()
 	ctx := context.Background()
-	v, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: org, Kind: store.EnvSecret, Scope: store.EnvScopeUser, OwnerID: &user, Name: name, Hosts: hosts, CreatedBy: e.owner, UpdatedBy: e.owner}, value)
+	v, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: org, AccountID: e.defaultAccount(org), Kind: store.EnvSecret, Name: name, Hosts: hosts, CreatedBy: e.owner, UpdatedBy: e.owner}, value)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -1489,6 +1489,9 @@ func (e *env) integration(kind integrations.Kind, source integrations.Source, mo
 
 func (e *env) integrationIn(acc uuid.UUID, kind integrations.Kind, source integrations.Source, mode integrations.Mode, sec store.IntegrationSecret) store.Integration {
 	e.t.Helper()
+	if acc == uuid.Nil {
+		acc = e.defaultAccount(e.org.ID)
+	}
 	tags := map[string]string{}
 	if kind == integrations.Claude || kind == integrations.GCloud {
 		tags[store.OwnerTag] = e.owner.String()
@@ -1498,6 +1501,15 @@ func (e *env) integrationIn(acc uuid.UUID, kind integrations.Kind, source integr
 		e.t.Fatal(err)
 	}
 	return v
+}
+
+func (e *env) defaultAccount(org uuid.UUID) uuid.UUID {
+	e.t.Helper()
+	var acc uuid.UUID
+	if err := e.pool.QueryRow(context.Background(), "SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'", org).Scan(&acc); err != nil {
+		e.t.Fatal(err)
+	}
+	return acc
 }
 
 func (e *env) teamAccount(team uuid.UUID) uuid.UUID {

@@ -125,7 +125,8 @@ func (h *api) startBuild(w http.ResponseWriter, r *http.Request) {
 // checkRefUse requires the caller's use right on every reference and that each still exists.
 func (h *api) checkRefUse(w http.ResponseWriter, r *http.Request, img store.Image, refs []store.RecipeRef) bool {
 	denied := false
-	msg, err := refsUsable(r.Context(), h.store, img.OrgID, refs, func(obj, act string) bool {
+	p, _ := auth.PrincipalFrom(r.Context())
+	msg, err := refsUsable(r.Context(), h.store, img, p.User.ID, refs, func(obj, act string) bool {
 		denied = !h.authorizeOrg(w, r, img.OrgID, obj, act)
 		return !denied
 	})
@@ -142,12 +143,12 @@ func (h *api) checkRefUse(w http.ResponseWriter, r *http.Request, img store.Imag
 }
 
 // refsUsable returns why refs cannot be used in a build: a use right allowed denies or a reference that no longer exists.
-func refsUsable(ctx context.Context, s *store.Store, org uuid.UUID, refs []store.RecipeRef, allowed func(obj, act string) bool) (string, error) {
-	envs, err := s.OrgEnvVars(ctx, org)
+func refsUsable(ctx context.Context, s *store.Store, img store.Image, user uuid.UUID, refs []store.RecipeRef, allowed func(obj, act string) bool) (string, error) {
+	envs, err := s.ImageEnvVars(ctx, img.ID)
 	if err != nil {
 		return "", err
 	}
-	igs, err := s.OrgIntegrations(ctx, org)
+	igs, err := s.ImageIntegrations(ctx, img.ID, user)
 	if err != nil {
 		return "", err
 	}

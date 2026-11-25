@@ -844,7 +844,7 @@ func TestBuildUsesNarrowestGitHubIntegration(t *testing.T) {
 	}
 	e.connect(tok, org, `{"kind":"github","source":"pat","token":"ghp_org000000000000000"}`)
 	// An old-model private integration, which image sources still prefer until images move to accounts.
-	priv, err := e.store.CreateIntegration(context.Background(), store.Integration{OrgID: org, Kind: integrations.GitHub, Source: integrations.SourcePAT, CreatedBy: alice.ID},
+	priv, err := e.store.CreateIntegration(context.Background(), store.Integration{OrgID: org, AccountID: e.orgAccount(org), Kind: integrations.GitHub, Source: integrations.SourcePAT, CreatedBy: alice.ID},
 		store.IntegrationSecret{Token: "ghp_private0000000000"})
 	if err != nil {
 		t.Fatal(err)

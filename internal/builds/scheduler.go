@@ -299,11 +299,11 @@ func (s *Scheduler) BootEnv(ctx context.Context, v store.VM) (map[string]string,
 	if err != nil {
 		return nil, nil, err
 	}
-	envs, err := s.store.OrgEnvVars(ctx, v.OrgID)
+	envs, err := s.store.ImageEnvVars(ctx, b.ImageID)
 	if err != nil {
 		return nil, nil, err
 	}
-	igs, err := s.store.OrgIntegrations(ctx, v.OrgID)
+	igs, err := s.store.ImageIntegrations(ctx, b.ImageID, b.StartedBy)
 	if err != nil {
 		return nil, nil, err
 	}

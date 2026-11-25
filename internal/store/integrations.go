@@ -123,16 +123,16 @@ func sealIntegration(key seal.Key, org, id uuid.UUID, sec IntegrationSecret) (no
 const OwnerTag = "obs:owner"
 
 func (s *Store) Integrations(ctx context.Context, account uuid.UUID) ([]Integration, error) {
-	return s.integrations(ctx, "i.account_id", account)
+	return s.integrations(ctx, "i.account_id = $1", account)
 }
 
-// OrgIntegrations lists all of org's integrations, for image recipes that still name them by old-model scope.
-func (s *Store) OrgIntegrations(ctx context.Context, org uuid.UUID) ([]Integration, error) {
-	return s.integrations(ctx, "i.org_id", org)
+// ImageIntegrations lists the integrations of image's account that are not owned by anyone but user, which its recipe may still name by old-model scope.
+func (s *Store) ImageIntegrations(ctx context.Context, image, user uuid.UUID) ([]Integration, error) {
+	return s.integrations(ctx, "i.account_id = (SELECT account_id FROM images WHERE id = $1) AND coalesce(i.tags->>'obs:owner', $2::text) = $2::text", image, user)
 }
 
-func (s *Store) integrations(ctx context.Context, col string, id uuid.UUID) ([]Integration, error) {
-	rows, err := s.q.Query(ctx, "SELECT "+integrationCols+integrationFrom+"WHERE "+col+" = $1 ORDER BY i.kind, i.created_at, i.id", id)
+func (s *Store) integrations(ctx context.Context, where string, args ...any) ([]Integration, error) {
+	rows, err := s.q.Query(ctx, "SELECT "+integrationCols+integrationFrom+"WHERE "+where+" ORDER BY i.kind, i.created_at, i.id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -196,10 +196,7 @@ func (s *Store) CreateIntegration(ctx context.Context, v Integration, sec Integr
 	}
 	err = s.InTx(ctx, func(tx *Store) error {
 		if v.AccountID == uuid.Nil {
-			var err error
-			if v.AccountID, err = tx.ownerAccount(ctx, v.OrgID, nil); err != nil {
-				return err
-			}
+			return ErrNoAccount
 		}
 		key, err := tx.orgKey(ctx, v.OrgID)
 		if err != nil {

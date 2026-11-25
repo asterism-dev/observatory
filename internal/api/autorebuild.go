@@ -269,7 +269,7 @@ func (a *AutoRebuilds) mayBuild(ctx context.Context, img store.Image, rev store.
 	if !a.z.Allowed(sub, img.OrgID, imageObject(img.Scope, img.OwnerID), "image:build") {
 		return "no right to build the image", nil
 	}
-	return refsUsable(ctx, a.store, img.OrgID, rev.Refs, func(obj, act string) bool { return a.z.Allowed(sub, img.OrgID, obj, act) })
+	return refsUsable(ctx, a.store, img, user, rev.Refs, func(obj, act string) bool { return a.z.Allowed(sub, img.OrgID, obj, act) })
 }
 
 func (a *AutoRebuilds) userName(ctx context.Context, id uuid.UUID) string {

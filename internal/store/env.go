@@ -16,6 +16,7 @@ import (
 )
 
 var (
+	ErrNoAccount         = errors.New("no account given")
 	ErrNoMasterKey       = errors.New("no master key configured")
 	ErrMasterKeyMismatch = errors.New("org keys are wrapped by a different master key than OBSERVATORY_SECRETS_KEY")
 	ErrHostsNeedSecret   = errors.New("only secrets can be bound to hosts")
@@ -169,16 +170,16 @@ func (s *Store) lockEnvOwner(ctx context.Context, v EnvVar) error {
 }
 
 func (s *Store) EnvVars(ctx context.Context, account uuid.UUID) ([]EnvVar, error) {
-	return s.envVars(ctx, "account_id", account)
+	return s.envVars(ctx, "account_id = $1", account)
 }
 
-// OrgEnvVars lists all of org's variables, for image recipes that still name them by old-model scope.
-func (s *Store) OrgEnvVars(ctx context.Context, org uuid.UUID) ([]EnvVar, error) {
-	return s.envVars(ctx, "org_id", org)
+// ImageEnvVars lists the variables of image's account, which its recipe may still name by old-model scope.
+func (s *Store) ImageEnvVars(ctx context.Context, image uuid.UUID) ([]EnvVar, error) {
+	return s.envVars(ctx, "account_id = (SELECT account_id FROM images WHERE id = $1)", image)
 }
 
 func (s *Store) envVars(ctx context.Context, col string, id uuid.UUID) ([]EnvVar, error) {
-	rows, err := s.q.Query(ctx, "SELECT "+envCols+" FROM env_vars WHERE "+col+" = $1 ORDER BY name, id", id)
+	rows, err := s.q.Query(ctx, "SELECT "+envCols+" FROM env_vars WHERE "+col+" ORDER BY name, id", id)
 	if err != nil {
 		return nil, err
 	}
@@ -216,10 +217,7 @@ func (s *Store) CreateEnvVar(ctx context.Context, v EnvVar, value string) (EnvVa
 	}
 	err := s.InTx(ctx, func(tx *Store) error {
 		if v.AccountID == uuid.Nil {
-			var err error
-			if v.AccountID, err = tx.ownerAccount(ctx, v.OrgID, nil); err != nil {
-				return err
-			}
+			return ErrNoAccount
 		}
 		key, err := tx.orgKey(ctx, v.OrgID)
 		if err != nil {
