@@ -139,8 +139,8 @@ and `GET /api/orgs/{org}/actions` list them.
 - `compute:vm:metrics` and `compute:node:metrics`: usage, processes and logs on the VM and node pages, dashboards and
   Grafana tokens ([telemetry.md](telemetry.md)).
 - `secrets:env:read` lists variables and secrets with their bound hosts and shows plain values; no action reads a secret
-  value back. `secrets:env:set` creates, changes and binds hosts. `secrets:env:use` is needed to reference a secret in
-  a recipe.
+  value back. `secrets:env:set` creates, changes and binds hosts. `secrets:env:use` lets the VMs you create receive
+  a variable and lets you reference a secret in a recipe.
 - `integrations:integration:set` connects, replaces, signs in again and changes the mode; `integrations:integration:use`
   decides whether a VM gets the integration (checked for its creator) and whether a recipe may reference it.
 - `images:image:use` uses an image for VMs, defaults, base images and pulls; `images:image:build` builds and pushes;
@@ -229,10 +229,15 @@ A VM is not a caller. What it receives at boot is decided with the rights of the
 acting in the VM's account:
 
 - **SSH keys** of every org member who holds `compute:vm:connect` on it.
-- **Variables and secrets:** every variable of the VM's account ([egress.md](egress.md)).
-- **Integrations:** per kind, one integration of the VM's account that its creator may `integrations:integration:use`:
-  the creator's own subscription if there is one, else the oldest one without an owner. Integrations of other accounts
-  never reach a VM, even through a share.
+- **Variables and secrets:** every variable of the org the creator may `secrets:env:use`: those of the VM's own account,
+  and those of other accounts that share `secrets:env:use` with it ([egress.md](egress.md)). On a name clash the VM's
+  own account wins, then other accounts by account name.
+- **Integrations:** per kind, one integration the creator may `integrations:integration:use`, from the VM's own account
+  or shared with it. The VM's own account wins, then the creator's own subscription over one without an owner, then
+  other accounts by account name, then the oldest.
+- A VM without a known creator keeps its own account's variables unchecked, gets nothing from other accounts and no
+  integrations, since nobody's rights allow them.
+- Rights are re-evaluated on every push to the node, so a removed binding or share takes the items away.
 
 ## Devices
 
@@ -293,9 +298,8 @@ database once, on its first start:
 - Everything owned by users or by the org moved to the org's `default` account; every member who is not an owner or
   admin got `member` there. Each team account got a share from `default` with `compute:node:use`,
   `compute:network:use`, `images:image:use`, `secrets:env:use` and `integrations:integration:use` on its resources.
-  Team VMs keep their nodes, networks and images this way, but **no longer receive the org-wide variables and
-  integrations**: a VM only gets those of its own account ([What a VM receives](#what-a-vm-receives)). Copy what team
-  VMs need into the team account.
+  So team VMs keep running where they ran, with the org-wide variables and integrations they had
+  ([What a VM receives](#what-a-vm-receives)).
 - Custom roles were rewritten to identifier patterns; rules that have no counterpart were dropped and are listed in the
   report. A custom role bound to a user or a team became a binding of that user, or of each team member, in every
   account of the org.

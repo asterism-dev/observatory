@@ -99,10 +99,10 @@ An integration belongs to an account. Everyone whose role allows it sees the acc
 
 - An account has at most one integration per kind, plus one per kind for each person's subscription (below). A second
   one answers `409`; to replace an integration, disconnect it first.
-- A VM gets, per kind, one integration of its own account that its creator may `integrations:integration:use`: the
-  creator's own subscription if there is one, else the oldest integration without an owner. Integrations of other
-  accounts never reach a VM, even through a share.
-- There is no per-VM selection: a VM gets every integration its creator is entitled to in its account.
+- A VM gets, per kind, one integration its creator may `integrations:integration:use`, from its own account or from
+  another account of the org that shares `integrations:integration:use` with it. The VM's own account wins, then the
+  creator's own subscription over one without an owner, then other accounts by account name, then the oldest.
+- There is no per-VM selection: a VM gets every integration its creator is entitled to.
 
 ### Subscriptions
 
