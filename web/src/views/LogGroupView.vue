@@ -50,23 +50,23 @@ watchEffect(() => {
 
 watch(
   [() => account.value?.id, kind, id],
-  async ([orgId, k, i]) => {
+  async ([accountId, k, i]) => {
     group.value = null
     streams.value = []
     error.value = ''
-    if (!orgId || !can('logs:read')) return
+    if (!accountId || !can('telemetry:logs:read')) return
     try {
       const [list, ss] = await Promise.all([
-        api<LogGroupList>(`/api/orgs/${orgId}/logs/groups?kind=${k}`),
-        api<LogStream[]>(`/api/orgs/${orgId}/logs/groups/${k}/${i}/streams`),
+        api<LogGroupList>(`/api/accounts/${accountId}/logs/groups?kind=${k}`),
+        api<LogStream[]>(`/api/accounts/${accountId}/logs/groups/${k}/${i}/streams`),
       ])
-      if (orgId !== account.value?.id || k !== kind.value || i !== id.value) return
+      if (accountId !== account.value?.id || k !== kind.value || i !== id.value) return
       group.value = list.groups.find((g) => g.id === i) ?? null
       retention.value = list.retentionSeconds
       streams.value = ss
       if (!group.value) error.value = t('logs.groupGone')
     } catch (e) {
-      if (orgId === account.value?.id && k === kind.value && i === id.value) error.value = e instanceof Error ? e.message : String(e)
+      if (accountId === account.value?.id && k === kind.value && i === id.value) error.value = e instanceof Error ? e.message : String(e)
     }
   },
   { immediate: true },
@@ -79,7 +79,7 @@ watch(
       <Tag>{{ t(`logs.kind.${group.kind}`) }}</Tag>
       <Tag v-if="group.deleted" tone="warning">{{ t('logs.deleted') }}</Tag>
     </template>
-    <EmptyState v-if="!can('logs:read')" :label="t('nav.logs')" :title="t('logs.forbidden')" :text="t('logs.forbiddenText')" />
+    <EmptyState v-if="!can('telemetry:logs:read')" :label="t('nav.logs')" :title="t('logs.forbidden')" :text="t('logs.forbiddenText')" />
     <template v-else>
       <p v-if="error" role="alert">{{ error }}</p>
       <template v-if="group">

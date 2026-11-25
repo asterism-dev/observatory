@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { chartUnits, copyPanel, dashboardScopes, legendLabels, limiter, metricMatch, newPanel, panelError, panelKey, stepFor, toSeries, wordAt, type Panel } from './dashboards.ts'
+import { chartUnits, copyPanel, legendLabels, limiter, metricMatch, newPanel, panelError, panelKey, stepFor, toSeries, wordAt, type Panel } from './dashboards.ts'
 import { formatValue } from './telemetry.ts'
 
 test('formatValue covers the panel units', () => {
@@ -69,12 +69,6 @@ test('panelError mirrors the API validation', () => {
 test('toSeries names series and keeps the time axis', () => {
   const s = toSeries({ t: [1, 2], series: [{ labels: { observatory_vm_name: 'vm01' }, values: [1, null] }] }, { title: '', query: 'up' })
   assert.deepEqual(s, [{ name: 'vm01', values: [1, null] }])
-})
-
-test('dashboardScopes offers private only to the creator and org only with rights', () => {
-  const teams = [{ id: 't1', name: 'core' }]
-  assert.deepEqual(dashboardScopes(teams, false, true), [{ scope: 'user' }, { scope: 'team', teamId: 't1', teamName: 'core' }])
-  assert.deepEqual(dashboardScopes([], true, false), [{ scope: 'org' }])
 })
 
 test('limiter runs at most max calls at once and all of them', async () => {

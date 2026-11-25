@@ -23,7 +23,7 @@ import TakeSnapshotDialog from '@/components/TakeSnapshotDialog.vue'
 import { gb, keepsMemory, type VmInfo } from '@/composables/nodes'
 import { ResourceList, ResourceRow, Section, Tag } from '@/ui'
 
-const props = defineProps<{ orgId: string; vm: VmInfo }>()
+const props = defineProps<{ accountId: string; vm: VmInfo }>()
 const emit = defineEmits<{ changed: [] }>()
 
 const { t, d } = useI18n()
@@ -36,7 +36,7 @@ const restoreMemory = ref(false)
 const forking = ref<Snapshot | null>(null)
 const deleting = ref<Snapshot | null>(null)
 
-const base = () => `/api/orgs/${props.orgId}/vms/${props.vm.id}/snapshots`
+const base = () => `/api/accounts/${props.accountId}/vms/${props.vm.id}/snapshots`
 const tones = { creating: 'warning', ready: 'success', error: 'danger' } as const
 const size = (bytes: number) => (bytes ? `${gb(bytes / 1024 / 1024)} GB` : '–')
 const restartNeeded = computed(() => props.vm.power !== 'stopped')
@@ -132,8 +132,8 @@ watch(
       </ResourceRow>
     </ResourceList>
   </Section>
-  <TakeSnapshotDialog v-model:open="takeOpen" :org-id="orgId" :vm="vm" @taken="load" />
-  <ForkVMDialog :open="!!forking" :org-id="orgId" :vm-id="vm.id" :snapshot="forking" @update:open="(o) => !o && (forking = null)" />
+  <TakeSnapshotDialog v-model:open="takeOpen" :account-id="accountId" :vm="vm" @taken="load" />
+  <ForkVMDialog :open="!!forking" :account-id="accountId" :vm-id="vm.id" :snapshot="forking" @update:open="(o) => !o && (forking = null)" />
   <Dialog
     :open="!!restoring"
     :title="t('snapshots.restoreTitle', { name: restoring?.name })"

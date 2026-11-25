@@ -5,7 +5,7 @@ import { useI18n } from 'vue-i18n'
 
 import { api } from '@/api'
 
-const props = defineProps<{ open: boolean; orgId: string; diskId: string; diskName: string; currentGB: number; attached: boolean }>()
+const props = defineProps<{ open: boolean; accountId: string; diskId: string; diskName: string; currentGB: number; attached: boolean }>()
 const emit = defineEmits<{ 'update:open': [boolean]; grown: [] }>()
 
 const { t } = useI18n()
@@ -30,7 +30,7 @@ async function grow() {
   busy.value = true
   error.value = ''
   try {
-    await api(`/api/orgs/${props.orgId}/disks/${props.diskId}/grow`, {
+    await api(`/api/accounts/${props.accountId}/disks/${props.diskId}/grow`, {
       method: 'POST',
       body: JSON.stringify({ sizeGB: sizeGB.value, restartAllowed: restartAllowed.value }),
     })

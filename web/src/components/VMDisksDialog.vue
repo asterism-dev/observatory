@@ -5,12 +5,11 @@ import { useI18n } from 'vue-i18n'
 
 import { api } from '@/api'
 import { keepsMemory, type VmInfo } from '@/composables/nodes'
-import { useMe } from '@/composables/useMe'
+import { useAccount } from '@/composables/useAccount'
 
 interface Disk {
   id: string
   name: string
-  owner: { kind: 'user' | 'team'; id: string }
   state: string
   canUse: boolean
   attachment?: { vm: { id: string } }
@@ -21,11 +20,11 @@ const mountPattern = /^(\/[A-Za-z0-9._-]+)+$/
 const reservedTrees = ['/bin', '/boot', '/dev', '/etc', '/lib', '/proc', '/run', '/sbin', '/sys', '/usr', '/var/lib/cloud', '/home/dev/.ssh']
 const reservedPaths = ['/home', '/home/dev', '/root', '/var', '/var/lib']
 
-const props = defineProps<{ open: boolean; orgId: string; vm: VmInfo }>()
+const props = defineProps<{ open: boolean; accountId: string; vm: VmInfo }>()
 const emit = defineEmits<{ 'update:open': [boolean]; saved: [] }>()
 
 const { t } = useI18n()
-const { me } = useMe()
+const { can } = useAccount()
 const disks = ref<Disk[]>([])
 const rows = ref<{ diskId: string; mountPath: string }[]>([])
 const toAdd = ref('')
@@ -51,7 +50,7 @@ watch(
 
 async function loadDisks() {
   try {
-    disks.value = (await api<{ disks: Disk[] }>(`/api/orgs/${props.orgId}/disks`)).disks
+    disks.value = (await api<{ disks: Disk[] }>(`/api/accounts/${props.accountId}/disks`)).disks
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   }
@@ -62,8 +61,6 @@ const name = (id: string) => disks.value.find((d) => d.id === id)?.name ?? props
 const addable = computed(() =>
   disks.value.filter(
     (d) =>
-      d.owner.kind === props.vm.owner.kind &&
-      d.owner.id === props.vm.owner.id &&
       d.canUse &&
       d.state === 'ready' &&
       !d.attachment &&
@@ -94,8 +91,7 @@ function pathError(r: { mountPath: string }) {
   return ''
 }
 
-// A new disk gets the VM's owner; for another user's VM it would be the caller's and could not be attached.
-const canCreate = computed(() => props.vm.owner.kind === 'team' || props.vm.owner.id === me.value?.user.id)
+const canCreate = computed(() => can('compute:disk:create'))
 const newNameInvalid = computed(() => !/^[a-z]([a-z0-9-]{0,29}[a-z0-9])?$/.test(newName.value))
 const newSizeInvalid = computed(() => newSizeGB.value === null || !Number.isInteger(newSizeGB.value) || newSizeGB.value < 1 || newSizeGB.value > 4096)
 
@@ -103,11 +99,10 @@ async function createDisk() {
   busy.value = true
   error.value = ''
   try {
-    const d = await api<{ id: string }>(`/api/orgs/${props.orgId}/disks`, {
+    const d = await api<{ id: string }>(`/api/accounts/${props.accountId}/disks`, {
       method: 'POST',
       body: JSON.stringify({
         name: newName.value,
-        owner: props.vm.owner.kind === 'team' ? { kind: 'team', teamId: props.vm.owner.id } : { kind: 'user' },
         sizeGB: newSizeGB.value,
       }),
     })
@@ -127,7 +122,7 @@ async function save(restartAllowed: boolean) {
   busy.value = true
   error.value = ''
   try {
-    await api(`/api/orgs/${props.orgId}/vms/${props.vm.id}/disks`, {
+    await api(`/api/accounts/${props.accountId}/vms/${props.vm.id}/disks`, {
       method: 'PUT',
       body: JSON.stringify({ disks: rows.value, restartAllowed }),
     })

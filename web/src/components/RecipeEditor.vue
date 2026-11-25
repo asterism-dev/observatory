@@ -19,7 +19,7 @@ interface Entry {
   saved: boolean
 }
 
-const props = defineProps<{ orgId: string; image: Image; base: string }>()
+const props = defineProps<{ accountId: string; image: Image; base: string }>()
 const emit = defineEmits<{ saved: [] }>()
 
 const { t } = useI18n()
@@ -222,7 +222,7 @@ watch(() => [props.image.id, props.image.source?.repo, props.image.source?.ref, 
       </div>
     </Section>
     <Section :label="t('images.refs')" :description="t('images.refsHint')">
-      <Card><RecipeRefsPicker v-model="refs" :org-id="orgId" :image="image" :disabled="refsLocked || busy" /></Card>
+      <Card><RecipeRefsPicker v-model="refs" :account-id="accountId" :disabled="refsLocked || busy" /></Card>
     </Section>
   </template>
 </template>

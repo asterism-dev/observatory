@@ -4,7 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { api } from '@/api'
-import { useOrg } from '@/composables/useOrg'
+import { memberNames, useAccount } from '@/composables/useAccount'
 import { CopyButton, DataTable, Section, ValueField } from '@/ui'
 
 interface Token {
@@ -16,7 +16,7 @@ interface Token {
 }
 
 const { t, d } = useI18n()
-const { org } = useOrg()
+const { account } = useAccount()
 
 const tokens = ref<Token[]>([])
 const creators = ref<Record<string, string>>({})
@@ -40,18 +40,15 @@ const fmt = (v: string) => d(new Date(v), { dateStyle: 'short', timeStyle: 'shor
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 async function refresh() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
-    const [ts, ms] = await Promise.all([
-      api<Token[]>(`/api/orgs/${id}/telemetry-tokens`),
-      api<{ id: string; name: string; email: string }[]>(`/api/orgs/${id}/members`).catch(() => []),
-    ])
-    if (id !== org.value?.id) return
+    const [ts, names] = await Promise.all([api<Token[]>(`/api/accounts/${id}/telemetry-tokens`), memberNames(account.value.orgId)])
+    if (id !== account.value?.id) return
     tokens.value = ts
-    creators.value = Object.fromEntries(ms.map((m) => [m.id, m.name || m.email]))
+    creators.value = names
   } catch (e) {
-    if (id === org.value?.id) error.value = message(e)
+    if (id === account.value?.id) error.value = message(e)
   }
 }
 
@@ -59,7 +56,7 @@ async function create() {
   busy.value = true
   dialogError.value = ''
   try {
-    created.value = await api(`/api/orgs/${org.value?.id}/telemetry-tokens`, { method: 'POST', body: JSON.stringify({ name: name.value }) })
+    created.value = await api(`/api/accounts/${account.value?.id}/telemetry-tokens`, { method: 'POST', body: JSON.stringify({ name: name.value }) })
     await refresh()
   } catch (e) {
     dialogError.value = message(e)
@@ -74,7 +71,7 @@ async function revoke() {
   busy.value = true
   error.value = ''
   try {
-    await api(`/api/orgs/${org.value?.id}/telemetry-tokens/${tok.id}`, { method: 'DELETE' })
+    await api(`/api/accounts/${account.value?.id}/telemetry-tokens/${tok.id}`, { method: 'DELETE' })
     pending.value = null
     await refresh()
   } catch (e) {
@@ -99,7 +96,7 @@ watch(creating, (open) => {
 })
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   () => {
     error.value = ''
     created.value = null
@@ -113,7 +110,7 @@ watch(
 </script>
 
 <template>
-  <template v-if="org">
+  <template v-if="account">
     <Section :label="t('grafana.title')" :description="t('grafana.hint')">
       <p v-if="error" role="alert">{{ error }}</p>
       <div><Button variant="accent" @click="openCreate">{{ t('grafana.create') }}</Button></div>

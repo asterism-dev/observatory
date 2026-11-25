@@ -15,7 +15,7 @@ import { FilterBar, Page } from '@/ui'
 
 interface Listing {
   vms: VmInfo[]
-  creatableOwners: { kind: 'user' | 'team'; id: string; name: string }[]
+  canCreate: boolean
   nodes: { id: string; name: string; online: boolean }[]
 }
 
@@ -23,7 +23,7 @@ const { t } = useI18n()
 const { account } = useAccount()
 const { me } = useMe()
 
-const data = ref<Listing>({ vms: [], creatableOwners: [], nodes: [] })
+const data = ref<Listing>({ vms: [], canCreate: false, nodes: [] })
 const history = ref<VmHistory[] | null>(null)
 const error = ref('')
 const createOpen = ref(false)
@@ -32,18 +32,18 @@ const status = ref('all')
 const node = ref('all')
 const search = ref('')
 
-const tabs = computed(() => ['all', 'mine', 'teams'].map((v) => ({ value: v, label: t(`vms.tab.${v}`) })))
+const tabs = computed(() => ['all', 'mine'].map((v) => ({ value: v, label: t(`vms.tab.${v}`) })))
 const statuses = computed(() => ['all', 'running', 'paused', 'hibernated', 'stopped', 'deleted'].map((v) => ({ value: v, label: v === 'all' ? t('vms.tab.all') : t(`vms.states.${v}`) })))
 const nodeOptions = computed(() => [
   { value: 'all', label: t('vms.allNodes') },
   ...[...new Map(data.value.vms.map((v) => [v.node.id, v.node.name])).entries()].map(([value, label]) => ({ value, label })),
 ])
-const isMine = (v: Pick<VmInfo, 'owner'>) => v.owner.kind === 'user' && v.owner.id === me.value?.user.id
+const isMine = (v: { createdBy: { id: string } | null }) => v.createdBy?.id === me.value?.user.id
 const rows = computed(() => {
   const q = search.value.trim().toLowerCase()
   return data.value.vms.filter(
     (v) =>
-      (tab.value === 'mine' ? isMine(v) : tab.value === 'teams' ? v.owner.kind === 'team' : true) &&
+      (tab.value !== 'mine' || isMine(v)) &&
       (status.value === 'all' || v.state === status.value) &&
       (node.value === 'all' || v.node.id === node.value) &&
       (!q || v.name.includes(q)),
@@ -51,7 +51,7 @@ const rows = computed(() => {
 })
 const historyRows = computed(() => {
   const q = search.value.trim().toLowerCase()
-  return (history.value ?? []).filter((v) => (tab.value === 'mine' ? isMine(v) : tab.value === 'teams' ? v.owner.kind === 'team' : true) && (!q || v.name.includes(q)))
+  return (history.value ?? []).filter((v) => (tab.value !== 'mine' || isMine(v)) && (!q || v.name.includes(q)))
 })
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -59,10 +59,10 @@ async function refresh() {
   if (!account.value) return
   const id = account.value.id
   try {
-    const res = await api<Listing>(`/api/orgs/${id}/vms`)
+    const res = await api<Listing>(`/api/accounts/${id}/vms`)
     if (id === account.value?.id) data.value = res
     if (status.value === 'deleted') {
-      const h = await api<{ vms: VmHistory[] }>(`/api/orgs/${id}/vms/history`)
+      const h = await api<{ vms: VmHistory[] }>(`/api/accounts/${id}/vms/history`)
       if (id === account.value?.id) history.value = h.vms
     }
   } catch (e) {
@@ -80,7 +80,7 @@ watch(
   () => {
     error.value = ''
     node.value = 'all'
-    data.value = { vms: [], creatableOwners: [], nodes: [] }
+    data.value = { vms: [], canCreate: false, nodes: [] }
     history.value = null
     refresh()
   },
@@ -91,7 +91,7 @@ watch(
 <template>
   <Page v-if="account" :icon="Server" :title="t('nav.vms')" :subtitle="t('vms.subtitle')">
     <template #actions>
-      <Button v-if="data.creatableOwners.length" variant="accent" :icon="Plus" @click="createOpen = true">{{ t('vms.create') }}</Button>
+      <Button v-if="data.canCreate" variant="accent" :icon="Plus" @click="createOpen = true">{{ t('vms.create') }}</Button>
     </template>
     <p v-if="error" role="alert">{{ error }}</p>
     <FilterBar>
@@ -103,7 +103,7 @@ watch(
       </template>
     </FilterBar>
     <template v-if="status === 'deleted'"><VMHistoryList v-if="history" :vms="historyRows" /></template>
-    <VMList v-else :org-id="account.id" :vms="rows" :empty="data.vms.length ? t('vms.noMatch') : t('vms.empty')" @changed="refresh" />
-    <CreateVMDialog v-model:open="createOpen" :org-id="account.id" :owners="data.creatableOwners" :nodes="data.nodes" @created="refresh" />
+    <VMList v-else :account-id="account.id" :vms="rows" :empty="data.vms.length ? t('vms.noMatch') : t('vms.empty')" @changed="refresh" />
+    <CreateVMDialog v-model:open="createOpen" :account-id="account.id" :nodes="data.nodes" @created="refresh" />
   </Page>
 </template>

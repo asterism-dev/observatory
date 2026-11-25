@@ -5,26 +5,24 @@ import { useI18n } from 'vue-i18n'
 
 import { api } from '@/api'
 import ImagePicker from '@/components/ImagePicker.vue'
+import TagsEditor from '@/components/TagsEditor.vue'
 import { defaultSourceLabel, type ImageDefault } from '@/composables/images'
+import type { Tags } from '@/composables/tags'
 
-interface Owner {
-  kind: 'user' | 'team'
-  id: string
-  name: string
-}
 interface NodeRef {
   id: string
   name: string
   online: boolean
 }
 
-const props = defineProps<{ open: boolean; orgId: string; owners: Owner[]; nodes: NodeRef[] }>()
+const props = defineProps<{ open: boolean; accountId: string; nodes: NodeRef[] }>()
 const emit = defineEmits<{ 'update:open': [boolean]; created: [] }>()
 
 const { t } = useI18n()
 const namePattern = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
 const name = ref('')
-const owner = ref('')
+const tags = ref<Tags>({})
+const tagsValid = ref(true)
 const nodeId = ref('')
 const cpus = ref<number | null>(2)
 const memoryGB = ref<number | null>(4)
@@ -35,10 +33,7 @@ const cascade = ref<ImageDefault['effective'] | null>(null)
 const busy = ref(false)
 const error = ref('')
 
-const ownerKey = (o: Owner) => `${o.kind}:${o.id}`
-const ownerOptions = computed(() => props.owners.map((o) => ({ value: ownerKey(o), label: o.kind === 'user' ? t('vms.ownerMe') : t('vms.ownerTeam', { name: o.name }) })))
 const nodeOptions = computed(() => props.nodes.map((n) => ({ value: n.id, label: n.online ? n.name : `${n.name} (${t('nodes.states.offline')})` })))
-const selected = computed(() => props.owners.find((o) => ownerKey(o) === owner.value))
 const defaultLabel = computed(() =>
   cascade.value ? t('images.defaultOption', { ref: cascade.value.ref, source: defaultSourceLabel(cascade.value.source, t) }) : t('images.defaultOptionUnknown'),
 )
@@ -51,14 +46,14 @@ const problems = computed(() => ({
   memory: inRange(memoryMB.value, 512, 131072) ? '' : t('vms.invalidRange', { min: '0.5', max: 128 }),
   disk: inRange(diskGB.value, 10, 2048) ? '' : t('vms.invalidRange', { min: 10, max: 2048 }),
 }))
-const valid = computed(() => !Object.values(problems.value).some(Boolean) && !!selected.value && !!nodeId.value)
+const valid = computed(() => !Object.values(problems.value).some(Boolean) && tagsValid.value && !!nodeId.value)
 
 watch(
   () => props.open,
   (o) => {
     if (!o) return
     name.value = ''
-    owner.value = ownerOptions.value[0]?.value ?? ''
+    tags.value = {}
     nodeId.value = props.nodes.find((n) => n.online)?.id ?? props.nodes[0]?.id ?? ''
     cpus.value = 2
     memoryGB.value = 4
@@ -66,35 +61,33 @@ watch(
     image.value = ''
     deleteAfter.value = ''
     error.value = ''
+    loadDefault()
   },
 )
 
-watch(selected, async (o) => {
+async function loadDefault() {
+  const id = props.accountId
   cascade.value = null
-  if (!o) return
-  const level = o.kind === 'team' ? `team/${o.id}` : 'user'
-  // Without image:list on the team level the dialog just says the default applies.
-  const res = await api<ImageDefault>(`/api/orgs/${props.orgId}/image-defaults/${level}`).catch(() => null)
-  if (selected.value === o) cascade.value = res?.effective ?? null
-})
+  // Without images:image:list the dialog just says the default applies.
+  const res = await api<ImageDefault>(`/api/accounts/${id}/image-default`).catch(() => null)
+  if (props.accountId === id) cascade.value = res?.effective ?? null
+}
 
 async function create() {
-  const o = selected.value
-  if (!o) return
   busy.value = true
   error.value = ''
   try {
-    await api(`/api/orgs/${props.orgId}/vms`, {
+    await api(`/api/accounts/${props.accountId}/vms`, {
       method: 'POST',
       body: JSON.stringify({
         name: name.value,
-        owner: o.kind === 'team' ? { kind: 'team', teamId: o.id } : { kind: 'user' },
         nodeId: nodeId.value,
         cpus: cpus.value,
         memoryMB: memoryMB.value,
         diskGB: diskGB.value,
         ...(image.value ? { image: image.value } : {}),
         ...(deleteAfter.value.trim() ? { deleteAfter: deleteAfter.value.trim() } : {}),
+        tags: tags.value,
       }),
     })
     emit('created')
@@ -116,13 +109,8 @@ async function create() {
       </label>
       <small v-if="name && problems.name" role="alert">{{ problems.name }}</small>
       <label>
-        {{ t('vms.owner') }}
-        <Select v-model="owner" :options="ownerOptions" :aria-label="t('vms.owner')" />
-      </label>
-      <small>{{ selected?.kind === 'team' ? t('vms.hintTeam') : t('vms.hintUser') }}</small>
-      <label>
         {{ t('images.image') }}
-        <ImagePicker v-model="image" :org-id="orgId" :default-label="defaultLabel" />
+        <ImagePicker v-model="image" :account-id="accountId" :default-label="defaultLabel" />
       </label>
       <label>
         {{ t('vms.node') }}
@@ -149,6 +137,8 @@ async function create() {
         <TextInput v-model="deleteAfter" :aria-label="t('vms.deleteAfter')" :placeholder="t('vms.deleteAfterNever')" />
       </label>
       <small>{{ t('vms.deleteAfterHint') }}</small>
+      <span>{{ t('tags.title') }}</span>
+      <TagsEditor v-model="tags" v-model:valid="tagsValid" />
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <template #actions>

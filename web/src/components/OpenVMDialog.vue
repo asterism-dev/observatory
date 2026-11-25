@@ -6,11 +6,13 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import type { VmInfo } from '@/composables/nodes'
+import { useAccount } from '@/composables/useAccount'
 import { CommandBox, CopyButton, Tag } from '@/ui'
 
-const props = defineProps<{ orgId: string; vm: VmInfo | null }>()
+const props = defineProps<{ vm: VmInfo | null }>()
 const open = defineModel<boolean>('open', { required: true })
 const { t } = useI18n()
+const { account } = useAccount()
 
 const host = computed(() => props.vm?.dnsName ?? '')
 const commands = computed(() => (props.vm ? [`observatory ssh ${props.vm.name}`, `observatory desktop ${props.vm.name}`] : []))
@@ -61,7 +63,7 @@ watch(
             <strong>{{ t('open.scan') }}</strong>
             <i18n-t keypath="open.scanHint" tag="p">
               <template #name>{{ vm.name }}</template>
-              <template #devices><router-link :to="`/orgs/${orgId}/devices`" @click="open = false">{{ t('nav.devices') }}</router-link></template>
+              <template #devices><router-link :to="`/orgs/${account?.orgId}/devices`" @click="open = false">{{ t('nav.devices') }}</router-link></template>
             </i18n-t>
           </div>
         </div>

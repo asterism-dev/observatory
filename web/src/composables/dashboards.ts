@@ -1,4 +1,3 @@
-import type { WritableScope } from './envScopes.ts'
 import type { Series, Unit } from './telemetry.ts'
 
 export type PanelUnit = 'none' | 'percent' | 'bytes' | 'bytes_per_second' | 'seconds' | 'requests_per_second'
@@ -14,13 +13,14 @@ export interface Panel {
 export interface Dashboard {
   id: string
   name: string
-  scope: WritableScope['scope']
-  ownerId: string | null
+  accountId: string
+  tags: Record<string, string>
   panels: Panel[]
   createdBy: string
   createdAt: string
   updatedAt: string
   canEdit: boolean
+  canDelete: boolean
 }
 
 export interface RangeResult {
@@ -110,21 +110,6 @@ export const nameValid = (name: string) => {
   return n >= 1 && n <= 100 && !control.test(name)
 }
 
-export interface Team {
-  id: string
-  name: string
-}
-
-// teams: those the viewer may create in; private only for the creator (a move must not take a dashboard from its owner).
-export const dashboardScopes = (teams: Team[], org: boolean, own: boolean): WritableScope[] => [
-  ...(own ? [{ scope: 'user' as const }] : []),
-  ...teams.map((x) => ({ scope: 'team' as const, teamId: x.id, teamName: x.name })),
-  ...(org ? [{ scope: 'org' as const }] : []),
-]
-
-export const dashboardScope = (d: Dashboard, teams: Team[]): WritableScope =>
-  d.scope === 'team' ? { scope: 'team', teamId: d.ownerId ?? '', teamName: teams.find((x) => x.id === d.ownerId)?.name ?? '' } : { scope: d.scope }
-
 // Caps concurrent calls; dashboards share one so a full dashboard stays under the per-user query rate limit.
 export function limiter(max: number) {
   let active = 0
@@ -157,15 +142,4 @@ export function copyPanel(p: Panel) {
   const c = { ...p }
   panelIds.set(c, panelKey(p))
   return c
-}
-
-type Get = <T>(path: string) => Promise<T>
-
-// ponytail: non-admins need one team lookup each; a writableScopes field on the list API (like env) if orgs get many teams.
-export async function creatableTeams(get: Get, orgId: string, me: string, all: boolean, teams: Team[]): Promise<Team[]> {
-  if (all) return teams
-  const member = await Promise.all(
-    teams.map((x) => get<{ members: { id: string }[] }>(`/api/orgs/${orgId}/teams/${x.id}`).then((d) => d.members.some((m) => m.id === me), () => false)),
-  )
-  return teams.filter((_, i) => member[i])
 }

@@ -8,7 +8,7 @@ import { api } from '@/api'
 import type { VmInfo } from '@/composables/nodes'
 import type { Snapshot } from '@/components/VMSnapshots.vue'
 
-const props = defineProps<{ open: boolean; orgId: string; vmId: string; snapshot: Snapshot | null }>()
+const props = defineProps<{ open: boolean; accountId: string; vmId: string; snapshot: Snapshot | null }>()
 const emit = defineEmits<{ 'update:open': [boolean] }>()
 
 const { t } = useI18n()
@@ -33,12 +33,12 @@ async function fork() {
   busy.value = true
   error.value = ''
   try {
-    const vm = await api<VmInfo>(`/api/orgs/${props.orgId}/vms/${props.vmId}/snapshots/${props.snapshot.id}/fork`, {
+    const vm = await api<VmInfo>(`/api/accounts/${props.accountId}/vms/${props.vmId}/snapshots/${props.snapshot.id}/fork`, {
       method: 'POST',
       body: JSON.stringify({ name: name.value, memory: memory.value }),
     })
     emit('update:open', false)
-    router.push(`/accounts/${props.orgId}/vms/${vm.id}`)
+    router.push(`/accounts/${props.accountId}/vms/${vm.id}`)
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   } finally {

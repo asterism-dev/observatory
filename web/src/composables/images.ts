@@ -1,23 +1,19 @@
-import type { WritableScope } from './envScopes.ts'
-
-export type ImageScope = 'org' | 'team' | 'user'
-
 export interface Image {
   id: string
   name: string
   description: string
   ref: string
   repository?: string
-  scope: ImageScope
-  ownerId?: string
-  ownerName?: string
+  accountId: string
+  tags: Record<string, string>
   platform: boolean
   recipeRevision: number | null
-  tags: Record<string, string>
+  versionTags: Record<string, string>
   latestDigest: string
   sizeBytes: number
   lastBuildState: string
   pushError: string
+  createdBy: string
   createdAt: string
   canEdit: boolean
   canBuild: boolean
@@ -38,8 +34,6 @@ export interface GithubSource {
 
 export interface RecipeRef {
   kind: 'secret' | 'integration'
-  scope: ImageScope
-  teamId?: string
   name: string
 }
 
@@ -103,10 +97,7 @@ export function autoSettingsBody(image: Pick<Image, 'autoSchedule' | 'autoOnBase
   return body
 }
 
-export function refLabel(ref: RecipeRef, teamNames: Record<string, string>) {
-  const scope = ref.scope === 'team' ? `team:${teamNames[ref.teamId ?? ''] ?? ref.teamId}` : ref.scope === 'user' ? 'private' : 'org'
-  return `${ref.kind}:${scope}/${ref.name}`
-}
+export const refLabel = (ref: RecipeRef) => `${ref.kind}:${ref.name}`
 
 export function buildDuration(b: Pick<Build, 'startedAt' | 'finishedAt'>, now = Date.now()) {
   if (!b.startedAt) return ''
@@ -150,12 +141,3 @@ export function formatBytes(n: number) {
   }
   return `${i ? n.toFixed(1) : n} ${units[i]}`
 }
-
-// ponytail: offers every team; the hub refuses scopes the caller may not edit. Return writable scopes from the API if that confuses users.
-export const imageScopes = (teams: { id: string; name: string }[]): WritableScope[] => [
-  { scope: 'user' },
-  { scope: 'org' },
-  ...teams.map((x) => ({ scope: 'team' as const, teamId: x.id, teamName: x.name })),
-]
-
-export const imageScope = (img: Image): WritableScope => ({ scope: img.scope, teamId: img.ownerId, teamName: img.ownerName })

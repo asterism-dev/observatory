@@ -8,7 +8,7 @@ import { api } from '@/api'
 import DashboardPanel from '@/components/DashboardPanel.vue'
 import { metricMatch, newPanel, panelError, panelTypes, panelUnits, wordAt, type Panel } from '@/composables/dashboards'
 
-const props = defineProps<{ open: boolean; orgId: string; panel: Panel | null; adding: boolean; from: Date; to: Date }>()
+const props = defineProps<{ open: boolean; accountId: string; panel: Panel | null; adding: boolean; from: Date; to: Date }>()
 const emit = defineEmits<{ 'update:open': [boolean]; save: [Panel] }>()
 
 const { t } = useI18n()
@@ -55,7 +55,7 @@ function suggest() {
   const q = new URLSearchParams({ match: metricMatch(token.word) })
   timer = window.setTimeout(async () => {
     try {
-      const res = await api<{ names: string[] }>(`/api/orgs/${props.orgId}/dashboards/metric-names?${q}`)
+      const res = await api<{ names: string[] }>(`/api/accounts/${props.accountId}/dashboards/metric-names?${q}`)
       if (n === seq) suggestions.value = res.names.filter((x) => x !== token.word).slice(0, 8)
     } catch {
       if (n === seq) suggestions.value = []
@@ -134,7 +134,7 @@ onBeforeUnmount(() => window.clearTimeout(timer))
       <div>
         <Button size="sm" :icon="Play" :disabled="!draft.query.trim()" @click="run">{{ t('dashboards.run') }}</Button>
       </div>
-      <DashboardPanel v-if="preview" :org-id="orgId" :panel="preview" :from="from" :to="to" :tick="tick" sync-key="preview" />
+      <DashboardPanel v-if="preview" :account-id="accountId" :panel="preview" :from="from" :to="to" :tick="tick" sync-key="preview" />
     </div>
     <template #actions>
       <Button @click="emit('update:open', false)">{{ t('profile.cancel') }}</Button>

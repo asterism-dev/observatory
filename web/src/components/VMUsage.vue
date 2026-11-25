@@ -7,7 +7,7 @@ import { gb, liveUsage, type VmInfo } from '@/composables/nodes'
 import type { Series, Usage } from '@/composables/telemetry'
 import { Card, Section } from '@/ui'
 
-const props = defineProps<{ orgId: string; vm: VmInfo }>()
+const props = defineProps<{ accountId: string; vm: VmInfo }>()
 const { t } = useI18n()
 const usage = ref<Usage | null>(null)
 const error = ref('')
@@ -50,7 +50,7 @@ async function load() {
   const to = new Date()
   const q = new URLSearchParams({ from: new Date(to.getTime() - windowMs).toISOString(), to: to.toISOString() })
   try {
-    const res = await api<Usage>(`/api/orgs/${props.orgId}/vms/${id}/usage?${q}`)
+    const res = await api<Usage>(`/api/accounts/${props.accountId}/vms/${id}/usage?${q}`)
     if (id !== props.vm.id) return
     usage.value = res
     now.value = to.getTime()

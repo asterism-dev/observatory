@@ -10,7 +10,7 @@ import ClaudeAccounts from '@/components/ClaudeAccounts.vue'
 import ConnectIntegrationDialog from '@/components/ConnectIntegrationDialog.vue'
 import GcloudCommands from '@/components/GcloudCommands.vue'
 import IntegrationIcon from '@/components/IntegrationIcon.vue'
-import { scopeLabel } from '@/composables/envScopes'
+import TagsEditor from '@/components/TagsEditor.vue'
 import {
   kindLabels,
   multiAccount,
@@ -22,21 +22,24 @@ import {
   type ClaudeAccount,
   type Integration,
   type IntegrationMode,
-  type IntegrationScope,
 } from '@/composables/integrations'
+import { tagOwner } from '@/composables/tags'
 import { useCrumbs } from '@/composables/useCrumbs'
-import { useAccount } from '@/composables/useAccount'
+import { memberNames, useAccount } from '@/composables/useAccount'
+import { useMe } from '@/composables/useMe'
 import { Card, KeyValue, KeyValueList, Meter, PageHeader, Section, Tag } from '@/ui'
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
 const { account: current } = useAccount()
+const { me } = useMe()
 const { setCrumbs } = useCrumbs()
 
 const id = computed(() => String(route.params.id))
 const item = ref<Integration | null>(null)
-const scopes = ref<IntegrationScope[]>([])
+const all = ref<Integration[]>([])
+const names = ref<Record<string, string>>({})
 const loaded = ref(false)
 const error = ref('')
 const busy = ref(false)
@@ -55,7 +58,10 @@ const modeOptions = computed(() => [
   { value: 'vm' as const, label: t('integrations.modeVm') },
 ])
 const revokeNeeded = computed(() => !!modeTarget.value && modeTarget.value.mode === 'vm' && newMode.value === 'proxy' && modeTarget.value.wasInVm)
-const teamVmWarning = computed(() => modeTarget.value?.scope === 'team' && newMode.value === 'vm')
+const sharedVmWarning = computed(() => !!modeTarget.value && !tagOwner(modeTarget.value.tags) && newMode.value === 'vm')
+const owner = computed(() => tagOwner(item.value?.tags))
+// Personal integrations only change by their owner; the hub refuses everyone else anyway.
+const editable = computed(() => !!item.value?.canEdit && (!owner.value || owner.value === me.value?.user.id))
 const soleUsage = computed(() => (item.value?.kind === 'claude' && item.value.source === 'oauth' ? item.value.accounts?.[0]?.usage : undefined))
 const headerIcon = computed(() => {
   const kind = item.value?.kind
@@ -72,16 +78,17 @@ watchEffect(() => {
 
 async function refresh() {
   if (!current.value) return
-  const orgId = current.value.id
+  const accountId = current.value.id
   try {
-    const res = await api<{ integrations: Integration[]; writableScopes: IntegrationScope[] }>(`/api/orgs/${orgId}/integrations`)
-    if (orgId !== current.value?.id) return
+    const [res, ns] = await Promise.all([api<{ integrations: Integration[] }>(`/api/accounts/${accountId}/integrations`), memberNames(current.value.orgId)])
+    if (accountId !== current.value?.id) return
+    all.value = res.integrations
     item.value = res.integrations.find((v) => v.id === id.value) ?? null
     quotaDraft.value = item.value?.quotaProject ?? ''
-    scopes.value = res.writableScopes
+    names.value = ns
     loaded.value = true
   } catch (e) {
-    if (orgId === current.value?.id) error.value = e instanceof Error ? e.message : String(e)
+    if (accountId === current.value?.id) error.value = e instanceof Error ? e.message : String(e)
   }
 }
 
@@ -113,7 +120,7 @@ async function mutate(fn: () => Promise<unknown>) {
   await refresh()
 }
 
-const base = () => `/api/orgs/${current.value?.id}/integrations/${id.value}`
+const base = () => `/api/accounts/${current.value?.id}/integrations/${id.value}`
 
 const saveMode = () =>
   modeTarget.value && newMode.value !== modeTarget.value.mode && mutate(() => api(base(), { method: 'PATCH', body: JSON.stringify({ mode: newMode.value }) }))
@@ -169,7 +176,7 @@ watch(
     <template v-else>
       <PageHeader :icon="headerIcon" :title="kindLabels[item.kind]" :subtitle="shownAccount(item) || undefined">
         <template #tags>
-          <Tag>{{ scopeLabel(item, t) }}</Tag>
+          <Tag v-if="owner">{{ t('integrations.personal', { name: names[owner] ?? owner }) }}</Tag>
           <Tag>{{ t(`integrations.mode_${item.mode}`) }}</Tag>
           <Tag :tone="statusTone(item)" :title="item.status === 'expired' ? item.lastError : undefined">{{ statusLabel(item, t) }}</Tag>
         </template>
@@ -179,19 +186,19 @@ watch(
         <p v-if="error" role="alert">{{ error }}</p>
 
         <Section v-if="multiAccount(item)" :label="t('integrations.accounts')">
-          <template v-if="item.canEdit" #actions>
+          <template v-if="editable" #actions>
             <Button size="sm" variant="ghost" :icon="Plus" @click="openDialog({ addTo: item })">{{ t('integrations.addAccount') }}</Button>
           </template>
-          <ClaudeAccounts :org-id="current.id" :integration="item" @changed="refresh" @sign-in="openDialog({ replacing: item, account: $event })" @remove="askRemoveAccount" />
+          <ClaudeAccounts :account-id="current.id" :integration="item" @changed="refresh" @sign-in="openDialog({ replacing: item, account: $event })" @remove="askRemoveAccount" />
         </Section>
         <Section v-else :label="t('integrations.account')">
-          <template v-if="item.canEdit" #actions>
+          <template v-if="editable" #actions>
             <Button size="sm" variant="ghost" @click="openDialog({ replacing: item })">{{ item.source === 'oauth' && item.kind !== 'gcloud' ? t('integrations.signInAgain') : t('integrations.replace') }}</Button>
           </template>
           <Card>
             <KeyValueList>
               <KeyValue :label="t('integrations.account')"><span class="mono">{{ item.account || '—' }}</span></KeyValue>
-              <KeyValue :label="t('integrations.scope')">{{ scopeLabel(item, t) }}</KeyValue>
+              <KeyValue v-if="owner" :label="t('integrations.owner')">{{ names[owner] ?? owner }}</KeyValue>
               <KeyValue :label="t('integrations.status')">{{ statusLabel(item, t) }}</KeyValue>
             </KeyValueList>
             <GcloudCommands v-if="item.kind === 'gcloud' && item.status === 'expired'" />
@@ -204,13 +211,13 @@ watch(
 
         <Section :label="t('nav.settings')">
           <Card>
-            <template v-if="item.canEdit && multiAccount(item)">
+            <template v-if="editable && multiAccount(item)">
               <Switch :model-value="item.autoSwitch" :disabled="busy" @update:model-value="setAutoSwitch">{{ t('integrations.autoSwitch') }}</Switch>
               <span v-if="!item.autoSwitch" class="muted">{{ t('integrations.autoSwitchOff') }}</span>
             </template>
             <div v-if="item.kind === 'gcloud'" class="row">
-              <TextInput v-model="quotaDraft" :disabled="!item.canEdit || busy" spellcheck="false" :aria-label="t('integrations.quotaProject')" :placeholder="t('integrations.quotaProject')" />
-              <Button v-if="item.canEdit" size="sm" :disabled="busy || !quotaChanged || quotaInvalid" @click="saveQuota">{{ t('env.save') }}</Button>
+              <TextInput v-model="quotaDraft" :disabled="!editable || busy" spellcheck="false" :aria-label="t('integrations.quotaProject')" :placeholder="t('integrations.quotaProject')" />
+              <Button v-if="editable" size="sm" :disabled="busy || !quotaChanged || quotaInvalid" @click="saveQuota">{{ t('env.save') }}</Button>
             </div>
             <span v-if="item.kind === 'gcloud' && quotaInvalid" role="alert">{{ t('integrations.quotaInvalid') }}</span>
             <span v-if="item.kind === 'gcloud'" class="muted">{{ t('integrations.quotaHint') }}</span>
@@ -218,9 +225,15 @@ watch(
               <KeyValueList>
                 <KeyValue :label="t('integrations.delivery')">{{ t(`integrations.mode_${item.mode}`) }}</KeyValue>
               </KeyValueList>
-              <Button v-if="item.canEdit && item.kind !== 'gcloud'" size="sm" :disabled="multipleAccounts" :title="multipleAccounts ? t('integrations.modeMultiHint') : undefined" @click="openMode(item)">{{ t('integrations.mode') }}</Button>
+              <Button v-if="editable && item.kind !== 'gcloud'" size="sm" :disabled="multipleAccounts" :title="multipleAccounts ? t('integrations.modeMultiHint') : undefined" @click="openMode(item)">{{ t('integrations.mode') }}</Button>
             </div>
-            <span v-if="item.canEdit && multipleAccounts" class="muted">{{ t('integrations.modeMultiHint') }}</span>
+            <span v-if="editable && multipleAccounts" class="muted">{{ t('integrations.modeMultiHint') }}</span>
+          </Card>
+        </Section>
+
+        <Section :label="t('tags.title')">
+          <Card>
+            <TagsEditor v-model="item.tags" :url="`${base()}/tags`" :disabled="!editable" />
           </Card>
         </Section>
 
@@ -233,10 +246,10 @@ watch(
       </div>
     </template>
 
-    <ConnectIntegrationDialog v-model:open="formOpen" :org-id="current.id" :scopes="scopes" :replacing="replacing" :add-to="addTarget" :replace-account="replaceAccount" @saved="refresh" @conflict="refresh" />
+    <ConnectIntegrationDialog v-model:open="formOpen" :account-id="current.id" :items="all" :replacing="replacing" :add-to="addTarget" :replace-account="replaceAccount" @saved="refresh" @conflict="refresh" />
     <Dialog :open="!!modeTarget" :title="t('integrations.modeTitle')" @update:open="(o) => !o && !busy && (modeTarget = null)">
       <RadioGroup v-model="newMode" :options="modeOptions" :aria-label="t('integrations.delivery')" />
-      <p v-if="teamVmWarning" role="alert">{{ t('integrations.teamVmWarning') }}</p>
+      <p v-if="sharedVmWarning" role="alert">{{ t('integrations.sharedVmWarning') }}</p>
       <p v-if="revokeNeeded" role="alert">
         {{ t('integrations.revokeBody') }}
         <a v-if="modeTarget" :href="tokenPages[modeTarget.kind]" target="_blank" rel="noopener noreferrer">{{ t('integrations.revokeLink', { kind: kindLabels[modeTarget.kind] }) }}</a>

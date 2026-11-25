@@ -61,7 +61,7 @@ async function run() {
   queryError.value = ''
   try {
     const chosen = groups.value.filter((g) => picked.value.has(groupKey(g)))
-    result.value = await api<QueryResult>(`/api/orgs/${account.value.id}/logs/query`, {
+    result.value = await api<QueryResult>(`/api/accounts/${account.value.id}/logs/query`, {
       method: 'POST',
       body: JSON.stringify(queryBody(query.value, chosen, logRange(preset.value, retention.value, new Date(), rangeFor))),
     })
@@ -79,9 +79,9 @@ watch(
     groups.value = []
     loaded.value = false
     error.value = ''
-    if (!id || !can('logs:read')) return
+    if (!id || !can('telemetry:logs:read')) return
     try {
-      const list = await api<LogGroupList>(`/api/orgs/${id}/logs/groups`)
+      const list = await api<LogGroupList>(`/api/accounts/${id}/logs/groups`)
       if (id === account.value?.id) {
         groups.value = list.groups
         retention.value = list.retentionSeconds
@@ -97,7 +97,7 @@ watch(
 
 <template>
   <Page v-if="account" :icon="ScrollText" :title="t('nav.logs')" :subtitle="t('logs.subtitle')">
-    <EmptyState v-if="!can('logs:read')" :label="t('nav.logs')" :title="t('logs.forbidden')" :text="t('logs.forbiddenText')" />
+    <EmptyState v-if="!can('telemetry:logs:read')" :label="t('nav.logs')" :title="t('logs.forbidden')" :text="t('logs.forbiddenText')" />
     <template v-else>
       <Tabs v-model="tab" :tabs="tabs" variant="underline" />
       <p v-if="error" role="alert">{{ error }}</p>

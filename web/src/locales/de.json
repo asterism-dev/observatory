@@ -216,25 +216,13 @@
     "value": "Wert",
     "unchanged": "unverändert",
     "type": "Typ",
-    "scope": "Geltungsbereich",
-    "scopeOrg": "Org",
-    "scopeTeam": "Team",
-    "scopePrivate": "privat",
     "makeSecret": "Als Secret speichern (versiegelt, nur schreibbar)",
     "save": "Speichern",
     "edit": "Bearbeiten",
-    "move": "Verschieben",
-    "moveTitle": "{name} verschieben",
     "delete": "Löschen",
     "deleteTitle": "Variable löschen",
     "deleteBody": "{name} löschen? Das kann nicht rückgängig gemacht werden.",
     "empty": "Noch keine Variablen.",
-    "tab": {
-      "all": "Alle",
-      "org": "Org",
-      "teams": "Teams",
-      "private": "Privat"
-    },
     "hosts": "Hosts",
     "hostsPlaceholder": "Ein Host pro Zeile, z. B. api.github.com",
     "hostsHint": "An Hosts binden (VMs erhalten einen Platzhalter; der Wert wird nur per HTTPS an diese Hosts gesendet)",
@@ -253,11 +241,9 @@
     "connectTitle": "Integration verbinden",
     "replaceTitle": "{kind}-Token ersetzen",
     "kind": "Art",
-    "scope": "Geltungsbereich",
     "account": "Konto",
     "delivery": "Auslieferung",
     "status": "Status",
-    "noScope": "Diese Art ist in allen Bereichen, die du verwalten darfst, bereits verbunden.",
     "source": "Quelle",
     "sourceSignIn": "Anmelden",
     "sourceToken": "Setup-Token einfügen",
@@ -280,7 +266,6 @@
     "modeVm": "In der VM: Programme in der VM können das Token lesen",
     "mode_proxy": "Proxy",
     "mode_vm": "in der VM",
-    "teamVmWarning": "Jedes Mitglied, das sich mit einer Team-VM verbinden darf, kann es lesen.",
     "revokeBody": "Dieses Token war innerhalb einer VM lesbar. Rotiere oder widerrufe es beim Anbieter.",
     "revokeLink": "{kind}-Token-Einstellungen öffnen",
     "ok": "ok",
@@ -324,7 +309,11 @@
     "adcJson": "Oder application_default_credentials.json einfügen",
     "quotaProject": "Quota-Projekt",
     "quotaInvalid": "ungültiges Quota-Projekt",
-    "quotaHint": "Wird von Google-SDKs wie Python genutzt. gcloud sendet sein eigenes Projekt; Terraform braucht user_project_override."
+    "quotaHint": "Wird von Google-SDKs wie Python genutzt. gcloud sendet sein eigenes Projekt; Terraform braucht user_project_override.",
+    "personal": "persönlich ({name})",
+    "owner": "Besitzer",
+    "alreadyConnected": "Diese Art ist in diesem Konto schon verbunden.",
+    "sharedVmWarning": "Alle, die sich mit einer VM in diesem Konto verbinden dürfen, können es lesen."
   },
   "nodes": {
     "subtitle": "Maschinen, auf denen deine VMs laufen.",
@@ -409,7 +398,6 @@
     "create": "VM erstellen",
     "createTitle": "VM erstellen",
     "name": "Name",
-    "owner": "Besitzer",
     "node": "Node",
     "state": "Status",
     "cpu": "vCPUs",
@@ -418,10 +406,6 @@
     "ip": "IP-Adresse",
     "ipHint": "nur vom Node erreichbar",
     "created": "Erstellt",
-    "ownerMe": "Ich",
-    "ownerTeam": "Team {name}",
-    "hintUser": "Die VM erhält deine SSH-Schlüssel und Variablen.",
-    "hintTeam": "Die VM erhält die SSH-Schlüssel der Teammitglieder und die Team-Variablen.",
     "invalidName": "Kleinbuchstaben, Ziffern und Bindestriche; muss mit Buchstabe oder Ziffer beginnen und enden; max. 63 Zeichen.",
     "invalidRange": "Zwischen {min} und {max}.",
     "start": "Starten",
@@ -442,8 +426,7 @@
     "empty": "Noch keine VMs.",
     "tab": {
       "all": "Alle",
-      "mine": "Meine",
-      "teams": "Teams"
+      "mine": "Meine"
     },
     "states": {
       "pending": "Ausstehend",
@@ -498,7 +481,8 @@
       "empty": "Keine gelöschten VMs.",
       "size": "Größe"
     },
-    "deleting": "Wird gelöscht…"
+    "deleting": "Wird gelöscht…",
+    "createdBy": "Erstellt von"
   },
   "devices": {
     "subtitle": "WireGuard-Geräte, die dich mit deinen VMs verbinden.",
@@ -583,17 +567,11 @@
     "create": "Disk erstellen",
     "createTitle": "Disk erstellen",
     "name": "Name",
-    "owner": "Besitzer",
     "size": "Größe (GB)",
     "used": "Belegt",
     "state": "Status",
     "attachedTo": "Angehängt an",
     "empty": "Noch keine Disks.",
-    "tab": {
-      "all": "Alle",
-      "mine": "Meine",
-      "teams": "Teams"
-    },
     "states": {
       "creating": "Wird erstellt",
       "ready": "Bereit",
@@ -746,8 +724,6 @@
     "createTitle": "Image anlegen",
     "name": "Name",
     "description": "Beschreibung",
-    "visibility": "Sichtbarkeit",
-    "visibilityHint": "Erweiterst du die Sichtbarkeit, werden die vorhandenen Versionen gelöscht; der nächste Build oder Push legt geteilte an. Beim Einschränken bleiben sie erhalten.",
     "empty": "Noch keine Images",
     "emptyText": "Lege ein Image an, schreibe ein Dockerfile und baue es, oder pushe ein anderswo gebautes Image.",
     "search": "Images suchen",
@@ -817,7 +793,7 @@
     "discard": "Verwerfen",
     "reload": "Neu laden",
     "refs": "Secrets und Integrationen",
-    "refsHint": "Was der Build nutzen darf. Private Images dürfen private, Team- und Org-Einträge nutzen, Team-Images die ihres Teams und der Org, Org-Images nur die der Org.",
+    "refsHint": "Was der Build nutzen darf: Secrets und Integrationen dieses Kontos.",
     "noRefs": "Keine.",
     "addRef": "Secret oder Integration hinzufügen",
     "add": "Hinzufügen",
@@ -841,14 +817,8 @@
     "general": "Allgemein",
     "deleteTitle": "Image löschen",
     "deleteBody": "{name} mit allen Versionen, Builds und Logs löschen? Bereits daraus erstellte VMs laufen weiter.",
-    "widenTitle": "Sichtbarkeit erweitern",
-    "widenBody": "Mehr Personen würden dieses Image sehen. Die vorhandenen Versionen werden gelöscht; der nächste Build oder Push legt neue an.",
-    "widenConfirm": "Versionen löschen und erweitern",
     "defaultTitle": "Standard-Image",
     "defaultHint": "Das Image, aus dem neue VMs starten, wenn keins gewählt ist.",
-    "orgDefaultHint": "Neue VMs starten aus diesem Image, sofern ihr Team oder ihre Besitzer:in keinen eigenen Standard setzt.",
-    "teamDefaultHint": "Neue VMs dieses Teams starten aus diesem Image; ohne gilt der Org-Standard.",
-    "userDefaultHint": "Deine persönlichen VMs in {org} starten aus diesem Image; ohne gilt der Org-Standard.",
     "defaultConfigured": "Hier gesetzt",
     "defaultEffective": "Wirksam",
     "defaultRemoved": "die Version oder der Tag existiert nicht mehr, daher gilt die nächste Ebene",
@@ -877,10 +847,8 @@
     "source": {
       "label": "Herkunft",
       "explicit": "gewählt",
-      "user-default": "dein Standard",
-      "team-default": "Team-Standard",
-      "org-default": "Org-Standard",
-      "platform": "Plattform-Image"
+      "platform": "Plattform-Image",
+      "account-default": "Konto-Standard"
     },
     "logTruncated": "— gekürzt, lade das vollständige Log herunter —",
     "logStreamFailed": "Das Live-Log konnte nicht geladen werden. Lade die Seite neu oder das Log herunter."
@@ -944,7 +912,6 @@
     "create": "Neues Dashboard",
     "createTitle": "Neues Dashboard",
     "name": "Name",
-    "visibility": "Sichtbarkeit",
     "empty": "Noch keine Dashboards",
     "emptyText": "Ein Dashboard zeigt Diagramme der Metriken, die deine VMs und Apps senden. Jeder sieht nur Daten der VMs, die er lesen darf.",
     "search": "Dashboards suchen …",
@@ -1035,5 +1002,25 @@
     "openIn": "In Logs öffnen",
     "days": "{n} Tag | {n} Tage",
     "hours": "{n} Stunde | {n} Stunden"
+  },
+  "tags": {
+    "title": "Tags",
+    "key": "Schlüssel",
+    "value": "Wert",
+    "add": "Tag hinzufügen",
+    "remove": "Tag entfernen",
+    "save": "Tags speichern",
+    "none": "Keine Tags.",
+    "close": "Schließen",
+    "editTitle": "Tags von {name}",
+    "errors": {
+      "count": "Höchstens {max} Tags.",
+      "key": "Schlüssel bestehen aus Buchstaben, Ziffern und _ . : / = + @ - (bis 128); obs: ist reserviert.",
+      "duplicate": "Jeden Schlüssel nur einmal.",
+      "value": "Werte haben höchstens 256 Zeichen."
+    }
+  },
+  "resource": {
+    "createdBy": "Erstellt von {name}"
   }
 }

@@ -216,25 +216,13 @@
     "value": "Value",
     "unchanged": "unchanged",
     "type": "Type",
-    "scope": "Scope",
-    "scopeOrg": "org",
-    "scopeTeam": "team",
-    "scopePrivate": "private",
     "makeSecret": "Make this a secret (sealed, write-only)",
     "save": "Save",
     "edit": "Edit",
-    "move": "Move",
-    "moveTitle": "Move {name}",
     "delete": "Delete",
     "deleteTitle": "Delete variable",
     "deleteBody": "Delete {name}? This cannot be undone.",
     "empty": "No variables yet.",
-    "tab": {
-      "all": "All",
-      "org": "Org",
-      "teams": "Teams",
-      "private": "Private"
-    },
     "hosts": "Hosts",
     "hostsPlaceholder": "One host per line, e.g. api.github.com",
     "hostsHint": "Bind to hosts (VMs get a placeholder; the value is only sent to these hosts over HTTPS)",
@@ -253,11 +241,9 @@
     "connectTitle": "Connect an integration",
     "replaceTitle": "Replace {kind} token",
     "kind": "Kind",
-    "scope": "Scope",
     "account": "Account",
     "delivery": "Delivery",
     "status": "Status",
-    "noScope": "This kind is already connected in every scope you can manage.",
     "source": "Source",
     "sourceSignIn": "Sign in",
     "sourceToken": "Paste setup token",
@@ -280,7 +266,6 @@
     "modeVm": "Inside the VM: programs in the VM can read the token",
     "mode_proxy": "proxy",
     "mode_vm": "inside VM",
-    "teamVmWarning": "Every member who can connect to a team VM can read it.",
     "revokeBody": "This token was readable inside a VM. Rotate or revoke it at the provider.",
     "revokeLink": "Open {kind} token settings",
     "ok": "ok",
@@ -324,7 +309,11 @@
     "adcJson": "Or paste application_default_credentials.json",
     "quotaProject": "Quota project",
     "quotaInvalid": "invalid quota project",
-    "quotaHint": "Used by Google SDKs such as Python. gcloud sends its own project; Terraform needs user_project_override."
+    "quotaHint": "Used by Google SDKs such as Python. gcloud sends its own project; Terraform needs user_project_override.",
+    "personal": "personal ({name})",
+    "owner": "Owner",
+    "alreadyConnected": "This kind is already connected in this account.",
+    "sharedVmWarning": "Everyone who can connect to a VM in this account can read it."
   },
   "nodes": {
     "subtitle": "Machines that run your VMs.",
@@ -409,7 +398,6 @@
     "create": "Create VM",
     "createTitle": "Create VM",
     "name": "Name",
-    "owner": "Owner",
     "node": "Node",
     "state": "State",
     "cpu": "vCPUs",
@@ -418,10 +406,6 @@
     "ip": "IP address",
     "ipHint": "reachable from the node only",
     "created": "Created",
-    "ownerMe": "Me",
-    "ownerTeam": "Team {name}",
-    "hintUser": "The VM gets your SSH keys and variables.",
-    "hintTeam": "The VM gets the team members' SSH keys and the team variables.",
     "invalidName": "Lowercase letters, digits and hyphens; must start and end with a letter or digit; max 63 characters.",
     "invalidRange": "Between {min} and {max}.",
     "start": "Start",
@@ -442,8 +426,7 @@
     "empty": "No VMs yet.",
     "tab": {
       "all": "All",
-      "mine": "Mine",
-      "teams": "Teams"
+      "mine": "Mine"
     },
     "states": {
       "pending": "Pending",
@@ -498,7 +481,8 @@
       "empty": "No deleted VMs.",
       "size": "Size"
     },
-    "deleting": "Deleting…"
+    "deleting": "Deleting…",
+    "createdBy": "Created by"
   },
   "devices": {
     "subtitle": "WireGuard devices that connect you to your VMs.",
@@ -583,17 +567,11 @@
     "create": "Create disk",
     "createTitle": "Create disk",
     "name": "Name",
-    "owner": "Owner",
     "size": "Size (GB)",
     "used": "Used",
     "state": "State",
     "attachedTo": "Attached to",
     "empty": "No disks yet.",
-    "tab": {
-      "all": "All",
-      "mine": "Mine",
-      "teams": "Teams"
-    },
     "states": {
       "creating": "Creating",
       "ready": "Ready",
@@ -746,8 +724,6 @@
     "createTitle": "Create image",
     "name": "Name",
     "description": "Description",
-    "visibility": "Visibility",
-    "visibilityHint": "Widening visibility deletes the existing versions; the next build or push creates shared ones. Narrowing keeps them.",
     "empty": "No images yet",
     "emptyText": "Create an image, write a Dockerfile and build it, or push an image built elsewhere.",
     "search": "Search images",
@@ -817,7 +793,7 @@
     "discard": "Discard",
     "reload": "Reload",
     "refs": "Secrets and integrations",
-    "refsHint": "What the build may use. Private images may use private, team and org entries, team images their team's and the org's, org images only the org's.",
+    "refsHint": "What the build may use: secrets and integrations of this account.",
     "noRefs": "None.",
     "addRef": "Add a secret or integration",
     "add": "Add",
@@ -841,14 +817,8 @@
     "general": "General",
     "deleteTitle": "Delete image",
     "deleteBody": "Delete {name} with all versions, builds and logs? VMs already created from it keep running.",
-    "widenTitle": "Widen visibility",
-    "widenBody": "More people would see this image. Its existing versions are deleted; the next build or push creates new ones.",
-    "widenConfirm": "Delete versions and widen",
     "defaultTitle": "Default image",
     "defaultHint": "The image new VMs start from when none is chosen.",
-    "orgDefaultHint": "New VMs start from this image unless their team or owner sets their own default.",
-    "teamDefaultHint": "New VMs of this team start from this image; without one, the org default applies.",
-    "userDefaultHint": "Your personal VMs in {org} start from this image; without one, the org default applies.",
     "defaultConfigured": "Set here",
     "defaultEffective": "In effect",
     "defaultRemoved": "the version or tag no longer exists, so the next level applies",
@@ -877,10 +847,8 @@
     "source": {
       "label": "Source",
       "explicit": "chosen",
-      "user-default": "your default",
-      "team-default": "team default",
-      "org-default": "org default",
-      "platform": "platform image"
+      "platform": "platform image",
+      "account-default": "account default"
     },
     "logTruncated": "— truncated, download for the full log —",
     "logStreamFailed": "The live log could not be loaded. Reload the page or download the log."
@@ -944,7 +912,6 @@
     "create": "New dashboard",
     "createTitle": "New dashboard",
     "name": "Name",
-    "visibility": "Visibility",
     "empty": "No dashboards yet",
     "emptyText": "A dashboard shows charts of metrics your VMs and apps send. Each viewer sees only data of VMs they may read.",
     "search": "Search dashboards …",
@@ -1035,5 +1002,25 @@
     "openIn": "Open in Logs",
     "days": "{n} day | {n} days",
     "hours": "{n} hour | {n} hours"
+  },
+  "tags": {
+    "title": "Tags",
+    "key": "Key",
+    "value": "Value",
+    "add": "Add tag",
+    "remove": "Remove tag",
+    "save": "Save tags",
+    "none": "No tags.",
+    "close": "Close",
+    "editTitle": "Tags of {name}",
+    "errors": {
+      "count": "At most {max} tags.",
+      "key": "Keys use letters, digits and _ . : / = + @ - (up to 128); obs: is reserved.",
+      "duplicate": "Each key only once.",
+      "value": "Values have at most 256 characters."
+    }
+  },
+  "resource": {
+    "createdBy": "Created by {name}"
   }
 }

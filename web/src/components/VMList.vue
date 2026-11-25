@@ -6,11 +6,12 @@ import { useI18n } from 'vue-i18n'
 
 import { api } from '@/api'
 import OpenVMDialog from '@/components/OpenVMDialog.vue'
+import TagList from '@/components/TagList.vue'
 import { deletionLabel, gb, liveUsage, powerActions, vmTones, type VmInfo } from '@/composables/nodes'
 import { useMe } from '@/composables/useMe'
 import { Meter, ResourceList, ResourceRow, Tag } from '@/ui'
 
-const props = defineProps<{ orgId: string; vms: VmInfo[]; empty: string }>()
+const props = defineProps<{ accountId: string; vms: VmInfo[]; empty: string }>()
 const emit = defineEmits<{ changed: [] }>()
 const { t, locale } = useI18n()
 const { me } = useMe()
@@ -20,7 +21,7 @@ const busy = ref(false)
 const pendingDelete = ref<VmInfo | null>(null)
 const opening = ref<VmInfo | null>(null)
 
-const isMine = (v: VmInfo) => v.owner.kind === 'user' && v.owner.id === me.value?.user.id
+const isMine = (v: VmInfo) => v.createdBy.id === me.value?.user.id
 
 async function act(fn: () => Promise<unknown>) {
   busy.value = true
@@ -36,8 +37,8 @@ async function act(fn: () => Promise<unknown>) {
   }
 }
 
-const power = (v: VmInfo, action: string) => act(() => api(`/api/orgs/${props.orgId}/vms/${v.id}/${action}`, { method: 'POST' }))
-const remove = (v: VmInfo) => act(() => api(`/api/orgs/${props.orgId}/vms/${v.id}`, { method: 'DELETE' }))
+const power = (v: VmInfo, action: string) => act(() => api(`/api/accounts/${props.accountId}/vms/${v.id}/${action}`, { method: 'POST' }))
+const remove = (v: VmInfo) => act(() => api(`/api/accounts/${props.accountId}/vms/${v.id}`, { method: 'DELETE' }))
 </script>
 
 <template>
@@ -48,15 +49,16 @@ const remove = (v: VmInfo) => act(() => api(`/api/orgs/${props.orgId}/vms/${v.id
       :key="v.id"
       :title="v.name"
       :meta="`${v.cpus} vCPU · ${gb(v.memoryMB)} GB · ${v.diskGB} GB`"
-      :to="`/accounts/${orgId}/vms/${v.id}`"
+      :to="`/accounts/${accountId}/vms/${v.id}`"
       :tone="vmTones[v.state]"
     >
       <template #tags>
         <Tag strong>{{ v.node.name }}</Tag>
-        <Tag>{{ isMine(v) ? t('vms.mine') : v.owner.name }}</Tag>
+        <Tag :title="t('vms.createdBy')">{{ isMine(v) ? t('vms.mine') : v.createdBy.name }}</Tag>
         <Tag :tone="vmTones[v.state]">{{ t(`vms.states.${v.state}`) }}</Tag>
         <Tag v-if="v.deleteAt" tone="warning">{{ deletionLabel(v.deleteAt, t, locale) }}</Tag>
         <Tag v-if="v.legacyRuntime" tone="warning">{{ t('vms.legacyRuntime') }}</Tag>
+        <TagList :tags="v.tags" />
       </template>
       <Meter :label="t('usage.cpu')" :percent="liveUsage(v).cpu" />
       <Meter :label="t('usage.mem')" :percent="liveUsage(v).mem" />
@@ -70,7 +72,7 @@ const remove = (v: VmInfo) => act(() => api(`/api/orgs/${props.orgId}/vms/${v.id
       </template>
     </ResourceRow>
   </ResourceList>
-  <OpenVMDialog :open="!!opening" :org-id="orgId" :vm="opening" @update:open="(o) => !o && (opening = null)" />
+  <OpenVMDialog :open="!!opening" :vm="opening" @update:open="(o) => !o && (opening = null)" />
   <Dialog
     :open="!!pendingDelete"
     :title="t('vms.deleteTitle')"

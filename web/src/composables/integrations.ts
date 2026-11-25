@@ -1,4 +1,4 @@
-import type { WritableScope } from './envScopes'
+import { tagOwner } from './tags'
 
 export type IntegrationKind = 'github' | 'claude' | 'linear' | 'gcloud'
 export type IntegrationMode = 'proxy' | 'vm'
@@ -32,9 +32,11 @@ export interface ClaudeLastSwitch {
   to: string
 }
 
-export interface Integration extends WritableScope {
+export interface Integration {
   id: string
   kind: IntegrationKind
+  accountId: string
+  tags: Record<string, string>
   source: string
   mode: IntegrationMode
   account: string
@@ -45,13 +47,10 @@ export interface Integration extends WritableScope {
   wasInVm: boolean
   canEdit: boolean
   canDelete: boolean
+  canUse: boolean
   accounts?: ClaudeAccount[]
   lastSwitch?: ClaudeLastSwitch | null
   autoSwitch: boolean
-}
-
-export interface IntegrationScope extends WritableScope {
-  connected: IntegrationKind[]
 }
 
 export const kindLabels: Record<IntegrationKind, string> = { github: 'GitHub', claude: 'Claude', linear: 'Linear', gcloud: 'gcloud' }
@@ -68,7 +67,12 @@ export const daysLeft = (v: Integration) => (v.providerExpiresAt ? Math.max(0, M
 export const statusTone = (v: Integration) => (v.status === 'expired' ? 'danger' : (daysLeft(v) ?? Infinity) <= 7 ? 'warning' : 'success')
 export const statusLabel = (v: Integration, t: (key: string, args?: Record<string, unknown>) => string) =>
   v.status === 'expired' ? t('integrations.expired') : daysLeft(v) === null ? t('integrations.ok') : t('integrations.okExpires', { n: daysLeft(v) })
-export const multiAccount = (v: Integration) => v.kind === 'claude' && v.scope === 'user' && v.mode === 'proxy' && !!v.accounts?.length
+export const multiAccount = (v: Integration) => v.kind === 'claude' && !!tagOwner(v.tags) && v.mode === 'proxy' && !!v.accounts?.length
 export const shownAccount = (v: Integration) => v.accounts?.find((a) => a.active)?.account || v.account
 
 export const quotaProjectPattern = /^([a-z][a-z0-9-]{4,28}[a-z0-9])?$/
+
+// Subscriptions belong to whoever connected them; an account holds one shared integration per other kind.
+export const ownedKind = (k: IntegrationKind) => k === 'claude' || k === 'gcloud'
+export const connectable = (items: Integration[], kind: IntegrationKind, me: string) =>
+  !items.some((v) => v.kind === kind && (tagOwner(v.tags) ?? '') === (ownedKind(kind) ? me : ''))

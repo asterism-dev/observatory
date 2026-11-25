@@ -48,10 +48,10 @@ async function load() {
   if (!account.value || !me.value) return
   const id = account.value.id
   const [nodes, vms, disks, devices, keys] = await Promise.allSettled([
-    api<DashboardInput['nodes']>(`/api/orgs/${id}/nodes`),
-    api<{ vms: VmInfo[] }>(`/api/orgs/${id}/vms`).then((r) => r.vms),
-    api<{ disks: NonNullable<DashboardInput['disks']> }>(`/api/orgs/${id}/disks`).then((r) => r.disks),
-    api<DashboardInput['devices']>(`/api/orgs/${id}/devices`),
+    api<DashboardInput['nodes']>(`/api/accounts/${id}/nodes`),
+    api<{ vms: VmInfo[] }>(`/api/accounts/${id}/vms`).then((r) => r.vms),
+    api<{ disks: NonNullable<DashboardInput['disks']> }>(`/api/accounts/${id}/disks`).then((r) => r.disks),
+    api<DashboardInput['devices']>(`/api/orgs/${account.value.orgId}/devices`),
     api<unknown[]>('/api/me/ssh-keys'),
   ])
   if (id !== account.value?.id) return
@@ -65,7 +65,7 @@ async function load() {
   const vmRows = value('vms', vms)
   input.value = {
     me: me.value.user.id,
-    canCreateNode: can('node:create'),
+    canCreateNode: can('compute:node:create'),
     nodes: value('nodes', nodes),
     vms: vmRows,
     disks: value('disks', disks),
@@ -99,7 +99,7 @@ const hasAnything = computed(() => {
   return !!i && [i.nodes, i.vms, i.disks, i.devices].some((l) => l && l.length > 0)
 })
 const base = computed(() => `/accounts/${account.value?.id}`)
-const myVms = computed(() => (vmList.value ?? []).filter((v) => v.owner.kind === 'user' && v.owner.id === me.value?.user.id))
+const myVms = computed(() => (vmList.value ?? []).filter((v) => v.createdBy.id === me.value?.user.id))
 </script>
 
 <template>
@@ -120,11 +120,11 @@ const myVms = computed(() => (vmList.value ?? []).filter((v) => v.owner.kind ===
             <span>{{ t(`dashboard.step.${s.id}`) }}</span>
             <template v-if="!s.done">
               <template v-if="s.id === 'node'">
-                <Button v-if="can('node:create')" size="sm" variant="accent" @click="addNodeOpen = true">{{ t('nodes.add') }}</Button>
+                <Button v-if="can('compute:node:create')" size="sm" variant="accent" @click="addNodeOpen = true">{{ t('nodes.add') }}</Button>
                 <small v-else class="muted">{{ t('dashboard.step.nodeAsk') }}</small>
               </template>
               <router-link v-else-if="s.id === 'sshKey'" to="/profile">{{ t('nav.profile') }}</router-link>
-              <router-link v-else-if="s.id === 'device'" :to="`${base}/devices`">{{ t('devices.add') }}</router-link>
+              <router-link v-else-if="s.id === 'device'" :to="`/orgs/${account.orgId}/devices`">{{ t('devices.add') }}</router-link>
               <router-link v-else-if="s.id === 'vm'" :to="`${base}/vms`">{{ t('nav.vms') }}</router-link>
               <template v-else-if="s.id === 'ssh'">
                 <CommandBox v-if="target" class="step__command" :command="sshCommand" />
@@ -167,7 +167,7 @@ const myVms = computed(() => (vmList.value ?? []).filter((v) => v.owner.kind ===
             </template>
           </Card>
         </router-link>
-        <router-link v-if="summary.devices || errors.devices" :to="`${base}/devices`" class="tile">
+        <router-link v-if="summary.devices || errors.devices" :to="`/orgs/${account.orgId}/devices`" class="tile">
           <Card>
             <span class="muted">{{ t('nav.devices') }}</span>
             <p v-if="errors.devices" role="alert">{{ errors.devices }}</p>
@@ -180,9 +180,9 @@ const myVms = computed(() => (vmList.value ?? []).filter((v) => v.owner.kind ===
       </div>
     </Section>
     <Section v-if="vmList" :label="t('dashboard.yourVms')">
-      <VMList :org-id="account.id" :vms="myVms" :empty="t('dashboard.noOwnVms')" @changed="load" />
+      <VMList :account-id="account.id" :vms="myVms" :empty="t('dashboard.noOwnVms')" @changed="load" />
     </Section>
-    <AddNodeDialog v-model:open="addNodeOpen" :org-id="account.id" @created="load" />
+    <AddNodeDialog v-model:open="addNodeOpen" :account-id="account.id" @created="load" />
   </Page>
 </template>
 

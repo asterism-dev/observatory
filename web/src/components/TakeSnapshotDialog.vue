@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n'
 import { api } from '@/api'
 import type { VmInfo } from '@/composables/nodes'
 
-const props = defineProps<{ open: boolean; orgId: string; vm: VmInfo }>()
+const props = defineProps<{ open: boolean; accountId: string; vm: VmInfo }>()
 const emit = defineEmits<{ 'update:open': [boolean]; taken: [] }>()
 
 const { t } = useI18n()
@@ -30,7 +30,7 @@ async function take() {
   busy.value = true
   error.value = ''
   try {
-    await api(`/api/orgs/${props.orgId}/vms/${props.vm.id}/snapshots`, {
+    await api(`/api/accounts/${props.accountId}/vms/${props.vm.id}/snapshots`, {
       method: 'POST',
       body: JSON.stringify({ name: name.value, memory: live.value && memory.value }),
     })
