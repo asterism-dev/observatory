@@ -68,11 +68,6 @@ func (s *Store) Disk(ctx context.Context, account, id uuid.UUID) (Disk, error) {
 	return scanDisk(s.q.QueryRow(ctx, diskSelect+" AND d.account_id = $1 AND d.id = $2", account, id))
 }
 
-// OrgDisk finds a disk in any account of the org, for checks against the disk's own account.
-func (s *Store) OrgDisk(ctx context.Context, org, id uuid.UUID) (Disk, error) {
-	return scanDisk(s.q.QueryRow(ctx, diskSelect+" AND d.org_id = $1 AND d.id = $2", org, id))
-}
-
 func (s *Store) SetDiskTags(ctx context.Context, account, id uuid.UUID, tags map[string]string) (Disk, error) {
 	tag, err := s.q.Exec(ctx, "UPDATE disks SET tags = $3 WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL", id, account, tags)
 	if err != nil {

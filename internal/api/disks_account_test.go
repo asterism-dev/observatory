@@ -133,13 +133,13 @@ func TestAttachDiskFromOtherAccountRefused(t *testing.T) {
 	attach := func(disk string) int {
 		return e.send("PUT", vmsPath(a)+"/"+v.ID+"/disks", bobTok, `{"disks":[{"diskId":"`+disk+`","mountPath":"/data"}],"restartAllowed":true}`).Code
 	}
-	if code := attach(foreign.ID); code != 403 {
+	if code := attach(foreign.ID); code != 404 {
 		t.Fatalf("foreign disk without share: %d", code)
 	}
 	e.exec(`INSERT INTO account_shares (owner_account_id, grantees, effect, actions, resources) VALUES ($1, $2, 'allow', '{compute:disk:use}', $3)`,
 		b, []uuid.UUID{a}, []string{"obs:compute:" + b.String() + ":disk/*"})
 	e.reloadIAM()
-	if code := attach(foreign.ID); code != 409 {
+	if code := attach(foreign.ID); code != 404 {
 		t.Fatalf("foreign disk with share: %d", code)
 	}
 	if code := attach(own.ID); code != 200 {

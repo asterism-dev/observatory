@@ -647,7 +647,7 @@ func (h *api) setVMDisks(w http.ResponseWriter, r *http.Request) {
 			if slices.ContainsFunc(current, func(c store.VMDisk) bool { return c.DiskID == d.DiskID }) {
 				continue
 			}
-			disk, err := tx.OrgDisk(r.Context(), v.OrgID, d.DiskID)
+			disk, err := tx.Disk(r.Context(), v.AccountID, d.DiskID)
 			if err != nil {
 				return err
 			}

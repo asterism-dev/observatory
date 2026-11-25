@@ -383,8 +383,8 @@ func TestSetVMDisksAPI(t *testing.T) {
 	if rec := e.setVMDisks(tok, org, v.ID, false, d.ID); rec.Code != 200 || len(e.audit("vm:disks")) != 1 {
 		t.Fatalf("same list: %d", rec.Code)
 	}
-	if rec := e.setVMDisks(tok, org, v.ID, false, d.ID, td.ID); rec.Code != 403 {
-		t.Fatalf("disk of another account without share: %d", rec.Code)
+	if rec := e.setVMDisks(tok, org, v.ID, false, d.ID, td.ID); rec.Code != 404 {
+		t.Fatalf("disk of another account: %d", rec.Code)
 	}
 	if rec := e.send("PUT", vmsPath(e.orgAccount(org))+"/"+v.ID+"/disks", tok, `{"disks":[{"diskId":"`+d.ID+`","mountPath":"/etc"}]}`); rec.Code != 400 {
 		t.Fatalf("reserved path: %d", rec.Code)
