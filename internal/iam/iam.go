@@ -25,6 +25,7 @@ type Service struct {
 	load func(context.Context) (store.IAMSnapshot, error)
 	mu   sync.Mutex
 	cur  atomic.Pointer[state]
+	hook func(context.Context)
 }
 
 func New(ctx context.Context, load func(context.Context) (store.IAMSnapshot, error)) (*Service, error) {
@@ -45,7 +46,17 @@ func (s *Service) Reload(ctx context.Context) error {
 		return err
 	}
 	s.cur.Store(build(snap))
+	if s.hook != nil {
+		s.hook(ctx)
+	}
 	return nil
+}
+
+// OnReload runs fn after every successful reload, under the reload lock.
+func (s *Service) OnReload(fn func(context.Context)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hook = fn
 }
 
 func build(snap store.IAMSnapshot) *state {
@@ -154,6 +165,17 @@ func (s *Service) Member(org, user uuid.UUID) (string, bool) {
 	return "", false
 }
 
+// Members lists the org's members.
+func (s *Service) Members(org uuid.UUID) []uuid.UUID {
+	var out []uuid.UUID
+	for _, m := range s.cur.Load().snap.Members {
+		if m.OrgID == org {
+			out = append(out, m.UserID)
+		}
+	}
+	return out
+}
+
 func (s *Service) AccountsOf(user uuid.UUID) []store.Account {
 	st := s.cur.Load()
 	var out []store.Account
@@ -210,6 +232,12 @@ func (s *Service) OrgOf(account uuid.UUID) uuid.UUID { return s.cur.Load().accou
 
 func (s *Service) Can(user, acting uuid.UUID, action string, id policy.ID, ctx policy.Context) policy.Decision {
 	return policy.Decide(s.Rights(user), policy.Request{Acting: acting, Action: action, Resource: id, Context: ctx})
+}
+
+// CanConnect decides device access to v and whether user's SSH keys boot with v.
+func (s *Service) CanConnect(user uuid.UUID, v store.VM) bool {
+	id := policy.NewID("compute", v.AccountID, "vm", v.ID.String())
+	return s.Can(user, v.AccountID, "compute:vm:connect", id, policy.ResourceContext(v.Tags, v.CreatedBy)).Allowed
 }
 
 // RoleRules returns a custom role's rules including its parents'.

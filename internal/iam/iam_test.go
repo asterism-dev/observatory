@@ -123,3 +123,31 @@ func TestServiceReloadKeepsOldOnError(t *testing.T) {
 		t.Fatal("old state must stay")
 	}
 }
+
+func TestOnReloadRunsAfterSuccessfulSwap(t *testing.T) {
+	snap, id := snapshot()
+	fail := false
+	s, err := iam.New(context.Background(), func(context.Context) (store.IAMSnapshot, error) {
+		if fail {
+			return store.IAMSnapshot{}, errors.New("boom")
+		}
+		return snap, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	s.OnReload(func(context.Context) {
+		calls++
+		if len(s.Rights(id["bob"]).Accounts) != 1 {
+			t.Error("hook runs before the swap")
+		}
+	})
+	if err := s.Reload(context.Background()); err != nil || calls != 1 {
+		t.Fatalf("reload: %v, %d calls", err, calls)
+	}
+	fail = true
+	if err := s.Reload(context.Background()); err == nil || calls != 1 {
+		t.Fatalf("failed reload: %v, %d calls", err, calls)
+	}
+}

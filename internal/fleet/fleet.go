@@ -17,7 +17,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/netaddr"
@@ -32,7 +31,6 @@ const platformImageRef = "observatory/standard"
 
 type Fleet struct {
 	store *store.Store
-	authz *authz.Service
 	iam   *iam.Service
 	net   *network.Hub
 
@@ -63,15 +61,17 @@ type Fleet struct {
 // BuilderBoot returns a builder VM's whole env and its integration tokens.
 type BuilderBoot func(ctx context.Context, v store.VM) (map[string]string, []proto.IntegrationToken, error)
 
-func New(ctx context.Context, s *store.Store, z *authz.Service, rights *iam.Service, n *network.Hub) (*Fleet, error) {
+func New(ctx context.Context, s *store.Store, rights *iam.Service, n *network.Hub) (*Fleet, error) {
 	maxSeq, err := s.MaxReleaseSeq(ctx)
 	if err != nil {
 		return nil, err
 	}
-	f := &Fleet{store: s, authz: z, iam: rights, net: n, conns: map[uuid.UUID]*conn{}, diskErrs: map[uuid.UUID]map[string]string{}, retrying: map[uuid.UUID]bool{}, imageRetries: map[uuid.UUID]imageRetry{},
+	f := &Fleet{store: s, iam: rights, net: n, conns: map[uuid.UUID]*conn{}, diskErrs: map[uuid.UUID]map[string]string{}, retrying: map[uuid.UUID]bool{}, imageRetries: map[uuid.UUID]imageRetry{},
 		runs: map[uuid.UUID]*updateRun{}, updateErrs: map[uuid.UUID]string{}, updateTimeouts: updateTimeouts{back: 15 * time.Minute, vms: 10 * time.Minute, vmErrGrace: 2 * time.Minute, poll: 2 * time.Second}}
 	f.ctx, f.stop = context.WithCancel(ctx)
 	f.seq.Store(max(uint64(time.Now().UnixNano()), maxSeq+1))
+	// ponytail: any rights change re-pushes every node (kicks coalesce); diff connect rights per org if pushes get costly.
+	rights.OnReload(func(context.Context) { f.notifyAll() })
 	return f, nil
 }
 
@@ -189,6 +189,14 @@ func (f *Fleet) NotifyOrg(org uuid.UUID) {
 		if c.org == org {
 			c.kick()
 		}
+	}
+}
+
+func (f *Fleet) notifyAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.conns {
+		c.kick()
 	}
 }
 
@@ -457,28 +465,12 @@ func (f *Fleet) nics(ctx context.Context, v store.VM, rank map[uuid.UUID]int) ([
 	return out, nil
 }
 
-// ponytail: keys and env resolved per VM; cache per owner if nodes carry many VMs of one owner.
+// ponytail: keys and env resolved per VM; cache per account if nodes carry many VMs of one account.
 func (f *Fleet) boot(ctx context.Context, org uuid.UUID, v store.VM) (_ *proto.Boot, _ []proto.HostBoundSecret, _ []proto.IntegrationToken, unresolved bool, _ error) {
 	if v.Kind == store.VMKindBuilder {
 		return f.bootBuilder(ctx, v)
 	}
-	var users []uuid.UUID
-	switch {
-	case v.UserID != nil:
-		users = []uuid.UUID{*v.UserID}
-	case v.TeamID != nil:
-		members, err := f.store.TeamMembers(ctx, org, *v.TeamID)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		for _, m := range members {
-			users = append(users, m.User.ID)
-		}
-	default:
-		users = []uuid.UUID{v.CreatedBy}
-	}
-	// Removing a member leaves their VMs with the account, but their keys must not stay on them.
-	users = slices.DeleteFunc(users, func(u uuid.UUID) bool { _, ok := f.iam.Member(org, u); return !ok })
+	users := slices.DeleteFunc(f.iam.Members(org), func(u uuid.UUID) bool { return !f.iam.CanConnect(u, v) })
 	keys, err := f.store.SSHKeysOf(ctx, users)
 	if err != nil {
 		return nil, nil, nil, false, err

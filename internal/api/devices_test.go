@@ -113,7 +113,7 @@ func TestDeviceCreateConfigOnce(t *testing.T) {
 	}
 }
 
-func TestDeviceVisibility(t *testing.T) {
+func TestDevicesOwnOrAdmin(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	admin, adminTok := e.user("bob")
@@ -151,6 +151,16 @@ func TestDeviceVisibility(t *testing.T) {
 	}
 	if n := len(e.audit(store.ActionDeviceDelete)); n != 2 {
 		t.Fatalf("audit rows: %d", n)
+	}
+	if all := e.listDevices(ownerTok, org); len(all) != 1 || all[0].Owner.Name != "dave" || !all[0].CanDelete {
+		t.Fatalf("owner list: %+v", all)
+	}
+	dd := e.listDevices(daveTok, org)
+	if len(dd) != 1 {
+		t.Fatalf("dave list: %+v", dd)
+	}
+	if rec := e.do("DELETE", devicesPath(org)+"/"+dd[0].ID, daveTok); rec.Code != 204 {
+		t.Fatalf("dave deletes own: %d", rec.Code)
 	}
 }
 

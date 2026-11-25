@@ -33,7 +33,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/fleet"
 	"github.com/asterism-dev/observatory/internal/iam"
@@ -51,7 +50,6 @@ type env struct {
 	t     *testing.T
 	pool  *pgxpool.Pool
 	s     *store.Store
-	z     *authz.Service
 	iam   *iam.Service
 	h     *network.Hub
 	f     *fleet.Fleet
@@ -73,26 +71,22 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	z, err := authz.NewService(ctx, s.PolicySnapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := network.Load(ctx, s, z, network.Config{GatewayHost: "gw.test", GatewayToken: "0123456789abcdef0123456789abcdef"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	rights, err := iam.New(ctx, s.IAMSnapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := fleet.New(ctx, s, z, rights, h)
+	h, err := network.Load(ctx, s, rights, network.Config{GatewayHost: "gw.test", GatewayToken: "0123456789abcdef0123456789abcdef"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := fleet.New(ctx, s, rights, h)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(f.Close)
 	srv := httptest.NewServer(http.HandlerFunc(f.ServeConnect))
 	t.Cleanup(srv.Close)
-	return &env{t: t, pool: pool, s: s, z: z, iam: rights, h: h, f: f, srv: srv, owner: u.User.ID, org: org}
+	return &env{t: t, pool: pool, s: s, iam: rights, h: h, f: f, srv: srv, owner: u.User.ID, org: org}
 }
 
 func (e *env) node(org uuid.UUID, name string) (store.Node, string) {
@@ -353,47 +347,64 @@ func TestDesiredOnlyOwnNodeAndForeignStatusIgnored(t *testing.T) {
 	}
 }
 
-func TestTeamMemberRemovalDropsKey(t *testing.T) {
+func (e *env) invite(name string) uuid.UUID {
+	e.t.Helper()
 	ctx := context.Background()
-	e := newEnv(t)
-	n, cred := e.node(e.org.ID, "n")
-	team, err := e.s.CreateTeam(ctx, e.org.ID, "core")
+	u, err := e.s.Login(ctx, store.Identity{Subject: name, Email: name + "@x.io", Name: name})
 	if err != nil {
-		t.Fatal(err)
-	}
-	bob, err := e.s.Login(ctx, store.Identity{Subject: "bob", Email: "bob@x.io", Name: "bob"})
-	if err != nil {
-		t.Fatal(err)
+		e.t.Fatal(err)
 	}
 	tok, _, err := e.s.CreateInvite(ctx, e.org.ID, store.RoleMember, e.owner, time.Hour)
 	if err != nil {
+		e.t.Fatal(err)
+	}
+	if _, _, err := e.s.AcceptInvite(ctx, tok, u.User.ID); err != nil {
+		e.t.Fatal(err)
+	}
+	return u.User.ID
+}
+
+func TestBootKeysFollowConnect(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	n, cred := e.node(e.org.ID, "n")
+	ops, err := e.s.CreateAccount(ctx, e.org.ID, "ops", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := e.s.AcceptInvite(ctx, tok, bob.User.ID); err != nil {
-		t.Fatal(err)
-	}
-	for _, u := range []uuid.UUID{e.owner, bob.User.ID} {
-		if err := e.s.SetTeamMember(ctx, e.org.ID, team.ID, u, false); err != nil {
+	bob, carol, dave, erin := e.invite("bob"), e.invite("carol"), e.invite("dave"), e.invite("erin")
+	for u, role := range map[uuid.UUID]string{bob: "member", carol: "viewer", erin: "member"} {
+		if _, err := e.s.CreateAccountBinding(ctx, store.AccountBinding{AccountID: ops.ID, UserID: u, Builtin: role}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := e.iam.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
-	ownerKey, bobKey := e.sshKey(e.owner), e.sshKey(bob.User.ID)
-	e.vm(e.org.ID, n.ID, "team-vm", nil, &team.ID)
+	ownerKey, bobKey, erinKey := e.sshKey(e.owner), e.sshKey(bob), e.sshKey(erin)
+	e.sshKey(carol)
+	e.sshKey(dave)
+	if _, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org.ID, NodeID: n.ID, AccountID: ops.ID, Name: "ops-vm", CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: dave}); err != nil {
+		t.Fatal(err)
+	}
 
 	node := e.connect(cred)
 	first := node.desired()
-	if keys := first.Desired[0].Boot.SSHPublicKeys; len(keys) != 2 || !slices.Contains(keys, ownerKey) || !slices.Contains(keys, bobKey) {
-		t.Fatalf("keys = %v", keys)
+	want := []string{ownerKey, bobKey, erinKey}
+	slices.Sort(want)
+	if keys := first.Desired[0].Boot.SSHPublicKeys; !slices.Equal(keys, want) {
+		t.Fatalf("keys = %v, want owner, bob and erin", keys)
 	}
-	if err := e.s.RemoveTeamMember(ctx, e.org.ID, team.ID, bob.User.ID); err != nil {
+	if err := e.s.RemoveMember(ctx, e.org.ID, erin); err != nil {
 		t.Fatal(err)
 	}
-	e.f.NotifyOrg(e.org.ID)
+	if err := e.iam.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
 	second := node.desired()
-	if keys := second.Desired[0].Boot.SSHPublicKeys; !slices.Equal(keys, []string{ownerKey}) {
+	want = []string{ownerKey, bobKey}
+	slices.Sort(want)
+	if keys := second.Desired[0].Boot.SSHPublicKeys; !slices.Equal(keys, want) {
 		t.Fatalf("keys after removal = %v", keys)
 	}
 	if second.Seq <= first.Seq {
@@ -406,29 +417,22 @@ func TestRemovedMemberKeyDropped(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
-	bob, err := e.s.Login(ctx, store.Identity{Subject: "bob", Email: "bob@x.io", Name: "bob"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.pool.Exec(ctx, "INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')", e.org.ID, bob.User.ID); err != nil {
-		t.Fatal(err)
-	}
+	bob := e.invite("bob")
 	if err := e.iam.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
-	bobKey := e.sshKey(bob.User.ID)
-	e.vm(e.org.ID, n.ID, "bob-vm", &bob.User.ID, nil)
+	bobKey := e.sshKey(bob)
+	e.vm(e.org.ID, n.ID, "bob-vm", &bob, nil)
 	node := e.connect(cred)
 	if keys := node.desired().Desired[0].Boot.SSHPublicKeys; !slices.Equal(keys, []string{bobKey}) {
 		t.Fatalf("keys = %v", keys)
 	}
-	if err := e.s.RemoveMember(ctx, e.org.ID, bob.User.ID); err != nil {
+	if err := e.s.RemoveMember(ctx, e.org.ID, bob); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.iam.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
-	e.f.NotifyOrg(e.org.ID)
 	if keys := node.desired().Desired[0].Boot.SSHPublicKeys; len(keys) != 0 {
 		t.Fatalf("keys after removal = %v", keys)
 	}
@@ -1020,7 +1024,7 @@ func TestSeqStartsAboveRecordedReleaseSeqs(t *testing.T) {
 	if _, err := e.pool.Exec(ctx, "UPDATE disk_exports SET releasing = true, release_seq = $2 WHERE disk_id = $1", d.ID, future); err != nil {
 		t.Fatal(err)
 	}
-	f, err := fleet.New(ctx, e.s, e.z, e.iam, e.h)
+	f, err := fleet.New(ctx, e.s, e.iam, e.h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1277,7 +1281,7 @@ func (e *env) privateVar(org, user uuid.UUID, name, value string, hosts ...strin
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := e.z.Reload(ctx); err != nil {
+	if err := e.iam.Reload(ctx); err != nil {
 		e.t.Fatal(err)
 	}
 	return v
@@ -1358,7 +1362,7 @@ func TestDesiredOtherOrgNoValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.z.Reload(ctx); err != nil {
+	if err := e.iam.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
 	nB, credB := e.node(orgB.ID, "b")
@@ -1636,7 +1640,7 @@ func TestDesiredIntegrationsOtherOrg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.z.Reload(ctx); err != nil {
+	if err := e.iam.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
 	nB, credB := e.node(orgB.ID, "b")

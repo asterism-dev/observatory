@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/netaddr"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -35,8 +34,6 @@ func (h *Hub) State(ctx context.Context) (proto.GatewayState, error) {
 	if err != nil {
 		return proto.GatewayState{}, err
 	}
-	// Revocations reach the allow lists on the next successful authz reload, which may trail this snapshot.
-	connect := h.authz.Enforcer().ConnectChecker()
 	st := proto.GatewayState{
 		UnderlayKey: h.underlay.priv,
 		ClientsKey:  h.clients.priv,
@@ -76,7 +73,7 @@ func (h *Hub) State(ctx context.Context) (proto.GatewayState, error) {
 			continue
 		}
 		vms[vm.ID] = vm
-		o.Ports = append(o.Ports, port(MgmtPort(vm.ID), vm, vm.MgmtIP, allowFrom(connect, vm, devices[vm.OrgID])))
+		o.Ports = append(o.Ports, port(MgmtPort(vm.ID), vm, vm.MgmtIP, h.allowFrom(vm, devices[vm.OrgID])))
 		o.Records[strings.ToLower(vm.Name)+".internal"] = vm.MgmtIP.String()
 	}
 	type netRef struct {
@@ -115,22 +112,14 @@ func port(name string, vm store.VM, ip netip.Addr, allow []string) proto.Gateway
 	return proto.GatewayPort{Name: name, MAC: netaddr.MAC(ip), IP: ip.String(), Chassis: vm.NodeID.String(), AllowFrom: allow}
 }
 
-// allowFrom checks CanConnect once per user: a user VM only for its owner, a team VM for each user with a device in the org.
-func allowFrom(c *authz.ConnectChecker, vm store.VM, byUser map[uuid.UUID][]store.Device) []string {
-	ref := authz.VMRef{OrgID: vm.OrgID, ID: vm.ID, UserID: vm.UserID, TeamID: vm.TeamID}
+// allowFrom lists the org's devices whose user may connect to vm; rights changes show on the gateway's next state poll.
+func (h *Hub) allowFrom(vm store.VM, byUser map[uuid.UUID][]store.Device) []string {
 	var out []string
-	add := func(user uuid.UUID) {
-		if c.CanConnect(user, ref) {
-			for _, d := range byUser[user] {
+	for user, ds := range byUser {
+		if h.iam.CanConnect(user, vm) {
+			for _, d := range ds {
 				out = append(out, d.IP.String())
 			}
-		}
-	}
-	if vm.UserID != nil {
-		add(*vm.UserID)
-	} else {
-		for user := range byUser {
-			add(user)
 		}
 	}
 	slices.Sort(out)

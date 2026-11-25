@@ -49,21 +49,6 @@ func (h *api) orgFromPath(w http.ResponseWriter, r *http.Request) (store.Members
 	return store.Membership{}, false
 }
 
-// authorizeOrg audits and 403s a denial; it doesn't check membership, so resolve org via orgFromPath first.
-func (h *api) authorizeOrg(w http.ResponseWriter, r *http.Request, org uuid.UUID, obj, act string) bool {
-	p, _ := auth.PrincipalFrom(r.Context())
-	allowed := h.z.Enforcer().Allowed(authz.UserSubject(p.User.ID), org, obj, act)
-	if h.shadow != nil {
-		h.shadow.Compare(p.User.ID, org, obj, act, allowed)
-	}
-	if allowed {
-		return true
-	}
-	h.auditDenied(r, org, obj, act)
-	writeError(w, http.StatusForbidden, "forbidden")
-	return false
-}
-
 func (h *api) auditDenied(r *http.Request, org uuid.UUID, obj, act string) {
 	if err := h.store.Audit(r.Context(), auditEntry(r, &org, act, obj, store.ResultDenied)); err != nil {
 		slog.Error("audit denied access", "org", org, "action", act, "err", err)

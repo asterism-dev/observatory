@@ -55,12 +55,11 @@ func (h *api) listDevices(w http.ResponseWriter, r *http.Request) {
 		names[mb.User.ID] = mb.User.Name
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
+	all := privileged(m.Role)
 	out := []deviceJSON{}
 	for _, d := range ds {
-		obj := authz.UserDevicesObject(d.UserID)
-		if e.Allowed(sub, m.Org.ID, obj, "device:list") {
-			out = append(out, h.deviceJSON(d, names[d.UserID], e.Allowed(sub, m.Org.ID, obj, store.ActionDeviceDelete)))
+		if all || d.UserID == p.User.ID {
+			out = append(out, h.deviceJSON(d, names[d.UserID], true))
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -81,9 +80,6 @@ func (h *api) createDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	if !h.authorizeOrg(w, r, m.Org.ID, authz.UserDevicesObject(p.User.ID), store.ActionDeviceCreate) {
-		return
-	}
 	priv, pub, err := wgkey.Generate()
 	if err != nil {
 		serverError(w, "device key", err)
@@ -141,7 +137,9 @@ func (h *api) deleteDevice(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "device", err)
 		return
 	}
-	if !h.authorizeOrg(w, r, d.OrgID, authz.UserDevicesObject(d.UserID), store.ActionDeviceDelete) {
+	if p, _ := auth.PrincipalFrom(r.Context()); d.UserID != p.User.ID && !privileged(m.Role) {
+		h.auditDenied(r, d.OrgID, authz.UserDevicesObject(d.UserID), store.ActionDeviceDelete)
+		writeError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {

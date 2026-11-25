@@ -85,7 +85,7 @@ func run() error {
 		shadow = accounts.NewShadow(s.AccountSnapshot)
 		z.OnReload(shadow.Reload)
 	}
-	nh, err := network.Load(ctx, s, z, network.Config{GatewayHost: cfg.GatewayHost, GatewayToken: cfg.GatewayToken})
+	nh, err := network.Load(ctx, s, rights, network.Config{GatewayHost: cfg.GatewayHost, GatewayToken: cfg.GatewayToken})
 	if err != nil {
 		return err
 	}
@@ -102,7 +102,7 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	a.Routes(mux)
-	f, err := fleet.New(ctx, s, z, rights, nh)
+	f, err := fleet.New(ctx, s, rights, nh)
 	if err != nil {
 		return err
 	}

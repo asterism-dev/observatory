@@ -10,7 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/netaddr"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -32,7 +32,7 @@ type wgKeys struct{ priv, pub string }
 // Hub holds the gateway's keys and the OVN CA; private keys leave it only in the gateway state.
 type Hub struct {
 	store    *store.Store
-	authz    *authz.Service
+	iam      *iam.Service
 	cfg      Config
 	underlay wgKeys
 	clients  wgKeys
@@ -43,14 +43,14 @@ type Hub struct {
 }
 
 // Load reads the hub's sealed network secrets, generating each on first start.
-func Load(ctx context.Context, s *store.Store, z *authz.Service, c Config) (*Hub, error) {
+func Load(ctx context.Context, s *store.Store, rights *iam.Service, c Config) (*Hub, error) {
 	if c.GatewayHost == "" {
 		return nil, errors.New("gateway host is required")
 	}
 	if len(c.GatewayToken) < minTokenLen {
 		return nil, fmt.Errorf("gateway token must be at least %d characters", minTokenLen)
 	}
-	h := &Hub{store: s, authz: z, cfg: c}
+	h := &Hub{store: s, iam: rights, cfg: c}
 	var err error
 	if h.underlay, err = loadWG(ctx, s, "wg-underlay"); err != nil {
 		return nil, err

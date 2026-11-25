@@ -55,11 +55,11 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	a := &auth.Handler{Store: s, PublicURL: &url.URL{Scheme: "https", Host: "hub.test"}}
-	nh, err := network.Load(context.Background(), s, z, network.Config{GatewayHost: "hub.test", GatewayToken: gatewayToken})
+	nh, err := network.Load(context.Background(), s, ia, network.Config{GatewayHost: "hub.test", GatewayToken: gatewayToken})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := fleet.New(context.Background(), s, z, ia, nh)
+	f, err := fleet.New(context.Background(), s, ia, nh)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func newEnv(t *testing.T) *env {
 
 func (e *env) newFleet() *fleet.Fleet {
 	e.t.Helper()
-	f, err := fleet.New(context.Background(), e.store, e.z, e.api.iam, e.net)
+	f, err := fleet.New(context.Background(), e.store, e.api.iam, e.net)
 	if err != nil {
 		e.t.Fatal(err)
 	}
