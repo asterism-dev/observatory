@@ -62,7 +62,10 @@ filesystems fall back to a sparse copy. Operation and security of disks: [disks.
 
 The container reads `OBSERVATORY_GATEWAY_TOKEN` and `HUB_URL` (default `http://host.docker.internal:8090`). For a
 hub on another port, set `HUB_URL` in the shell or in `hub.env`. The gateway needs the `openvswitch` and `wireguard`
-kernel modules on the Docker host; the compose `modules` service loads them.
+kernel modules on the Docker host. The dev compose `modules` service loads them on every `make gateway-up`; a deployed
+host loads them at boot through `/etc/modules-load.d` ([deploy.md](deploy.md#requirements)), because the Docker daemon
+restarts the gateway after a reboot without running one-shot compose services. Until the hub listens, the gateway logs
+`connection refused` and retries on the next poll.
 
 Do not run the gateway on a host that is also a node: both would share the kernel's OVS datapath.
 

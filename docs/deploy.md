@@ -8,7 +8,12 @@ Zitadel stack in `deploy/idp/`.
 ## Requirements
 
 - A Linux amd64 host with Docker and the Compose plugin; the kernel must provide the `openvswitch` and `wireguard`
-  modules (the stack loads them).
+  modules, loaded now and at every boot (the gateway does not start without them):
+
+  ```sh
+  printf 'openvswitch\nwireguard\n' | sudo tee /etc/modules-load.d/observatory-gateway.conf
+  sudo modprobe -a openvswitch wireguard
+  ```
 - Open ports: TCP 8090 (plain HTTP) or 80 and 443 (`tls` profile), and UDP 51820 and 51821 (nodes and devices);
   with the bundled login service also TCP 8080.
 

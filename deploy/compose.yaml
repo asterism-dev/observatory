@@ -102,13 +102,6 @@ services:
       - -search.maxQueryDuration=60s
     volumes:
       - logs-data:/storage
-  # Loads the kernel modules the gateway needs; built-in modules make modprobe fail harmlessly.
-  modules:
-    image: alpine:3.22
-    privileged: true
-    volumes:
-      - /lib/modules:/lib/modules:ro
-    command: ["sh", "-c", "modprobe -a openvswitch wireguard || true"]
   gateway:
     image: ghcr.io/asterism-dev/observatory-gateway:${OBSERVATORY_VERSION:-latest}
     build:
@@ -116,8 +109,6 @@ services:
       dockerfile: deploy/gateway.Dockerfile
     restart: unless-stopped
     depends_on:
-      modules:
-        condition: service_completed_successfully
       hub:
         condition: service_started
     cap_add: [NET_ADMIN]
