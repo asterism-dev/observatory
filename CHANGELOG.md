@@ -1,3 +1,9 @@
+## v0.23.2 (2026-11-29)
+
+### Fix
+
+- **deploy**: load gateway kernel modules at boot via modules-load.d (#64)
+
 ## v0.23.1 (2026-11-25)
 
 ### Fix
