@@ -3,6 +3,7 @@ package accounts_test
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -66,6 +67,18 @@ func TestMaterialize(t *testing.T) {
 	exec(`INSERT INTO images (org_id, scope, name, created_by) VALUES ($1, 'org', $2, $3)`, org, longName, alice)
 	userImage := id(`INSERT INTO images (org_id, scope, user_id, name, created_by) VALUES ($1, 'user', $2, $3, $2) RETURNING id`, org, firstLast, longName)
 	exec(`INSERT INTO limits (org_id, scope, vcpu) VALUES ($1, 'team:' || $2::text, 4), ($1, 'user:' || $3::text, 2)`, org, team, bob)
+	exec(`INSERT INTO integrations (id, org_id, kind, source, scope, placeholder, nonce, ciphertext, created_by, updated_by)
+		VALUES ($1, $2, 'github', 'pat', 'org', 'p2', '\x00', '\x00', $3, $3)`, uuid.New(), org, alice)
+	node := id(`INSERT INTO nodes (org_id, name) VALUES ($1, 'n') RETURNING id`, org)
+	vm := func(name string, user, team, by uuid.UUID) {
+		exec(`INSERT INTO vms (org_id, node_id, user_id, team_id, name, cpus, memory_mb, disk_gb, created_by)
+			VALUES ($1, $2, nullif($3::uuid, $6::uuid), nullif($4::uuid, $6::uuid), $5, 1, 512, 5, $7)`, org, node, user, team, name, uuid.Nil, by)
+	}
+	vm("bobvm", bob, uuid.Nil, bob)
+	vm("carolvm", carol, uuid.Nil, carol)
+	vm("mlvm", uuid.Nil, team, carol)
+	beta := id(`INSERT INTO orgs (name) VALUES ('beta') RETURNING id`)
+	exec(`INSERT INTO teams (org_id, name) VALUES ($1, 'default')`, beta)
 
 	if err := accounts.Materialize(ctx, pool); err != nil {
 		t.Fatal(err)
@@ -106,14 +119,28 @@ func TestMaterialize(t *testing.T) {
 		t.Errorf("rules = %v %v %v", effects, actions, resources)
 	}
 
-	var owner uuid.UUID
-	var grantees []uuid.UUID
-	var shared []string
-	if err := pool.QueryRow(ctx, `SELECT owner_account_id, grantees, actions FROM account_shares`).Scan(&owner, &grantees, &shared); err != nil {
+	type share struct {
+		owner     uuid.UUID
+		grantees  []uuid.UUID
+		resources []string
+	}
+	rows, _ = pool.Query(ctx, `SELECT owner_account_id, grantees, actions[1], resources FROM account_shares`)
+	shares := map[string]share{}
+	var sh share
+	var action string
+	if _, err := pgx.ForEachRow(rows, []any{&sh.owner, &sh.grantees, &action, &sh.resources}, func() error { shares[action] = sh; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if owner != def || !slices.Equal(grantees, []uuid.UUID{ml}) || !slices.Contains(shared, "compute:node:use") {
-		t.Errorf("share = %v %v %v", owner, grantees, shared)
+	envRes := func(e uuid.UUID) string { return "obs:secrets:" + def.String() + ":env/" + e.String() }
+	if s := shares["secrets:env:use"]; s.owner != def || !slices.Equal(s.grantees, []uuid.UUID{ml}) ||
+		!slices.Equal(slices.Sorted(slices.Values(s.resources)), slices.Sorted(slices.Values([]string{envRes(orgAPIKey), envRes(orgPort)}))) {
+		t.Errorf("env share = %+v, want the org-wide variables only", s)
+	}
+	if s := shares["compute:node:use"]; !slices.Equal(s.resources, []string{"obs:compute:" + def.String() + ":node/" + node.String()}) {
+		t.Errorf("node share = %+v", s)
+	}
+	if len(shares) != 4 {
+		t.Errorf("shares = %+v, want node, image, env and integration (no networks)", shares)
 	}
 
 	var tag string
@@ -155,17 +182,54 @@ func TestMaterialize(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT report FROM accounts_migration`).Scan(&report); err != nil {
 		t.Fatal(err)
 	}
-	for key, n := range map[string]int{"renamed": 5, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 0, "dropped_image_defaults": 0} {
+	for key, n := range map[string]int{"renamed": 5, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 0, "dropped_image_defaults": 0,
+		"renamed_accounts": 1, "changed_vms": 3} {
 		if len(report[key]) != n {
 			t.Errorf("report %s = %s, want %d entries", key, report[key], n)
 		}
+	}
+	type change struct {
+		VM           string              `json:"vm"`
+		Env          map[string][]string `json:"env"`
+		Integrations map[string][]string `json:"integrations"`
+	}
+	changes := map[string]change{}
+	for _, raw := range report["changed_vms"] {
+		var c change
+		if err := json.Unmarshal(raw, &c); err != nil {
+			t.Fatal(err)
+		}
+		changes[c.VM] = c
+	}
+	// bob's VM now also sees the others' variables of default, and PORT resolves to the org's row instead of his.
+	// The team VM gets only the formerly org-wide variables, one of them renamed.
+	for name, want := range map[string]change{
+		"bobvm":   {VM: "bobvm", Env: map[string][]string{"added": {"API_KEY_ORG", "GITHUB_TOKEN_DAVE", "PORT_BOB", "PORT_DAVE"}, "changed": {"PORT"}}},
+		"carolvm": {VM: "carolvm", Env: map[string][]string{"added": {"API_KEY_ORG", "GITHUB_TOKEN", "GITHUB_TOKEN_DAVE", "PORT_BOB", "PORT_DAVE"}, "changed": {"API_KEY"}}},
+		"mlvm":    {VM: "mlvm", Env: map[string][]string{"added": {"API_KEY_ORG"}, "removed": {"API_KEY"}}},
+	} {
+		if got := changes[name]; !reflect.DeepEqual(got, want) {
+			t.Errorf("changed %s = %+v, want %+v", name, got, want)
+		}
+	}
+	var renamedAccount map[string]any
+	if err := json.Unmarshal(append(report["renamed_accounts"], nil)[0], &renamedAccount); err != nil || renamedAccount["from"] != "default" || renamedAccount["to"] != "default-team" {
+		t.Errorf("renamed account = %v %v", renamedAccount, err)
 	}
 
 	if err := accounts.Materialize(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	if n := count(t, pool, `SELECT count(*) FROM audit_log WHERE action = 'accounts:migrated' AND org_id IS NULL`); n != 1 {
-		t.Errorf("audit rows = %d, want 1 after a second run", n)
+	// Each org's owners see their own part of the report.
+	for o, want := range map[uuid.UUID][2]int{org: {5, 0}, beta: {0, 1}} {
+		var renamed, accs int
+		if err := pool.QueryRow(ctx, `SELECT jsonb_array_length(details->'report'->'renamed'), jsonb_array_length(details->'report'->'renamed_accounts')
+			FROM audit_log WHERE action = 'accounts:migrated' AND org_id = $1`, o).Scan(&renamed, &accs); err != nil || [2]int{renamed, accs} != want {
+			t.Errorf("audit row of org %v: renamed %d, renamed accounts %d, %v; want %v", o, renamed, accs, err, want)
+		}
+	}
+	if n := count(t, pool, `SELECT count(*) FROM audit_log WHERE action = 'accounts:migrated'`); n != 2 {
+		t.Errorf("audit rows = %d, want one per org after a second run", n)
 	}
 	if n := count(t, pool, `SELECT count(*) FROM account_bindings`); n != len(want) {
 		t.Errorf("second run changed bindings: %d", n)

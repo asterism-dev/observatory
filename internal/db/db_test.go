@@ -14,6 +14,9 @@ import (
 	"github.com/asterism-dev/observatory/internal/accounts"
 	"github.com/asterism-dev/observatory/internal/db"
 	"github.com/asterism-dev/observatory/internal/db/dbtest"
+	"github.com/asterism-dev/observatory/internal/iam"
+	"github.com/asterism-dev/observatory/internal/policy"
+	"github.com/asterism-dev/observatory/internal/store"
 )
 
 func TestAuditLogIsAppendOnly(t *testing.T) {
@@ -42,6 +45,10 @@ func version(t *testing.T, pool *pgxpool.Pool) int64 {
 func TestMigrateMaterialisesOnce(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.NewAt(t, 1)
+	// The migration audits once per org.
+	if _, err := pool.Exec(ctx, `INSERT INTO orgs (name) VALUES ('acme')`); err != nil {
+		t.Fatal(err)
+	}
 	url := pool.Config().ConnString()
 	hook := db.Hook{After: 34, Run: accounts.Materialize}
 	for range 2 {
@@ -146,7 +153,7 @@ func TestMigrateFromOldModel(t *testing.T) {
 	def := id(`SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'`, org)
 	ml := id(`SELECT id FROM accounts WHERE team_id = $1`, team)
 	node := id(`INSERT INTO nodes (org_id, name) VALUES ($1, 'n') RETURNING id`, org)
-	vm := id(`INSERT INTO vms (org_id, node_id, team_id, name, cpus, memory_mb, disk_gb) VALUES ($1, $2, $3, 'tv', 1, 512, 5) RETURNING id`, org, node, team)
+	vm := id(`INSERT INTO vms (org_id, node_id, team_id, name, cpus, memory_mb, disk_gb, created_by) VALUES ($1, $2, $3, 'tv', 1, 512, 5, $4) RETURNING id`, org, node, team, member)
 	role := id(`INSERT INTO roles (org_id, name) VALUES ($1, 'ops') RETURNING id`, org)
 	exec(`INSERT INTO role_rules (role_id, position, effect, object, action) VALUES ($1, 0, 'allow', 'org/vms/*', 'vm:power')`, role)
 	exec(`INSERT INTO role_bindings (org_id, subject, role_id) VALUES ($1, 'team:' || $2::text, $3)`, org, team, role)
@@ -204,6 +211,16 @@ func TestMigrateFromOldModel(t *testing.T) {
 	})
 	if err != nil || len(limits) != 2 || limits[0].acc == nil || *limits[0].acc != ml || limits[0].vcpu != 4 || limits[1].acc != nil || limits[1].vcpu != 8 {
 		t.Errorf("limits = %+v %v, want team row on %v and the org row", limits, err, ml)
+	}
+	rights, err := iam.New(ctx, store.New(pool).IAMSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The share from default carries the formerly org-wide variable to the team VM, never a member's formerly private one.
+	for envID, want := range map[uuid.UUID]bool{orgEnv: true, memberEnv: false} {
+		if got := rights.Can(member, ml, "secrets:env:use", policy.NewID("secrets", def, "env", envID.String()), policy.ResourceContext(nil, owner)).Allowed; got != want {
+			t.Errorf("team VM creator may use env %v = %v, want %v", envID, got, want)
+		}
 	}
 	var gone bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('teams') IS NULL AND to_regclass('role_bindings') IS NULL`).Scan(&gone); err != nil || !gone {

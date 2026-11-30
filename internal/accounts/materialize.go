@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -47,7 +49,15 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return err
 	}
-	report := map[string][]entry{"renamed": {}, "dropped_rules": {}, "duplicate_integration_kinds": {}, "dropped_limits": {}, "dropped_image_defaults": {}}
+	before, err := readVMInputs(ctx, tx)
+	if err != nil {
+		return err
+	}
+	report := map[string][]entry{"renamed": {}, "renamed_accounts": {}, "changed_vms": {}, "dropped_rules": {}, "duplicate_integration_kinds": {}, "dropped_limits": {}, "dropped_image_defaults": {}}
+	if err := collect(ctx, tx, report, "renamed_accounts", `SELECT jsonb_build_object('org_id', a.org_id, 'account_id', a.id, 'from', t.name, 'to', a.name)
+		FROM accounts a JOIN teams t ON t.id = a.team_id WHERE a.name <> t.name ORDER BY t.created_at, t.id`); err != nil {
+		return err
+	}
 
 	bind := func(acc, user uuid.UUID, builtin *string, role *uuid.UUID) error {
 		_, err := tx.Exec(ctx, `INSERT INTO account_bindings (account_id, user_id, builtin, role_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, acc, user, builtin, role)
@@ -84,7 +94,7 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, r := range m.rules {
 		nr, ok := rewriteRule(r.oldRule, r.Org, m)
 		if !ok {
-			report["dropped_rules"] = append(report["dropped_rules"], entry{"role_id": r.Role, "role": r.Name, "effect": r.Effect, "object": r.Object, "action": r.Action})
+			report["dropped_rules"] = append(report["dropped_rules"], entry{"org_id": r.Org.String(), "role_id": r.Role, "role": r.Name, "effect": r.Effect, "object": r.Object, "action": r.Action})
 			continue
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO policy_rules (role_id, position, effect, actions, resources) VALUES ($1, $2, $3, $4, $5)`,
@@ -124,9 +134,20 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 		if len(teams) == 0 {
 			continue
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO account_shares (owner_account_id, grantees, effect, actions, resources) VALUES ($1, $2, 'allow', $3, $4)`,
-			def, teams, SharedFromDefault, []string{"obs:*:${account}:*"}); err != nil {
-			return err
+		// Each action reaches only what team VMs used from the org before, listed by id.
+		for _, s := range []struct{ action, typ, ids string }{
+			{"compute:node:use", "node", `SELECT id FROM nodes WHERE account_id = $1`},
+			{"compute:network:use", "network", `SELECT id FROM networks WHERE account_id = $1`},
+			{"images:image:use", "image", `SELECT id FROM images WHERE account_id = $1`},
+			{"secrets:env:use", "env", `SELECT id FROM env_vars WHERE account_id = $1 AND scope = 'org'`},
+			{"integrations:integration:use", "integration", `SELECT id FROM integrations WHERE account_id = $1 AND scope = 'org'`},
+		} {
+			service, _, _ := strings.Cut(s.action, ":")
+			if _, err := tx.Exec(ctx, `INSERT INTO account_shares (owner_account_id, grantees, effect, actions, resources)
+				SELECT $1, $2, 'allow', ARRAY[$3::text], array_agg(format('obs:%s:%s:%s/%s', $4::text, $1::uuid, $5::text, id) ORDER BY id)
+				FROM (`+s.ids+`) r HAVING count(*) > 0`, def, teams, s.action, service, s.typ); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -154,17 +175,33 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
-	if err := collect(ctx, tx, report, "duplicate_integration_kinds", `SELECT jsonb_build_object('account_id', account_id, 'kind', kind, 'ids', array_agg(id ORDER BY created_at, id))
-		FROM integrations WHERE account_id IS NOT NULL GROUP BY account_id, kind HAVING count(*) > 1`); err != nil {
+	if err := collect(ctx, tx, report, "duplicate_integration_kinds", `SELECT jsonb_build_object('org_id', org_id, 'account_id', account_id, 'kind', kind, 'ids', array_agg(id ORDER BY created_at, id))
+		FROM integrations WHERE account_id IS NOT NULL GROUP BY org_id, account_id, kind HAVING count(*) > 1`); err != nil {
 		return err
 	}
+	after, err := readVMInputs(ctx, tx)
+	if err != nil {
+		return err
+	}
+	report["changed_vms"] = changedVMs(before, after)
 
 	if _, err := tx.Exec(ctx, `INSERT INTO accounts_migration (report) VALUES ($1)`, report); err != nil {
 		return err
 	}
-	if err := store.OnTx(tx).Audit(ctx, store.AuditEntry{ActorKind: store.ActorSystem, Action: store.ActionAccountsMigrated, Result: store.ResultAllowed,
-		Details: map[string]any{"report": report}}); err != nil {
-		return err
+	for _, org := range m.orgs() {
+		own := map[string][]entry{}
+		for key, entries := range report {
+			own[key] = []entry{}
+			for _, e := range entries {
+				if e["org_id"] == org.String() {
+					own[key] = append(own[key], e)
+				}
+			}
+		}
+		if err := store.OnTx(tx).Audit(ctx, store.AuditEntry{ActorKind: store.ActorSystem, OrgID: &org, Action: store.ActionAccountsMigrated, Result: store.ResultAllowed,
+			Details: map[string]any{"report": own}}); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
@@ -195,7 +232,7 @@ func renameClashes(ctx context.Context, tx pgx.Tx, table string, report map[stri
 	if table == "env_vars" {
 		own = "bool_or(scope = 'org') OVER w AND min(user_id::text) OVER w = max(user_id::text) OVER w"
 	}
-	rows, err := tx.Query(ctx, `SELECT t.id, t.account_id, t.name, CASE WHEN t.scope = 'org' THEN 'org' ELSE lower(split_part(coalesce(u.email, ''), '@', 1)) END FROM (
+	rows, err := tx.Query(ctx, `SELECT t.id, t.account_id, coalesce(t.org_id::text, ''), t.name, CASE WHEN t.scope = 'org' THEN 'org' ELSE lower(split_part(coalesce(u.email, ''), '@', 1)) END FROM (
 			SELECT t.*, row_number() OVER (PARTITION BY account_id, name ORDER BY (scope = 'org') = own, created_at, id) AS rn FROM (
 				SELECT t.*, `+own+` AS own FROM `+table+` t WHERE account_id IS NOT NULL WINDOW w AS (PARTITION BY account_id, name)
 			) t
@@ -204,11 +241,11 @@ func renameClashes(ctx context.Context, tx pgx.Tx, table string, report map[stri
 		return err
 	}
 	type clash struct {
-		id, account  uuid.UUID
-		name, handle string
+		id, account       uuid.UUID
+		org, name, handle string
 	}
 	clashes, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (c clash, err error) {
-		return c, r.Scan(&c.id, &c.account, &c.name, &c.handle)
+		return c, r.Scan(&c.id, &c.account, &c.org, &c.name, &c.handle)
 	})
 	if err != nil {
 		return err
@@ -245,7 +282,7 @@ func renameClashes(ctx context.Context, tx pgx.Tx, table string, report map[stri
 		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET name = $2 WHERE id = $1`, c.id, name); err != nil {
 			return fmt.Errorf("rename %s %s: %w", table, c.id, err)
 		}
-		report["renamed"] = append(report["renamed"], entry{"table": table, "id": c.id, "account_id": c.account, "from": c.name, "to": name})
+		report["renamed"] = append(report["renamed"], entry{"org_id": c.org, "table": table, "id": c.id, "account_id": c.account, "from": c.name, "to": name})
 	}
 	return nil
 }
@@ -416,7 +453,12 @@ func newAction(act string) ([]string, kind, bool) {
 	if !ok {
 		return nil, kind{}, false
 	}
-	return []string{k.service + ":" + k.typ + ":" + verb}, k, true
+	action := k.service + ":" + k.typ + ":"
+	// The old list verb was the only right to see items; the new list routes show only what the caller may read.
+	if verb == "list" {
+		return []string{action + "read", action + "list"}, k, true
+	}
+	return []string{action + verb}, k, true
 }
 
 // rewriteRule turns one old rule of org into a new rule; ${account} stands for the account the role is bound in.
@@ -480,3 +522,124 @@ func rewriteRule(r oldRule, org uuid.UUID, m oldModel) (policy.Rule, bool) {
 
 // SharedFromDefault is what team VMs used from the org before the org stopped owning resources; every new account gets it too.
 var SharedFromDefault = []string{"compute:node:use", "compute:network:use", "images:image:use", "secrets:env:use", "integrations:integration:use"}
+
+type (
+	// vmSource is a variable (Name) or an integration (Name = kind); Owner is its team or user, uuid.Nil for the org.
+	vmSource struct {
+		ID, Org  uuid.UUID
+		Account  *uuid.UUID
+		Scope    string
+		Owner    uuid.UUID
+		Name     string
+		OwnerTag string
+	}
+	vmOwner struct {
+		ID, Org   uuid.UUID
+		Account   *uuid.UUID
+		Scope     string
+		Owner     uuid.UUID
+		CreatedBy *uuid.UUID
+		Name      string
+	}
+	vmInputs struct {
+		vms       []vmOwner
+		env, ints []vmSource
+	}
+)
+
+func readVMInputs(ctx context.Context, tx pgx.Tx) (in vmInputs, err error) {
+	if in.vms, err = readAll[vmOwner](ctx, tx, `SELECT id, org_id, account_id, CASE WHEN team_id IS NULL THEN 'user' ELSE 'team' END, coalesce(team_id, user_id), created_by, name
+		FROM vms WHERE kind = 'vm' ORDER BY org_id, name`); err != nil {
+		return
+	}
+	const owner = `coalesce(team_id, user_id, '00000000-0000-0000-0000-000000000000'::uuid)`
+	if in.env, err = readAll[vmSource](ctx, tx, `SELECT id, org_id, account_id, scope, `+owner+`, name, '' FROM env_vars ORDER BY created_at, id`); err != nil {
+		return
+	}
+	in.ints, err = readAll[vmSource](ctx, tx, `SELECT id, org_id, account_id, scope, `+owner+`, kind, coalesce(tags->>'obs:owner', '') FROM integrations ORDER BY created_at, id`)
+	return
+}
+
+// changedVMs compares, per VM, the old resolution (own scope over org scope) with the new one (own account, then what default shares).
+func changedVMs(before, after vmInputs) []entry {
+	shared := map[uuid.UUID]bool{}
+	for _, src := range slices.Concat(before.env, before.ints) {
+		if src.Scope == "org" {
+			shared[src.ID] = true
+		}
+	}
+	out := []entry{}
+	for _, v := range before.vms {
+		e := entry{}
+		if d := diffSources(oldSources(before.env, v), newSources(after.env, v, shared, false)); len(d) > 0 {
+			e["env"] = d
+		}
+		if d := diffSources(oldSources(before.ints, v), newSources(after.ints, v, shared, true)); len(d) > 0 {
+			e["integrations"] = d
+		}
+		if len(e) > 0 {
+			e["org_id"], e["vm_id"], e["vm"], e["account_id"] = v.Org.String(), v.ID, v.Name, v.Account
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// oldSources mirrors the old ResolveVMEnv/ResolveVMIntegrations: the VM owner's own scope beats the org scope.
+func oldSources(srcs []vmSource, v vmOwner) map[string]uuid.UUID {
+	out, own := map[string]uuid.UUID{}, map[string]bool{}
+	for _, s := range srcs {
+		mine := s.Scope == v.Scope && s.Owner == v.Owner
+		if s.Org != v.Org || !mine && s.Scope != "org" || own[s.Name] {
+			continue
+		}
+		if _, taken := out[s.Name]; taken && !mine {
+			continue
+		}
+		out[s.Name], own[s.Name] = s.ID, mine
+	}
+	return out
+}
+
+// newSources mirrors the new resolution: own account first, then the creator's own subscription; other accounts only through the share.
+func newSources(srcs []vmSource, v vmOwner, shared map[uuid.UUID]bool, needsCreator bool) map[string]uuid.UUID {
+	out, rank := map[string]uuid.UUID{}, map[string][2]bool{}
+	if v.Account == nil || needsCreator && v.CreatedBy == nil {
+		return out
+	}
+	for _, s := range srcs {
+		foreign := s.Account == nil || *s.Account != *v.Account
+		mine := v.CreatedBy != nil && s.OwnerTag == v.CreatedBy.String()
+		if s.Org != v.Org || foreign && (v.CreatedBy == nil || !shared[s.ID]) || s.OwnerTag != "" && !mine {
+			continue
+		}
+		r := [2]bool{foreign, !mine}
+		if w, ok := rank[s.Name]; ok && !(!r[0] && w[0] || r[0] == w[0] && !r[1] && w[1]) {
+			continue
+		}
+		out[s.Name], rank[s.Name] = s.ID, r
+	}
+	return out
+}
+
+// diffSources lists names a VM gains, loses, or now resolves from another row; never values.
+func diffSources(old, cur map[string]uuid.UUID) entry {
+	d := entry{}
+	add := func(key, name string) {
+		names, _ := d[key].([]string)
+		d[key] = append(names, name)
+	}
+	for _, name := range slices.Sorted(maps.Keys(cur)) {
+		if id, ok := old[name]; !ok {
+			add("added", name)
+		} else if id != cur[name] {
+			add("changed", name)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(old)) {
+		if _, ok := cur[name]; !ok {
+			add("removed", name)
+		}
+	}
+	return d
+}

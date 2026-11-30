@@ -21,6 +21,10 @@ func TestRewriteRule(t *testing.T) {
 		{oldRule{"deny", "org/team-vms/*", "vm:create"}, policy.Rule{Effect: policy.Deny, Actions: []string{"compute:vm:create"}, Resources: []string{"obs:compute:" + ml.String() + ":vm/*"}}, true},
 		{oldRule{"allow", "org/team-env/*", "env:use"}, policy.Rule{Effect: policy.Allow, Actions: []string{"secrets:env:use"}, Resources: []string{"obs:secrets:" + ml.String() + ":env/*"}}, true},
 		{oldRule{"allow", "org/team-vms/" + team.String(), "vm:create"}, policy.Rule{Effect: policy.Allow, Actions: []string{"compute:vm:create"}, Resources: []string{"obs:compute:" + ml.String() + ":vm/*"}}, true},
+		// Old list was the only right to see items; new list routes filter by read.
+		{oldRule{"allow", "org/team-env/" + team.String(), "env:list"}, policy.Rule{Effect: policy.Allow, Actions: []string{"secrets:env:read", "secrets:env:list"}, Resources: []string{"obs:secrets:" + ml.String() + ":env/*"}}, true},
+		{oldRule{"allow", "org/integrations", "integration:list"}, policy.Rule{Effect: policy.Allow, Actions: []string{"integrations:integration:read", "integrations:integration:list"}, Resources: []string{"obs:integrations:" + def.String() + ":integration/*"}}, true},
+		{oldRule{"allow", "org/images", "image:list"}, policy.Rule{Effect: policy.Allow, Actions: []string{"images:image:read", "images:image:list"}, Resources: []string{"obs:images:" + def.String() + ":image/*"}}, true},
 		{oldRule{"allow", "org/settings", "telemetry:token"}, policy.Rule{Effect: policy.Allow, Actions: []string{"telemetry:token:create"}, Resources: []string{"obs:telemetry:" + def.String() + ":token/*"}}, true},
 		{oldRule{"allow", "org/members", "member:invite"}, policy.Rule{}, false},
 		{oldRule{"allow", "org/user-devices/*", "device:create"}, policy.Rule{}, false},
