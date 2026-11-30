@@ -195,6 +195,39 @@ func TestTokenDiesWithCreatorAccess(t *testing.T) {
 	}
 }
 
+// A creator who holds token:create only from some addresses keeps the token; a request from elsewhere is refused, not revoking it.
+func TestTokenSurvivesCreatorCondition(t *testing.T) {
+	e := newEnv(t)
+	_, ownerTok := e.user("alice")
+	bob, bobTok := e.user("bob")
+	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
+	e.addMember(org, bob, store.RoleMember)
+	var role uuid.UUID
+	if err := e.pool.QueryRow(context.Background(), `INSERT INTO roles (org_id, name) VALUES ($1, 'office') RETURNING id`, org).Scan(&role); err != nil {
+		t.Fatal(err)
+	}
+	// httptest requests come from 192.0.2.1.
+	e.exec(`INSERT INTO policy_rules (role_id, position, effect, actions, resources, conditions) VALUES ($1, 0, 'allow', '{telemetry:token:*}', '{obs:telemetry:*:*}',
+		'[{"op":"IpAddress","key":"obs:SourceIp","values":["192.0.2.0/24"]}]')`, role)
+	e.exec(`INSERT INTO account_bindings (account_id, user_id, role_id) VALUES ($1, $2, $3)`, acc, bob.ID, role)
+	e.reloadIAM()
+	created := e.createTelemetryToken(bobTok, acc, "office")
+
+	req := httptest.NewRequest("GET", "/grafana/prometheus/api/v1/query", nil)
+	req.RemoteAddr = "203.0.113.9:4000"
+	req.Header.Set("Authorization", "Bearer "+created.Token)
+	if _, _, status := e.api.grafanaAuth(req); status != 401 {
+		t.Fatalf("outside the condition: %d", status)
+	}
+	if _, err := e.store.TelemetryTokenBySecret(context.Background(), created.Token); err != nil {
+		t.Fatalf("revoked on a failed condition: %v", err)
+	}
+	if _, status := e.grafana("Bearer " + created.Token); status != 200 {
+		t.Fatalf("inside the condition: %d", status)
+	}
+}
+
 func TestGrafanaAuthIgnoresCookies(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")

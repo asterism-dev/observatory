@@ -122,9 +122,13 @@ func (h *api) grafanaAuth(r *http.Request) (uuid.UUID, store.TelemetryToken, int
 	}
 	now := h.now()
 	if checked, ok := h.tokenChecks.Load(tok.ID); !ok || now.Sub(checked.(time.Time)) >= telemetryTokenRecheck {
-		if !h.canAs(r, tok.CreatedBy, tok.AccountID, "telemetry:token:create", policy.NewID("telemetry", tok.AccountID, "token", "-"), nil) {
+		id := policy.NewID("telemetry", tok.AccountID, "token", "-")
+		if !h.holdsAsideConditions(tok.CreatedBy, tok.AccountID, "telemetry:token:create", id) {
 			h.tokenChecks.Delete(tok.ID)
 			h.revokeLostToken(ctx, tok)
+			return uuid.Nil, store.TelemetryToken{}, http.StatusUnauthorized
+		}
+		if !h.canAs(r, tok.CreatedBy, tok.AccountID, "telemetry:token:create", id, nil) {
 			return uuid.Nil, store.TelemetryToken{}, http.StatusUnauthorized
 		}
 		h.tokenChecks.Store(tok.ID, now)
@@ -133,6 +137,21 @@ func (h *api) grafanaAuth(r *http.Request) (uuid.UUID, store.TelemetryToken, int
 		slog.Warn("touch telemetry token", "token", tok.ID, "err", err)
 	}
 	return tok.AccountID, tok, http.StatusOK
+}
+
+// holdsAsideConditions reports whether some request could pass: conditional allows count, conditional denies do not.
+// Conditions are evaluated against the Grafana request, so they decide that request but never revoke the token.
+func (h *api) holdsAsideConditions(user, acting uuid.UUID, action string, id policy.ID) bool {
+	rights := h.iam.Rights(user)
+	var rules []policy.Rule
+	for _, r := range rights.Accounts[acting] {
+		if len(r.Conditions) == 0 || r.Effect == policy.Allow {
+			r.Conditions = nil
+			rules = append(rules, r)
+		}
+	}
+	probe := policy.Rights{UserID: rights.UserID, UserEmail: rights.UserEmail, Shares: rights.Shares, Accounts: map[uuid.UUID][]policy.Rule{acting: rules}}
+	return policy.Decide(probe, policy.Request{Acting: acting, Action: action, Resource: id}).Allowed
 }
 
 func (h *api) revokeLostToken(ctx context.Context, tok store.TelemetryToken) {
