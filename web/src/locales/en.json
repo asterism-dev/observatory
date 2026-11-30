@@ -40,6 +40,7 @@
     "docs": "Docs",
     "breadcrumb": "Breadcrumb",
     "settings": "Settings",
+    "orgSettings": "Organization Settings",
     "orgSettingsSubtitle": "Members, accounts, roles, limits and audit for your organization.",
     "platformSettingsSubtitle": "Organizations, users and audit across the whole platform.",
     "images": "Images",

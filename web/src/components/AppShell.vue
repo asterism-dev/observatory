@@ -118,7 +118,7 @@ const navGroups = computed(() => {
   ]
   const settings = [
     ...(accountTabs.value[0] ? [{ path: accountTabs.value[0].path, label: t('nav.accountSettings'), icon: Wallet }] : []),
-    ...(orgTabs.value[0] ? [{ path: orgTabs.value[0].path, label: t('nav.settings'), icon: Building2 }] : []),
+    ...(orgTabs.value[0] ? [{ path: orgTabs.value[0].path, label: t('nav.orgSettings'), icon: Building2 }] : []),
   ]
   if (settings.length) groups.push(settings)
   return groups

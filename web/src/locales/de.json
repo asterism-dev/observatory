@@ -40,6 +40,7 @@
     "docs": "Doku",
     "breadcrumb": "Brotkrumen-Navigation",
     "settings": "Einstellungen",
+    "orgSettings": "Organisationseinstellungen",
     "orgSettingsSubtitle": "Mitglieder, Konten, Rollen, Limits und Audit deiner Organisation.",
     "platformSettingsSubtitle": "Organisationen, Benutzer und Audit der gesamten Plattform.",
     "images": "Images",
