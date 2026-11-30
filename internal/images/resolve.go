@@ -17,7 +17,7 @@ const (
 
 	// PlatformQualifier names the platform account in references; observatory/ is how references named it before accounts.
 	PlatformQualifier = "platform"
-	legacyQualifier   = "observatory"
+	LegacyQualifier   = "observatory"
 	latestTag         = "latest"
 )
 
@@ -69,7 +69,7 @@ func (r Resolver) find(ctx context.Context, acc store.Account, p Ref) (store.Ima
 	switch p.Qualifier {
 	case "":
 		search = append(search, acc.ID, uuid.Nil)
-	case PlatformQualifier, legacyQualifier:
+	case PlatformQualifier, LegacyQualifier:
 		search = append(search, uuid.Nil)
 	default:
 		if a, ok := r.Account(acc.OrgID, p.Qualifier); ok {

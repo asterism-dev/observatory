@@ -112,6 +112,15 @@ func TestAccountCRUD(t *testing.T) {
 	if rec := e.send("PATCH", path, adminTok, `{"name":"web"}`); rec.Code != 409 {
 		t.Fatalf("rename clash: %d", rec.Code)
 	}
+	// The image resolver reads these qualifiers as the platform account.
+	for _, name := range []string{"platform", "observatory"} {
+		if rec := e.send("POST", accountsPath(org), ownerTok, `{"name":"`+name+`"}`); rec.Code != 400 || !strings.Contains(rec.Body.String(), "reserved") {
+			t.Fatalf("create %s: %d %s", name, rec.Code, rec.Body)
+		}
+		if rec := e.send("PATCH", path, ownerTok, `{"name":"`+name+`"}`); rec.Code != 400 || !strings.Contains(rec.Body.String(), "reserved") {
+			t.Fatalf("rename to %s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
 	def := e.orgAccount(org)
 	if rec := e.send("PATCH", accountsPath(org)+"/"+def.String(), ownerTok, `{"name":"main"}`); rec.Code != 409 {
 		t.Fatalf("rename default: %d", rec.Code)

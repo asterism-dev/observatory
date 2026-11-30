@@ -14,6 +14,7 @@ import (
 	"github.com/asterism-dev/observatory/internal/accounts"
 	"github.com/asterism-dev/observatory/internal/auth"
 	"github.com/asterism-dev/observatory/internal/iam"
+	"github.com/asterism-dev/observatory/internal/images"
 	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
@@ -159,6 +160,10 @@ func readAccountName(w http.ResponseWriter, r *http.Request) (string, bool) {
 	// The name qualifies the account's image references, so it follows the image name rule.
 	if !vmNamePattern.MatchString(body.Name) {
 		writeError(w, http.StatusBadRequest, "invalid name")
+		return "", false
+	}
+	if body.Name == images.PlatformQualifier || body.Name == images.LegacyQualifier {
+		writeError(w, http.StatusBadRequest, "the name is reserved")
 		return "", false
 	}
 	return body.Name, true

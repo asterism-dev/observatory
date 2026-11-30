@@ -86,6 +86,8 @@ func TestMaterialize(t *testing.T) {
 	exec(`UPDATE vms SET image_id = $1 WHERE name = 'mlvm'`, teamUsedImage)
 	beta := id(`INSERT INTO orgs (name) VALUES ('beta') RETURNING id`)
 	exec(`INSERT INTO teams (org_id, name) VALUES ($1, 'default')`, beta)
+	exec(`INSERT INTO teams (org_id, name) VALUES ($1, 'platform')`, beta)
+	exec(`INSERT INTO teams (org_id, name) VALUES ($1, 'observatory')`, beta)
 
 	if err := accounts.Materialize(ctx, pool); err != nil {
 		t.Fatal(err)
@@ -194,7 +196,7 @@ func TestMaterialize(t *testing.T) {
 		t.Fatal(err)
 	}
 	for key, n := range map[string]int{"renamed": 5, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 1, "dropped_image_defaults": 0,
-		"renamed_accounts": 1, "changed_vms": 4} {
+		"renamed_accounts": 3, "changed_vms": 4} {
 		if len(report[key]) != n {
 			t.Errorf("report %s = %s, want %d entries", key, report[key], n)
 		}
@@ -227,16 +229,19 @@ func TestMaterialize(t *testing.T) {
 			t.Errorf("changed %s = %+v, want %+v", name, got, want)
 		}
 	}
-	var renamedAccount map[string]any
-	if err := json.Unmarshal(append(report["renamed_accounts"], nil)[0], &renamedAccount); err != nil || renamedAccount["from"] != "default" || renamedAccount["to"] != "default-team" {
-		t.Errorf("renamed account = %v %v", renamedAccount, err)
+	// The image resolver reads platform/ and observatory/ as the platform account, so teams with those names get a suffix too.
+	for i, name := range []string{"default", "platform", "observatory"} {
+		var renamedAccount map[string]any
+		if err := json.Unmarshal(append(report["renamed_accounts"], nil, nil, nil)[i], &renamedAccount); err != nil || renamedAccount["from"] != name || renamedAccount["to"] != name+"-team" {
+			t.Errorf("renamed account %d = %v %v", i, renamedAccount, err)
+		}
 	}
 
 	if err := accounts.Materialize(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
 	// Each org's owners see their own part of the report.
-	for o, want := range map[uuid.UUID][2]int{org: {5, 0}, beta: {0, 1}} {
+	for o, want := range map[uuid.UUID][2]int{org: {5, 0}, beta: {0, 3}} {
 		var renamed, accs int
 		if err := pool.QueryRow(ctx, `SELECT jsonb_array_length(details->'report'->'renamed'), jsonb_array_length(details->'report'->'renamed_accounts')
 			FROM audit_log WHERE action = 'accounts:migrated' AND org_id = $1`, o).Scan(&renamed, &accs); err != nil || [2]int{renamed, accs} != want {
