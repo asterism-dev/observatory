@@ -1,11 +1,14 @@
 package accounts_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -89,8 +92,22 @@ func TestMaterialize(t *testing.T) {
 	exec(`INSERT INTO teams (org_id, name) VALUES ($1, 'platform')`, beta)
 	exec(`INSERT INTO teams (org_id, name) VALUES ($1, 'observatory')`, beta)
 
-	if err := accounts.Materialize(ctx, pool); err != nil {
+	var logged bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	err := accounts.Materialize(ctx, pool)
+	slog.SetDefault(prev)
+	if err != nil {
 		t.Fatal(err)
+	}
+	_, raw, _ := strings.Cut(logged.String(), `msg="accounts migration" report=`)
+	raw, err = strconv.QuotedPrefix(raw)
+	if err == nil {
+		raw, err = strconv.Unquote(raw)
+	}
+	var logReport map[string][]json.RawMessage
+	if err != nil || json.Unmarshal([]byte(raw), &logReport) != nil || len(logReport["changed_vms"]) != 4 {
+		t.Errorf("logged report is not JSON: %v %s", err, logged.String())
 	}
 
 	type binding struct {

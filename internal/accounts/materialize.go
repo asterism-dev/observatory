@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -204,10 +205,14 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 			return err
 		}
 	}
+	logged, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	slog.Info("accounts migration", "report", report)
+	slog.Info("accounts migration", "report", string(logged))
 	return nil
 }
 
