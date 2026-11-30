@@ -296,14 +296,18 @@ Every state change writes an audit row in the same transaction. Every denied aut
 The release that brought accounts replaced teams, scopes and the old rule engine. The hub migrates an existing
 database once, on its first start:
 
-- **Teams are gone.** Every team became an account named like the team. Its VMs, disks, images, variables,
+- **Teams are gone.** Every team became an account named like the team. A team whose name was already taken in
+  the org, such as a team called `default`, became `<name>-team`, or `<name>-<8 random characters>` if that was taken
+  too; image references change with it (`default-team/<image>`). Its VMs, disks, images, variables,
   integrations and dashboards moved there. Team members got `member` and team admins `admin` in it, and team limits
   became the account's limits. Member limits were dropped.
 - Everything owned by users or by the org moved to the org's `default` account; every member who is not an owner or
-  admin got `member` there. Each team account got a share from `default` with `compute:node:use`,
-  `compute:network:use`, `images:image:use`, `secrets:env:use` and `integrations:integration:use` on its resources.
-  So team VMs keep running where they ran, with the org-wide variables and integrations they had
-  ([What a VM receives](#what-a-vm-receives)).
+  admin got `member` there. Each team account got shares from `default`, one per action, each listing the resources
+  by id: `compute:node:use` on its nodes, `compute:network:use` on its networks, `images:image:use` on its images, and
+  `secrets:env:use` and `integrations:integration:use` on the formerly org-wide variables and integrations only.
+  So team VMs keep running where they ran, with the org-wide variables and integrations they had, and never receive
+  a member's formerly private ones ([What a VM receives](#what-a-vm-receives)). Nodes, networks, images, variables
+  and integrations added to `default` later are not in these shares.
 - Custom roles were rewritten to identifier patterns; rules that have no counterpart were dropped and are listed in the
   report. A custom role bound to a user or a team became a binding of that user, or of each team member, in every
   account of the org.
@@ -312,13 +316,26 @@ database once, on its first start:
 - **Formerly private items are visible in their account:** private variables and secrets, integrations, images and
   dashboards are ordinary resources of `default` now, seen and used by everyone whose role allows it. Formerly private
   Claude and gcloud integrations got the `obs:owner` tag, so they stay their owner's ([Subscriptions](#subscriptions)).
+- **Nothing is private inside an account.** Every VM in an account receives every variable, secret and integration
+  of that account (one integration per kind), including the formerly private ones of other members: a VM in `default`
+  gets every member's former private variables and secrets, and their secrets' hosts join its egress. Only
+  `obs:owner`-tagged subscriptions stay with their owner's VMs.
+- **Whoever can connect to a VM can use what it carries.** That includes a member's Claude subscription on their own
+  VM: everyone with `compute:vm:connect` on it, which `member` holds, can use that subscription from inside the VM.
 - **Names are unique per account.** Where two items now share a name, the migration renamed all but one: the
   org-wide item keeps the name, else the oldest; for variables, a member's own variable keeps the name over the org's
   when it is the only one shadowing it. Variables get `NAME_HANDLE` (the org-wide one `NAME_ORG`), images and
   dashboards `name-handle`, where the handle is the email's local part; a short id is added if that name is taken too.
   Of several image defaults per account the org's was kept.
-- The **report** of renames, dropped rules, dropped limits and image defaults, and accounts left with several
-  integrations of one kind, is in the hub log (`accounts migration`) and in the audit log as `accounts:migrated`.
+- **A clash can change what a VM gets under a name.** When one member's private variable shadowed the org's, the
+  private one keeps the name and the org's becomes `NAME_ORG`. Every other member's VM in `default` now receives the
+  private value under `NAME`, and team VMs receive the org's value under `NAME_ORG` only. Check the report's list of
+  changed VMs.
+- The **report** lists renamed items (`renamed`), renamed team accounts (`renamed_accounts`), dropped rules, dropped
+  limits and image defaults, and accounts left with several integrations of one kind. `changed_vms` lists every VM
+  whose variables or integrations change: per VM the names `added`, `removed` and `changed` (now taken from another
+  item), never values. The whole report is in the hub log (`accounts migration`); each org's part is in that org's
+  audit log as `accounts:migrated`, so org owners see their own.
 - **Behind a TLS-terminating proxy,** `obs:SourceIp` is the proxy's address and `obs:SecureTransport` is false
   ([Conditions](#conditions)).
 - **The API moved** from `/api/orgs/{org}/<resource>` to `/api/accounts/{account}/<resource>`; org routes keep only
