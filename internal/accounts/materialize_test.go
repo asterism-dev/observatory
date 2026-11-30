@@ -64,9 +64,13 @@ func TestMaterialize(t *testing.T) {
 	orgPort, bobPort, davePort := env("PORT", nil), env("PORT", &bob), env("PORT", &dave)
 	longName := strings.Repeat("a", 60)
 	firstLast := user("first.last@example.com")
-	exec(`INSERT INTO images (org_id, scope, name, created_by) VALUES ($1, 'org', $2, $3)`, org, longName, alice)
+	orgImage := id(`INSERT INTO images (org_id, scope, name, created_by) VALUES ($1, 'org', $2, $3) RETURNING id`, org, longName, alice)
 	userImage := id(`INSERT INTO images (org_id, scope, user_id, name, created_by) VALUES ($1, 'user', $2, $3, $2) RETURNING id`, org, firstLast, longName)
+	teamUsedImage := id(`INSERT INTO images (org_id, scope, user_id, name, created_by) VALUES ($1, 'user', $2, 'tool', $2) RETURNING id`, org, dave)
 	exec(`INSERT INTO limits (org_id, scope, vcpu) VALUES ($1, 'team:' || $2::text, 4), ($1, 'user:' || $3::text, 2)`, org, team, bob)
+	// dave's github is older than the org's, so it wins in default once both live there.
+	exec(`INSERT INTO integrations (id, org_id, kind, source, scope, user_id, placeholder, nonce, ciphertext, created_by, updated_by)
+		VALUES ($1, $2, 'github', 'pat', 'user', $3, 'p3', '\x00', '\x00', $3, $3)`, uuid.New(), org, dave)
 	exec(`INSERT INTO integrations (id, org_id, kind, source, scope, placeholder, nonce, ciphertext, created_by, updated_by)
 		VALUES ($1, $2, 'github', 'pat', 'org', 'p2', '\x00', '\x00', $3, $3)`, uuid.New(), org, alice)
 	node := id(`INSERT INTO nodes (org_id, name) VALUES ($1, 'n') RETURNING id`, org)
@@ -77,6 +81,7 @@ func TestMaterialize(t *testing.T) {
 	vm("bobvm", bob, uuid.Nil, bob)
 	vm("carolvm", carol, uuid.Nil, carol)
 	vm("mlvm", uuid.Nil, team, carol)
+	exec(`UPDATE vms SET image_id = $1 WHERE name = 'mlvm'`, teamUsedImage)
 	beta := id(`INSERT INTO orgs (name) VALUES ('beta') RETURNING id`)
 	exec(`INSERT INTO teams (org_id, name) VALUES ($1, 'default')`, beta)
 
@@ -136,6 +141,10 @@ func TestMaterialize(t *testing.T) {
 		!slices.Equal(slices.Sorted(slices.Values(s.resources)), slices.Sorted(slices.Values([]string{envRes(orgAPIKey), envRes(orgPort)}))) {
 		t.Errorf("env share = %+v, want the org-wide variables only", s)
 	}
+	imageRes := func(i uuid.UUID) string { return "obs:images:" + def.String() + ":image/" + i.String() }
+	if s := shares["images:image:use"]; !slices.Equal(slices.Sorted(slices.Values(s.resources)), slices.Sorted(slices.Values([]string{imageRes(orgImage), imageRes(teamUsedImage)}))) {
+		t.Errorf("image share = %+v, want the org image and the one a team VM runs on", s)
+	}
 	if s := shares["compute:node:use"]; !slices.Equal(s.resources, []string{"obs:compute:" + def.String() + ":node/" + node.String()}) {
 		t.Errorf("node share = %+v", s)
 	}
@@ -182,7 +191,7 @@ func TestMaterialize(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT report FROM accounts_migration`).Scan(&report); err != nil {
 		t.Fatal(err)
 	}
-	for key, n := range map[string]int{"renamed": 5, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 0, "dropped_image_defaults": 0,
+	for key, n := range map[string]int{"renamed": 5, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 1, "dropped_image_defaults": 0,
 		"renamed_accounts": 1, "changed_vms": 3} {
 		if len(report[key]) != n {
 			t.Errorf("report %s = %s, want %d entries", key, report[key], n)
@@ -204,9 +213,11 @@ func TestMaterialize(t *testing.T) {
 	// bob's VM now also sees the others' variables of default, and PORT resolves to the org's row instead of his.
 	// The team VM gets only the formerly org-wide variables, one of them renamed.
 	for name, want := range map[string]change{
-		"bobvm":   {VM: "bobvm", Env: map[string][]string{"added": {"API_KEY_ORG", "GITHUB_TOKEN_DAVE", "PORT_BOB", "PORT_DAVE"}, "changed": {"PORT"}}},
-		"carolvm": {VM: "carolvm", Env: map[string][]string{"added": {"API_KEY_ORG", "GITHUB_TOKEN", "GITHUB_TOKEN_DAVE", "PORT_BOB", "PORT_DAVE"}, "changed": {"API_KEY"}}},
-		"mlvm":    {VM: "mlvm", Env: map[string][]string{"added": {"API_KEY_ORG"}, "removed": {"API_KEY"}}},
+		"bobvm": {VM: "bobvm", Env: map[string][]string{"added": {"API_KEY_ORG", "GITHUB_TOKEN_DAVE", "PORT_BOB", "PORT_DAVE"}, "changed": {"PORT"}},
+			Integrations: map[string][]string{"changed": {"github"}}},
+		"carolvm": {VM: "carolvm", Env: map[string][]string{"added": {"API_KEY_ORG", "GITHUB_TOKEN", "GITHUB_TOKEN_DAVE", "PORT_BOB", "PORT_DAVE"}, "changed": {"API_KEY"}},
+			Integrations: map[string][]string{"changed": {"github"}}},
+		"mlvm": {VM: "mlvm", Env: map[string][]string{"added": {"API_KEY_ORG"}, "removed": {"API_KEY"}}},
 	} {
 		if got := changes[name]; !reflect.DeepEqual(got, want) {
 			t.Errorf("changed %s = %+v, want %+v", name, got, want)

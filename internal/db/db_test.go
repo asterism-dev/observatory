@@ -162,6 +162,11 @@ func TestMigrateFromOldModel(t *testing.T) {
 			VALUES ($1, 'secret', $2, $3, 'TOKEN', '\x00', '\x00', $4, $4) RETURNING id`, org, scope, user, owner)
 	}
 	orgEnv, memberEnv := env("org", nil), env("user", &member)
+	image := func(name string) uuid.UUID {
+		return id(`INSERT INTO images (org_id, scope, user_id, name, created_by) VALUES ($1, 'user', $2, $3, $2) RETURNING id`, org, member, name)
+	}
+	usedImage, privateImage := image("used"), image("private")
+	exec(`UPDATE vms SET image_id = $1 WHERE id = $2`, usedImage, vm)
 	exec(`INSERT INTO limits (org_id, scope, vcpu) VALUES ($1, 'org', 8), ($1, 'team:' || $2::text, 4), ($1, 'user:' || $3::text, 2)`, org, team, member)
 
 	if err := db.Migrate(ctx, pool.Config().ConnString(), db.Hook{After: 34, Run: accounts.Materialize}); err != nil {
@@ -220,6 +225,12 @@ func TestMigrateFromOldModel(t *testing.T) {
 	for envID, want := range map[uuid.UUID]bool{orgEnv: true, memberEnv: false} {
 		if got := rights.Can(member, ml, "secrets:env:use", policy.NewID("secrets", def, "env", envID.String()), policy.ResourceContext(nil, owner)).Allowed; got != want {
 			t.Errorf("team VM creator may use env %v = %v, want %v", envID, got, want)
+		}
+	}
+	// A formerly private image of default reaches the team account only when a team VM runs on it.
+	for imageID, want := range map[uuid.UUID]bool{usedImage: true, privateImage: false} {
+		if got := rights.Can(member, ml, "images:image:use", policy.NewID("images", def, "image", imageID.String()), policy.ResourceContext(nil, member)).Allowed; got != want {
+			t.Errorf("team account may use image %v = %v, want %v", imageID, got, want)
 		}
 	}
 	var gone bool

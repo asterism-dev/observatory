@@ -138,7 +138,8 @@ func Materialize(ctx context.Context, pool *pgxpool.Pool) error {
 		for _, s := range []struct{ action, typ, ids string }{
 			{"compute:node:use", "node", `SELECT id FROM nodes WHERE account_id = $1`},
 			{"compute:network:use", "network", `SELECT id FROM networks WHERE account_id = $1`},
-			{"images:image:use", "image", `SELECT id FROM images WHERE account_id = $1`},
+			// Formerly private images stay private unless a team VM runs on one, so its next pull still works.
+			{"images:image:use", "image", `SELECT id FROM images i WHERE account_id = $1 AND (scope = 'org' OR EXISTS (SELECT 1 FROM vms v WHERE v.image_id = i.id AND v.team_id IS NOT NULL))`},
 			{"secrets:env:use", "env", `SELECT id FROM env_vars WHERE account_id = $1 AND scope = 'org'`},
 			{"integrations:integration:use", "integration", `SELECT id FROM integrations WHERE account_id = $1 AND scope = 'org'`},
 		} {
@@ -520,7 +521,7 @@ func rewriteRule(r oldRule, org uuid.UUID, m oldModel) (policy.Rule, bool) {
 	return policy.Rule{Effect: effect, Actions: actions, Resources: resources}, true
 }
 
-// SharedFromDefault is what team VMs used from the org before the org stopped owning resources; every new account gets it too.
+// SharedFromDefault is the share every new account gets from default.
 var SharedFromDefault = []string{"compute:node:use", "compute:network:use", "images:image:use", "secrets:env:use", "integrations:integration:use"}
 
 type (
