@@ -613,7 +613,7 @@ func TestRemoveMemberKeepsPrivateImages(t *testing.T) {
 	if rec := e.do("DELETE", "/api/orgs/"+org.String()+"/members/"+bob.ID.String(), aliceTok); rec.Code != 204 {
 		t.Fatalf("remove: %d %s", rec.Code, rec.Body.String())
 	}
-	if _, err := e.store.AccountImage(context.Background(), acc, id); err != nil {
+	if _, err := e.store.LockImage(context.Background(), acc, id); err != nil {
 		t.Fatalf("image deleted with its creator: %v", err)
 	}
 	if _, err := e.store.ImageDefault(context.Background(), acc); err != nil {

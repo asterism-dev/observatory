@@ -59,6 +59,14 @@ func (e *env) pushError(id uuid.UUID) string {
 	return img.PushError
 }
 
+// orgImageUsage sums the org's image layers, each digest once.
+func (e *env) orgImageUsage(org uuid.UUID) (int64, error) {
+	var n int64
+	err := e.pool.QueryRow(context.Background(), `SELECT coalesce(sum(size), 0)::bigint FROM (SELECT DISTINCT ON (l.digest) l.size
+		FROM image_version_layers l JOIN images i ON i.id = l.image_id WHERE i.org_id = $1) d`, org).Scan(&n)
+	return n, err
+}
+
 func TestPushEventCreatesVersionAndLatest(t *testing.T) {
 	e := newEnv(t)
 	alice, aliceTok := e.user("alice")
@@ -82,7 +90,7 @@ func TestPushEventCreatesVersionAndLatest(t *testing.T) {
 	if err != nil || v.Source != store.VersionFromPush || v.SizeBytes != 150 || v.CreatedBy == nil || *v.CreatedBy != alice.ID || v.BuildID != nil {
 		t.Fatalf("version: %+v %v", v, err)
 	}
-	if used, _ := e.store.OrgImageUsage(ctx, org); used != 150 {
+	if used, _ := e.orgImageUsage(org); used != 150 {
 		t.Fatalf("usage %d", used)
 	}
 	tags, _ := e.store.ImageTags(ctx, img)
@@ -107,7 +115,7 @@ func TestPushEventCreatesVersionAndLatest(t *testing.T) {
 	if tags["v1"] != digestN(1) || tags["v2"] != digestN(2) || tags["latest"] != digestN(2) {
 		t.Fatalf("tags %v", tags)
 	}
-	if used, _ := e.store.OrgImageUsage(ctx, org); used != 150 {
+	if used, _ := e.orgImageUsage(org); used != 150 {
 		t.Fatalf("shared layer counted twice: %d", used)
 	}
 
@@ -318,7 +326,7 @@ func TestPushEventIndexCountsEveryChild(t *testing.T) {
 		t.Fatalf("push: %d", code)
 	}
 	v, err := e.store.ImageVersion(ctx, img, digestN(1))
-	if used, _ := e.store.OrgImageUsage(ctx, org); err != nil || v.SizeBytes != 10 || v.PlatformDigest != digestN(9) || used != 1<<29+10 {
+	if used, _ := e.orgImageUsage(org); err != nil || v.SizeBytes != 10 || v.PlatformDigest != digestN(9) || used != 1<<29+10 {
 		t.Fatalf("version %+v %v, usage %d", v, err, used)
 	}
 	// Only the arm64 child crosses the limit.

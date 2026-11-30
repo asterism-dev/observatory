@@ -162,10 +162,6 @@ func (s *Store) CreateImage(ctx context.Context, v Image) (Image, error) {
 	return v, err
 }
 
-func (s *Store) AccountImage(ctx context.Context, account, id uuid.UUID) (Image, error) {
-	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE account_id = $1 AND id = $2", account, id))
-}
-
 // AnyImage finds an image of any account, the platform's included.
 func (s *Store) AnyImage(ctx context.Context, id uuid.UUID) (Image, error) {
 	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE id = $1", id))
@@ -206,10 +202,6 @@ func (s *Store) PlatformImage(ctx context.Context) (Image, error) {
 
 func (s *Store) ImageByName(ctx context.Context, account uuid.UUID, name string) (Image, error) {
 	return scanImage(s.q.QueryRow(ctx, "SELECT "+imageCols+" FROM images WHERE account_id = $1 AND name = $2", account, name))
-}
-
-func (s *Store) ListImages(ctx context.Context, org uuid.UUID) ([]Image, error) {
-	return s.images(ctx, "org_id = $1", org)
 }
 
 func (s *Store) AccountImages(ctx context.Context, account uuid.UUID) ([]Image, error) {
@@ -501,11 +493,6 @@ func (s *Store) DeleteImageVersion(ctx context.Context, image uuid.UUID, digest 
 		return ErrNotFound
 	}
 	return nil
-}
-
-func (s *Store) DeleteImageVersions(ctx context.Context, image uuid.UUID) error {
-	_, err := s.q.Exec(ctx, "DELETE FROM image_versions WHERE image_id = $1", image)
-	return err
 }
 
 // SetImageTag points tag at an existing version of the image.
@@ -835,11 +822,7 @@ func (s *Store) ImageStorageUse(ctx context.Context, account uuid.UUID, extra ..
 	return out, nil
 }
 
-// OrgImageUsage sums each layer digest once however many versions share it, counting extra layers as if recorded.
-func (s *Store) OrgImageUsage(ctx context.Context, org uuid.UUID, extra ...ImageLayer) (int64, error) {
-	return s.imageUsage(ctx, "i.org_id = $1", org, extra)
-}
-
+// imageUsage sums each layer digest once however many versions share it, counting extra layers as if recorded.
 func (s *Store) imageUsage(ctx context.Context, where string, id uuid.UUID, extra []ImageLayer) (int64, error) {
 	digests, sizes := layerColumns(extra)
 	var n int64

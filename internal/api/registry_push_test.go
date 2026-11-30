@@ -121,7 +121,7 @@ func TestRegistryPushRoundTrip(t *testing.T) {
 	armLayers, _ := armChild.Layers()
 	amdSize, _ := layers[0].Size()
 	armSize, _ := armLayers[0].Size()
-	if used, _ := e.store.OrgImageUsage(ctx, org); used != amdSize+armSize {
+	if used, _ := e.orgImageUsage(org); used != amdSize+armSize {
 		t.Fatalf("usage %d, want both children %d", used, amdSize+armSize)
 	}
 

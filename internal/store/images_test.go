@@ -58,7 +58,7 @@ func TestImageNameUniquePerAccount(t *testing.T) {
 	if imgs, _ := s.AccountImages(ctx, core); len(imgs) != 1 || imgs[0].ID != got.ID {
 		t.Fatalf("account list: %+v", imgs)
 	}
-	if _, err := s.AccountImage(ctx, def, got.ID); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.LockImage(ctx, def, got.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("image of another account: %v", err)
 	}
 	other, _ := s.CreateImage(ctx, store.Image{OrgID: org.ID, AccountID: core, Name: "other", CreatedBy: a})
@@ -175,12 +175,6 @@ func TestDeleteVersionDropsTags(t *testing.T) {
 	}
 	if err := s.DeleteImageVersion(ctx, img.ID, "sha256:b"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("delete twice: %v", err)
-	}
-	if err := s.DeleteImageVersions(ctx, img.ID); err != nil {
-		t.Fatal(err)
-	}
-	if tags, _ := s.ImageTags(ctx, img.ID); len(tags) != 0 {
-		t.Fatalf("tags after delete all: %v", tags)
 	}
 }
 
@@ -300,7 +294,7 @@ func TestImageDefaultPerAccount(t *testing.T) {
 	}
 }
 
-func TestOrgImageUsageCountsSharedLayersOnce(t *testing.T) {
+func TestImageStorageCountsSharedLayersOnce(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.New(t)
 	s := store.New(pool).WithMasterKey(testKey(1))
@@ -320,12 +314,10 @@ func TestOrgImageUsageCountsSharedLayersOnce(t *testing.T) {
 		execSQL(t, pool, `INSERT INTO image_version_layers (image_id, version_digest, digest, size) VALUES ($1, $2, 'sha256:base', 100), ($1, $2, $3, 10)`,
 			v.img.ID, v.digest, "sha256:own-"+v.digest)
 	}
-	got, err := s.OrgImageUsage(ctx, org.ID)
-	if err != nil || got != 100+3*10 {
-		t.Fatalf("usage: %d %v", got, err)
-	}
-	if got, _ := s.OrgImageUsage(ctx, uuid.New()); got != 0 {
-		t.Fatalf("empty org: %d", got)
+	execSQL(t, pool, `INSERT INTO limits (org_id, image_storage_gb) VALUES ($1, 1)`, org.ID)
+	got, err := s.ImageStorageUse(ctx, a.AccountID)
+	if err != nil || len(got) != 1 || got[0].Used != 100+3*10 {
+		t.Fatalf("usage: %+v %v", got, err)
 	}
 }
 
