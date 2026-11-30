@@ -303,7 +303,8 @@ database once, on its first start:
   became the account's limits. Member limits were dropped.
 - Everything owned by users or by the org moved to the org's `default` account; every member who is not an owner or
   admin got `member` there. Each team account got shares from `default`, one per action, each listing the resources
-  by id: `compute:node:use` on its nodes, `compute:network:use` on its networks, `images:image:use` on its images, and
+  by id: `compute:node:use` on its nodes, `compute:network:use` on its networks, `images:image:use` on its formerly
+  org-wide images and on the formerly private images a team VM ran on, and
   `secrets:env:use` and `integrations:integration:use` on the formerly org-wide variables and integrations only.
   So team VMs keep running where they ran, with the org-wide variables and integrations they had, and never receive
   a member's formerly private ones ([What a VM receives](#what-a-vm-receives)). Nodes, networks, images, variables
