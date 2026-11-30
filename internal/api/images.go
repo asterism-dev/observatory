@@ -1037,6 +1037,10 @@ func (h *api) getImageDefault(w http.ResponseWriter, r *http.Request) {
 	res, err := h.resolver(r, acc.ID).Resolve(ctx, acc, "")
 	switch {
 	case errors.Is(err, images.ErrDefaultUnusable):
+		// The default can be set between the two reads above.
+		if configured == nil {
+			configured = &configuredJSON{}
+		}
 		configured.Unusable = true
 	case err != nil:
 		serverError(w, "resolve default", err)

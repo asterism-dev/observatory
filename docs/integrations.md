@@ -103,7 +103,8 @@ An integration belongs to an account. Everyone whose role allows it sees the acc
   `integrations:integration:use` with it, if its creator may `integrations:integration:use` that one. The VM's own
   account wins, then the creator's own subscription over one without an owner, then other accounts by account name,
   then the oldest. A subscription reaches only its owner's VMs.
-- There is no per-VM selection: a VM gets every integration of its account plus the shared ones its creator is entitled to.
+- There is no per-VM selection: a VM gets every integration of its account, except other people's subscriptions, plus
+  the shared ones its creator is entitled to.
 
 ### Subscriptions
 
