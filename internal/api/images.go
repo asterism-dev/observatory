@@ -2,7 +2,6 @@ package api
 
 import (
 	"archive/tar"
-	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -1017,8 +1016,8 @@ func (h *api) getImageDefault(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	type configuredJSON struct {
-		Ref     string `json:"ref"`
-		Removed bool   `json:"removed"`
+		Ref      string `json:"ref"`
+		Unusable bool   `json:"unusable"`
 	}
 	var configured *configuredJSON
 	d, err := h.store.ImageDefault(ctx, acc.ID)
@@ -1032,33 +1031,25 @@ func (h *api) getImageDefault(w http.ResponseWriter, r *http.Request) {
 			serverError(w, "image", err)
 			return
 		}
-		// The row outlives the version or tag it names; resolving then falls back to the platform image.
-		removed := false
-		if !img.Platform {
-			if d.Digest != "" {
-				_, err = h.store.ImageVersion(ctx, img.ID, d.Digest)
-			} else {
-				_, err = h.store.ResolveImageTag(ctx, img.ID, cmp.Or(d.Tag, latestTag))
-			}
-			if removed = errors.Is(err, store.ErrNotFound); err != nil && !removed {
-				serverError(w, "image default", err)
-				return
-			}
-		}
-		configured = &configuredJSON{h.imageRef(img, d.Tag, d.Digest), removed}
+		configured = &configuredJSON{Ref: h.imageRef(img, d.Tag, d.Digest)}
 	}
+	var effective map[string]any
 	res, err := h.resolver(r, acc.ID).Resolve(ctx, acc, "")
-	if err != nil {
+	switch {
+	case errors.Is(err, images.ErrDefaultUnusable):
+		configured.Unusable = true
+	case err != nil:
 		serverError(w, "resolve default", err)
 		return
-	}
-	effective := map[string]any{"ref": platformRef, "source": res.Source, "digest": res.Digest}
-	if res.Image != nil {
-		ref := h.imageRef(*res.Image, res.Tag, "")
-		if res.Tag == "" {
-			ref = h.imageRef(*res.Image, "", res.Digest)
+	default:
+		effective = map[string]any{"ref": platformRef, "source": res.Source, "digest": res.Digest}
+		if res.Image != nil {
+			ref := h.imageRef(*res.Image, res.Tag, "")
+			if res.Tag == "" {
+				ref = h.imageRef(*res.Image, "", res.Digest)
+			}
+			effective["ref"], effective["imageId"] = ref, res.Image.ID
 		}
-		effective["ref"], effective["imageId"] = ref, res.Image.ID
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"configured": configured, "effective": effective})
 }

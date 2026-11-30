@@ -986,10 +986,10 @@ func cmdDefaultShow(c *cli, args []string) error {
 	}
 	var d struct {
 		Configured *struct {
-			Ref     string `json:"ref"`
-			Removed bool   `json:"removed"`
+			Ref      string `json:"ref"`
+			Unusable bool   `json:"unusable"`
 		} `json:"configured"`
-		Effective struct {
+		Effective *struct {
 			Ref    string `json:"ref"`
 			Source string `json:"source"`
 		} `json:"effective"`
@@ -1000,11 +1000,15 @@ func cmdDefaultShow(c *cli, args []string) error {
 	configured := "–"
 	if d.Configured != nil {
 		configured = d.Configured.Ref
-		if d.Configured.Removed {
-			configured += " (version removed, ignored)"
+		if d.Configured.Unusable {
+			configured += " (not usable, VM create needs --image)"
 		}
 	}
-	return c.emitKV(raw, [][2]string{{"Configured", configured}, {"Effective", d.Effective.Ref}, {"Source", orDash(d.Effective.Source)}})
+	effective, source := "–", "–"
+	if d.Effective != nil {
+		effective, source = d.Effective.Ref, orDash(d.Effective.Source)
+	}
+	return c.emitKV(raw, [][2]string{{"Configured", configured}, {"Effective", effective}, {"Source", source}})
 }
 
 func cmdDefaultClear(c *cli, args []string) error {

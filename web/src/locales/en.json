@@ -812,10 +812,11 @@
     "defaultHint": "The image new VMs start from when none is chosen.",
     "defaultConfigured": "Set here",
     "defaultEffective": "In effect",
-    "defaultRemoved": "the version or tag no longer exists, so the next level applies",
+    "defaultUnusable": "not usable here (version or tag gone, or no use right), so creating a VM needs an explicit image",
     "defaultClear": "Clear",
     "defaultOption": "Default: {ref} ({source})",
     "defaultOptionUnknown": "Default",
+    "defaultOptionUnusable": "Default (not usable: choose an image)",
     "buildersHint": "Throwaway VMs that run image builds. They are deleted after every build.",
     "noBuilders": "No build is running.",
     "tabs": {

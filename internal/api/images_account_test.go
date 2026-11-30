@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -240,7 +241,7 @@ func TestBuilderNeedsNodeUse(t *testing.T) {
 	}
 }
 
-// An account default stops working once the image it names is no longer usable from the account.
+// An account default that is no longer usable from the account fails VM creation instead of falling back to the platform image.
 func TestImageDefaultRecheckedOnUse(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
@@ -257,7 +258,11 @@ func TestImageDefaultRecheckedOnUse(t *testing.T) {
 	}
 	e.exec(`DELETE FROM account_shares WHERE owner_account_id = $1`, infra)
 	e.reloadIAM()
-	if got := e.createVM(tok, acc, vmBody("b", node)); got.ImageSource != "platform" {
-		t.Fatalf("revoked share still used: %+v", got)
+	rec := e.send("POST", "/api/accounts/"+acc.String()+"/vms", tok, vmBody("b", node))
+	if rec.Code != 422 || !strings.Contains(rec.Body.String(), "the account's default image is not usable; pass an image or change the default") {
+		t.Fatalf("create with an unusable default: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.send("POST", "/api/accounts/"+acc.String()+"/vms", tok, `{"name":"c","nodeId":"`+node+`","cpus":1,"memoryMB":512,"diskGB":10,"image":"platform/standard"}`); rec.Code != 201 {
+		t.Fatalf("create with an explicit image: %d %s", rec.Code, rec.Body)
 	}
 }

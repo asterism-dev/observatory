@@ -75,8 +75,8 @@ export interface ImageVersion {
 }
 
 export interface ImageDefault {
-  configured: { ref: string; removed: boolean } | null
-  effective: { ref: string; source: string; digest: string; imageId?: string }
+  configured: { ref: string; unusable: boolean } | null
+  effective: { ref: string; source: string; digest: string; imageId?: string } | null
 }
 
 type Translate = (key: string) => string

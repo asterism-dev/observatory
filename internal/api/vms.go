@@ -386,7 +386,7 @@ func (h *api) resolveVMImage(w http.ResponseWriter, r *http.Request, v *store.VM
 		return false
 	}
 	res, err := h.resolver(r, acc.ID).Resolve(r.Context(), acc, ref)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, images.ErrPlatformPinned) {
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, images.ErrPlatformPinned) || errors.Is(err, images.ErrDefaultUnusable) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return false
 	} else if err != nil {

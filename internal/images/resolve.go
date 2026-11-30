@@ -21,7 +21,10 @@ const (
 	latestTag         = "latest"
 )
 
-var ErrPlatformPinned = errors.New("platform image is not pinnable")
+var (
+	ErrPlatformPinned  = errors.New("platform image is not pinnable")
+	ErrDefaultUnusable = errors.New("the account's default image is not usable; pass an image or change the default")
+)
 
 type Resolved struct {
 	Image  *store.Image
@@ -119,7 +122,8 @@ func (r Resolver) pin(ctx context.Context, res Resolved) (Resolved, error) {
 	return res, err
 }
 
-// accountDefault falls back to the platform image when the default's version is gone or its image is no longer usable from the account.
+// accountDefault uses the platform image only without a default; a default whose version is gone or whose image is no
+// longer usable from the account is ErrDefaultUnusable, so a VM never silently boots another image.
 func (r Resolver) accountDefault(ctx context.Context, acc store.Account) (Resolved, error) {
 	d, err := r.Store.ImageDefault(ctx, acc.ID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -132,14 +136,14 @@ func (r Resolver) accountDefault(ctx context.Context, acc store.Account) (Resolv
 		return Resolved{}, err
 	}
 	if !r.Use(img) {
-		return Resolved{Source: SourcePlatform}, nil
+		return Resolved{}, ErrDefaultUnusable
 	}
 	if img.Platform {
 		return Resolved{Source: SourceAccountDefault}, nil
 	}
 	res, err := r.pin(ctx, Resolved{Image: &img, Tag: d.Tag, Digest: d.Digest, Source: SourceAccountDefault})
 	if errors.Is(err, store.ErrNotFound) {
-		return Resolved{Source: SourcePlatform}, nil
+		return Resolved{}, ErrDefaultUnusable
 	}
 	return res, err
 }

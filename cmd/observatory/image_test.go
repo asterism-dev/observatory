@@ -83,7 +83,7 @@ func TestImageBuildFollowStreamsLog(t *testing.T) {
 func TestImageDefaultSet(t *testing.T) {
 	h, c, _, errb := imageHub(t)
 	h.on("PUT /api/accounts/a1/image-default", 204, "")
-	h.on("GET /api/accounts/a1/image-default", 200, `{"configured":{"ref":"default/app:v1","removed":false},"effective":{"ref":"default/app:v1","source":"account","digest":"sha256:b"}}`)
+	h.on("GET /api/accounts/a1/image-default", 200, `{"configured":{"ref":"default/app:v1","unusable":false},"effective":{"ref":"default/app:v1","source":"account","digest":"sha256:b"}}`)
 	h.on("DELETE /api/accounts/a1/image-default", 204, "")
 	mustRun(t, c, errb, 0, "image", "default", "set", "default/app:v1")
 	if got := h.calls("PUT /api/accounts/a1/image-default")[0].Body; got != `{"ref":"default/app:v1"}` {
@@ -93,6 +93,15 @@ func TestImageDefaultSet(t *testing.T) {
 	mustRun(t, c, errb, 0, "image", "default", "clear")
 	if len(h.calls("DELETE /api/accounts/a1/image-default")) != 1 {
 		t.Error("no DELETE")
+	}
+}
+
+func TestImageDefaultShowUnusable(t *testing.T) {
+	h, c, out, errb := imageHub(t)
+	h.on("GET /api/accounts/a1/image-default", 200, `{"configured":{"ref":"default/app:v1","unusable":true},"effective":null}`)
+	mustRun(t, c, errb, 0, "image", "default", "show")
+	if !strings.Contains(out(), "default/app:v1 (not usable, VM create needs --image)") || strings.Contains(out(), "platform") {
+		t.Errorf("stdout %q", out())
 	}
 }
 

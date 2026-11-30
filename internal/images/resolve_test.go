@@ -169,7 +169,7 @@ func TestResolveAccountDefault(t *testing.T) {
 		t.Fatalf("default: %+v %v", got, err)
 	}
 	f.denied[mine.ID] = true
-	if got, err := f.r.Resolve(ctx, f.def, ""); err != nil || got.Source != images.SourcePlatform || got.Image != nil {
+	if got, err := f.r.Resolve(ctx, f.def, ""); !errors.Is(err, images.ErrDefaultUnusable) {
 		t.Fatalf("default without the use right: %+v %v", got, err)
 	}
 	if got, err := f.r.Resolve(ctx, f.ml, ""); err != nil || got.Image.ID != theirs.ID {
@@ -201,7 +201,7 @@ func TestResolvePlatform(t *testing.T) {
 	}
 }
 
-func TestResolveBrokenDefaultFallsBack(t *testing.T) {
+func TestResolveBrokenDefaultFails(t *testing.T) {
 	f := newFixture(t)
 	img := f.image(t, f.def, "all")
 	f.tag(t, img, "latest")
@@ -212,7 +212,7 @@ func TestResolveBrokenDefaultFallsBack(t *testing.T) {
 		t.Fatalf("empty tag: %+v %v", got, err)
 	}
 	f.setDefault(t, f.def, img, "v1")
-	if got, err := f.r.Resolve(ctx, f.def, ""); err != nil || got.Source != images.SourcePlatform {
+	if got, err := f.r.Resolve(ctx, f.def, ""); !errors.Is(err, images.ErrDefaultUnusable) {
 		t.Fatalf("missing tag: %+v %v", got, err)
 	}
 }

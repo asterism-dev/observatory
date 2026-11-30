@@ -812,10 +812,11 @@
     "defaultHint": "Das Image, aus dem neue VMs starten, wenn keins gewählt ist.",
     "defaultConfigured": "Hier gesetzt",
     "defaultEffective": "Wirksam",
-    "defaultRemoved": "die Version oder der Tag existiert nicht mehr, daher gilt die nächste Ebene",
+    "defaultUnusable": "hier nicht nutzbar (Version oder Tag fehlt oder kein Nutzungsrecht), daher braucht eine neue VM ein ausdrücklich gewähltes Image",
     "defaultClear": "Entfernen",
     "defaultOption": "Standard: {ref} ({source})",
     "defaultOptionUnknown": "Standard",
+    "defaultOptionUnusable": "Standard (nicht nutzbar: Image wählen)",
     "buildersHint": "Wegwerf-VMs, in denen Image-Builds laufen. Sie werden nach jedem Build gelöscht.",
     "noBuilders": "Gerade läuft kein Build.",
     "tabs": {

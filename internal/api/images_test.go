@@ -391,10 +391,10 @@ func TestDeleteImageUsedByVMAndDefault(t *testing.T) {
 	}
 	type defaultsJSON struct {
 		Configured *struct {
-			Ref     string
-			Removed bool
+			Ref      string
+			Unusable bool
 		}
-		Effective struct{ Ref, Source, Digest string }
+		Effective *struct{ Ref, Source, Digest string }
 	}
 	get := func() defaultsJSON {
 		t.Helper()
@@ -406,7 +406,7 @@ func TestDeleteImageUsedByVMAndDefault(t *testing.T) {
 		decode(t, rec, &got)
 		return got
 	}
-	if got := get(); got.Configured == nil || got.Configured.Ref != "default/tools@"+td || got.Effective.Source != "account-default" || got.Effective.Digest != td {
+	if got := get(); got.Configured == nil || got.Configured.Ref != "default/tools@"+td || got.Effective == nil || got.Effective.Source != "account-default" || got.Effective.Digest != td {
 		t.Fatalf("default: %+v", got)
 	}
 
@@ -426,7 +426,7 @@ func TestDeleteImageUsedByVMAndDefault(t *testing.T) {
 	if rec := e.do("DELETE", e.imagePath(tools)+"/versions/"+td, tok); rec.Code != 204 {
 		t.Fatalf("delete version: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := get(); got.Configured == nil || !got.Configured.Removed || got.Effective.Source != "platform" {
+	if got := get(); got.Configured == nil || !got.Configured.Unusable || got.Effective != nil {
 		t.Fatalf("default after version delete: %+v", got)
 	}
 	if rec := e.send("PUT", defaults, tok, `{"ref":"base"}`); rec.Code != 204 {
@@ -494,7 +494,7 @@ func TestPlatformImageReadOnly(t *testing.T) {
 	if rec := e.send("PUT", defaults, tok, `{"ref":"platform/standard"}`); rec.Code != 204 {
 		t.Fatalf("platform default: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.do("GET", defaults, tok); !strings.Contains(rec.Body.String(), `"configured":{"ref":"platform/standard","removed":false}`) {
+	if rec := e.do("GET", defaults, tok); !strings.Contains(rec.Body.String(), `"configured":{"ref":"platform/standard","unusable":false}`) {
 		t.Fatalf("get default: %s", rec.Body.String())
 	}
 }

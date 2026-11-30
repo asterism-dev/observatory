@@ -51,9 +51,9 @@ watch(() => props.accountId, load, { immediate: true })
         <KeyValue :label="t('images.defaultConfigured')">
           <code v-if="current.configured">{{ current.configured.ref }}</code>
           <span v-else class="muted">–</span>
-          <span v-if="current.configured?.removed" class="danger">{{ t('images.defaultRemoved') }}</span>
+          <span v-if="current.configured?.unusable" class="danger">{{ t('images.defaultUnusable') }}</span>
         </KeyValue>
-        <KeyValue :label="t('images.defaultEffective')">
+        <KeyValue v-if="current.effective" :label="t('images.defaultEffective')">
           <code>{{ current.effective.ref }}</code>
           <span class="muted">{{ defaultSourceLabel(current.effective.source, t) }}</span>
         </KeyValue>

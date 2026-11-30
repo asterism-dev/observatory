@@ -29,14 +29,16 @@ const memoryGB = ref<number | null>(4)
 const diskGB = ref<number | null>(20)
 const image = ref('')
 const deleteAfter = ref('')
-const cascade = ref<ImageDefault['effective'] | null>(null)
+const cascade = ref<ImageDefault | null>(null)
 const busy = ref(false)
 const error = ref('')
 
 const nodeOptions = computed(() => props.nodes.map((n) => ({ value: n.id, label: n.online ? n.name : `${n.name} (${t('nodes.states.offline')})` })))
-const defaultLabel = computed(() =>
-  cascade.value ? t('images.defaultOption', { ref: cascade.value.ref, source: defaultSourceLabel(cascade.value.source, t) }) : t('images.defaultOptionUnknown'),
-)
+const defaultLabel = computed(() => {
+  const effective = cascade.value?.effective
+  if (effective) return t('images.defaultOption', { ref: effective.ref, source: defaultSourceLabel(effective.source, t) })
+  return cascade.value?.configured?.unusable ? t('images.defaultOptionUnusable') : t('images.defaultOptionUnknown')
+})
 const memoryMB = computed(() => (memoryGB.value === null ? null : Math.round(memoryGB.value * 1024)))
 
 const inRange = (v: number | null, min: number, max: number) => v !== null && Number.isInteger(v) && v >= min && v <= max
@@ -70,7 +72,7 @@ async function loadDefault() {
   cascade.value = null
   // Without images:image:list the dialog just says the default applies.
   const res = await api<ImageDefault>(`/api/accounts/${id}/image-default`).catch(() => null)
-  if (props.accountId === id) cascade.value = res?.effective ?? null
+  if (props.accountId === id) cascade.value = res
 }
 
 async function create() {
