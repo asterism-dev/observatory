@@ -15,7 +15,8 @@ administration is covered at the end.
   roles to members per account.
 - Every org has the account `default`, which cannot be renamed or deleted (`409`). Account names follow the VM name
   rule (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`) and are unique in the org, since they qualify image references
-  (`<account>/<image>`).
+  (`<account>/<image>`). `platform` and `observatory` are reserved (`400`), since image references read them as the
+  platform account.
 - Org owners and admins create, rename and delete accounts. An account can only be deleted when it owns nothing: no VMs,
   live disks, images, variables, integrations, dashboards, networks, nodes or active telemetry tokens (`409` "the
   account still owns resources"). Deleting an account removes it from every share that granted it something.
@@ -43,8 +44,10 @@ Snapshots are checked on their VM. Creating checks the placeholder id `-` (`obs:
 such as `vm/*` covers creating too.
 
 The API addresses resources under their account (`/api/accounts/{account}/vms/{id}`). A resource is always loaded by
-account and ID, so naming the wrong account finds nothing (`404`). An account you hold no rules in is `404` as well,
-except the platform account, which everyone can read.
+account and ID, so naming the wrong account finds nothing (`404`). An account you hold no rules in is `404` as well.
+The platform account is the exception: its routes (`/api/accounts/{platform}/…`) answer, but list nothing and allow
+nothing. The platform image is reached only from your own account, as `platform/standard` (or `standard`), through the
+platform's share with every account ([Shares](#shares)).
 
 ## Rules
 
@@ -297,17 +300,20 @@ Every state change writes an audit row in the same transaction. Every denied aut
 ## Upgrading from teams
 
 The release that brought accounts replaced teams, scopes and the old rule engine. The hub migrates an existing
-database once, on its first start:
+database once, on its first start. The migration cannot be undone: back up the database first, since restoring that
+backup with the previous release is the only rollback ([deploy.md](deploy.md#restoring-a-database-backup)).
 
 - **Teams are gone.** Every team became an account named like the team. A team whose name was already taken in
-  the org, such as a team called `default`, became `<name>-team`, or `<name>-<8 random characters>` if that was taken
-  too; image references change with it (`default-team/<image>`). Its VMs, disks, images, variables,
+  the org, such as a team called `default`, or reserved (`platform`, `observatory`), became `<name>-team`, or
+  `<name>-<8 random characters>` if that was taken too; image references change with it (`default-team/<image>`), and
+  the report lists it. Its VMs, disks, images, variables,
   integrations and dashboards moved there. Team members got `member` and team admins `admin` in it, and team limits
   became the account's limits. Member limits were dropped.
 - Everything owned by users or by the org moved to the org's `default` account; every member who is not an owner or
   admin got `member` there. Each team account got shares from `default`, one per action, each listing the resources
   by id: `compute:node:use` on its nodes, `compute:network:use` on its networks, `images:image:use` on its formerly
-  org-wide images and on the formerly private images a team VM ran on, and
+  org-wide images and on the formerly private images any team VM ran on (one share for all team accounts, so every
+  team account gets all of these images, not only those its own VMs ran on), and
   `secrets:env:use` and `integrations:integration:use` on the formerly org-wide variables and integrations only.
   So team VMs keep running where they ran, with the org-wide variables and integrations they had, and never receive
   a member's formerly private ones ([What a VM receives](#what-a-vm-receives)). Nodes, networks, images, variables

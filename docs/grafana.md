@@ -44,7 +44,10 @@ Revoke a token in *Telemetry* settings; it stops working immediately. When its c
 org, the hub revokes the creator's tokens at once. A token also dies when its creator loses `telemetry:token:create` in
 the account, for example through a removed binding or a deny rule. That is checked
 on every use against an access state that may be up to 60 seconds old, so such a change takes effect on the token's
-next use after that; the hub then revokes the token and answers 401.
+next use after that; the hub then revokes the token and answers 401. A conditional rule never revokes it: when the
+creator holds the action only under conditions, such as an `obs:SourceIp` range, or a conditional deny applies, the
+conditions are evaluated against the Grafana request that runs the check, and a request they refuse gets 401 while
+the token stays.
 
 ## Limits
 

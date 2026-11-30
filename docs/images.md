@@ -47,8 +47,10 @@ deleting versions or images never touches existing VMs. Lists show every image a
 
 ## Default image
 
-A new VM without an image takes its account's default, falling back to `platform/standard`. The default also falls back
-to the platform image when its version or tag is gone or the image may no longer be used from the account. Set it in
+A new VM without an image takes its account's default, or `platform/standard` when the account has none. A default whose
+version or tag is gone, or whose image you may no longer use from the account, is not usable: creating a VM without an
+image then fails (`422` "the account's default image is not usable; pass an image or change the default") instead of
+silently starting another image. Set it in
 the account settings of the web UI or with `observatory image default set <ref>` (`image default show` prints the
 configured and the effective one); the create dialog shows the preselected image and where it comes from. Setting it
 needs `images:image:default` in the account and the right to use the image.
