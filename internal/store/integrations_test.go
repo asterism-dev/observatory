@@ -321,13 +321,9 @@ func TestResolveIntegrationsOwnerFirst(t *testing.T) {
 	if res := resolveIntegrations(t, s, vmIn(t, s, org, uuid.Nil), allowAll); res[integrations.Claude].ID != shared.ID {
 		t.Fatal("a VM without a creator gets only unowned integrations")
 	}
-	// may decides even for the owner's own subscription.
-	notMine := func(v store.Integration) bool { return v.Tags[store.OwnerTag] == "" }
-	if res := resolveIntegrations(t, s, vmIn(t, s, org, uid), notMine); res[integrations.Claude].ID != shared.ID {
-		t.Fatal("denied own subscription still resolved")
-	}
-	if res := resolveIntegrations(t, s, vmIn(t, s, org, uid), func(store.Integration) bool { return false }); len(res) != 0 {
-		t.Fatalf("all denied: %d", len(res))
+	// may only decides for other accounts' integrations.
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, uid), func(store.Integration) bool { return false }); res[integrations.Claude].Token != "sk-ant-mine" || len(res) != 2 {
+		t.Fatalf("may denied the VM's own account: %d", len(res))
 	}
 
 	teamVM := store.VM{OrgID: org.ID, AccountID: team.ID, CreatedBy: uid}

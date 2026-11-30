@@ -310,8 +310,8 @@ func (s *Store) guardedWriteResult(ctx context.Context, table string, org, id uu
 	return ErrNotFound
 }
 
-// ResolveVMEnv returns the decrypted variables of v's org that may allows, host-bound secrets as placeholders, plus those secrets (sorted by name) with their real values.
-// Without a known creator v keeps its own account's variables unchecked and gets nothing else.
+// ResolveVMEnv returns the decrypted variables of v's own account plus those of other accounts that may allows, host-bound secrets as placeholders,
+// plus those secrets (sorted by name) with their real values. Without a known creator v gets only its own account's variables.
 func (s *Store) ResolveVMEnv(ctx context.Context, v VM, may func(EnvVar) bool) (env map[string]string, bound []proto.HostBoundSecret, err error) {
 	env = map[string]string{}
 	// The VM's own account wins a name clash; other accounts follow by account name.
@@ -337,7 +337,7 @@ func (s *Store) ResolveVMEnv(ctx context.Context, v VM, may func(EnvVar) bool) (
 	var list []row
 	taken := map[string]bool{}
 	for _, r := range all {
-		if taken[r.Name] || (v.CreatedBy != uuid.Nil && !may(r.EnvVar)) {
+		if taken[r.Name] || r.AccountID != v.AccountID && !may(r.EnvVar) {
 			continue
 		}
 		taken[r.Name] = true

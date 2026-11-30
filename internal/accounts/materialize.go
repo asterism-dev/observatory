@@ -572,10 +572,10 @@ func changedVMs(before, after vmInputs) []entry {
 	out := []entry{}
 	for _, v := range before.vms {
 		e := entry{}
-		if d := diffSources(oldSources(before.env, v), newSources(after.env, v, shared, false)); len(d) > 0 {
+		if d := diffSources(oldSources(before.env, v), newSources(after.env, v, shared)); len(d) > 0 {
 			e["env"] = d
 		}
-		if d := diffSources(oldSources(before.ints, v), newSources(after.ints, v, shared, true)); len(d) > 0 {
+		if d := diffSources(oldSources(before.ints, v), newSources(after.ints, v, shared)); len(d) > 0 {
 			e["integrations"] = d
 		}
 		if len(e) > 0 {
@@ -602,10 +602,10 @@ func oldSources(srcs []vmSource, v vmOwner) map[string]uuid.UUID {
 	return out
 }
 
-// newSources mirrors the new resolution: own account first, then the creator's own subscription; other accounts only through the share.
-func newSources(srcs []vmSource, v vmOwner, shared map[uuid.UUID]bool, needsCreator bool) map[string]uuid.UUID {
+// newSources mirrors the new resolution: all of the own account first, then the creator's own subscription; other accounts only through the share.
+func newSources(srcs []vmSource, v vmOwner, shared map[uuid.UUID]bool) map[string]uuid.UUID {
 	out, rank := map[string]uuid.UUID{}, map[string][2]bool{}
-	if v.Account == nil || needsCreator && v.CreatedBy == nil {
+	if v.Account == nil {
 		return out
 	}
 	for _, s := range srcs {

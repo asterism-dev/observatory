@@ -21,8 +21,8 @@ On the Environment page, check "secret" and fill in "Bind to hosts", or send `ho
 
 - 1–10 exact DNS names, no wildcard (only built-in integration kinds bind one, see below), no IP literal, no port. Input is case-insensitive; names are stored lower-cased. Only secrets can be bound, and the value must
   be at least 12 bytes (shorter values would mask unrelated response bytes).
-- A VM gets the variables and secrets its creator may `secrets:env:use`: its own account's and those other accounts
-  share with it; on a name clash its own account wins ([permissions.md](permissions.md#what-a-vm-receives)).
+- A VM gets all variables and secrets of its own account, and those other accounts share with it that its creator may
+  `secrets:env:use`; on a name clash its own account wins ([permissions.md](permissions.md#what-a-vm-receives)).
 - A VM can have at most 100 bound host names across all its secrets. Above that the hub cannot mint the VM's CA and
   logs an error; the VM runs without a proxy and its bound hosts get the placeholder and fail authentication.
 

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -649,48 +650,66 @@ func TestBootFollowsSharesFromDefault(t *testing.T) {
 	}
 }
 
-// A creator denied secrets:env:use by a custom role boots their VM without any env, even of its own account.
-func TestBootEnvNeedsCreatorEnvUse(t *testing.T) {
+// A creator denied secrets:env:use in a team account still boots their team VM with the team's own env, but without default's shared env.
+func TestBootEnvDenyBlocksOnlySharedEnv(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	n, cred := e.node(e.org.ID, "n")
 	def := e.defaultAccount(e.org.ID)
-	bob, err := e.s.Login(ctx, store.Identity{Subject: "bob", Email: "bob@x.io", Name: "bob"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok, _, err := e.s.CreateInvite(ctx, e.org.ID, store.RoleMember, e.owner, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := e.s.AcceptInvite(ctx, tok, bob.User.ID); err != nil {
-		t.Fatal(err)
-	}
+	team := e.account("core")
+	bob := e.invite("bob")
 	role, err := e.s.CreateRole(ctx, store.PolicyRole{OrgID: e.org.ID, Name: "no-env", Rules: []policy.Rule{
+		{Effect: policy.Allow, Actions: []string{"*"}, Resources: []string{"*"}},
 		{Effect: policy.Deny, Actions: []string{"secrets:env:use"}, Resources: []string{"obs:secrets:*:*"}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.CreateAccountBinding(ctx, store.AccountBinding{AccountID: def, UserID: bob.User.ID, RoleID: &role.ID}); err != nil {
+	if _, err := e.s.CreateAccountBinding(ctx, store.AccountBinding{AccountID: team, UserID: bob, RoleID: &role.ID}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.iam.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: def, Kind: store.EnvSecret, Name: "SECRET", CreatedBy: e.owner, UpdatedBy: e.owner}, "s3cr3t-value"); err != nil {
-		t.Fatal(err)
+	for acc, name := range map[uuid.UUID]string{def: "SHARED", team: "OWN"} {
+		if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: acc, Kind: store.EnvSecret, Name: name, CreatedBy: e.owner, UpdatedBy: e.owner}, "v-"+name); err != nil {
+			t.Fatal(err)
+		}
 	}
-	bobVM, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org.ID, AccountID: def, NodeID: n.ID, Name: "bob-vm", CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: bob.User.ID})
+	bobVM, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org.ID, AccountID: team, NodeID: n.ID, Name: "bob-vm", CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: bob})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ownerVM := e.vm(e.org.ID, n.ID, "owner-vm", nil)
+	ownerVM := e.vm(e.org.ID, n.ID, "owner-vm", &team)
 	m := e.connect(cred).desired()
-	if env := desiredVM(t, m, bobVM.ID).Boot.Env; len(env) != 0 {
+	if env := desiredVM(t, m, bobVM.ID).Boot.Env; !maps.Equal(env, map[string]string{"OWN": "v-OWN"}) {
 		t.Errorf("bob's VM env = %v", env)
 	}
-	if env := desiredVM(t, m, ownerVM.ID).Boot.Env; env["SECRET"] != "s3cr3t-value" {
+	if env := desiredVM(t, m, ownerVM.ID).Boot.Env; env["OWN"] != "v-OWN" || env["SHARED"] != "v-SHARED" {
 		t.Errorf("owner's VM env = %v", env)
+	}
+}
+
+// A team VM whose creator holds no binding in the team account still gets the account's env and integrations.
+func TestBootOwnAccountItemsNeedNoCreatorRights(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	n, cred := e.node(e.org.ID, "n")
+	team := e.unsharedAccount("core")
+	bob := e.invite("bob")
+	if _, err := e.s.CreateEnvVar(ctx, store.EnvVar{OrgID: e.org.ID, AccountID: team, Kind: store.EnvSecret, Name: "OWN", CreatedBy: e.owner, UpdatedBy: e.owner}, "v-own"); err != nil {
+		t.Fatal(err)
+	}
+	github := e.integrationIn(team, integrations.GitHub, integrations.SourcePAT, integrations.ModeProxy, store.IntegrationSecret{Token: intToken})
+	bobVM, err := e.s.CreateVM(ctx, store.VM{OrgID: e.org.ID, AccountID: team, NodeID: n.ID, Name: "bob-vm", CPUs: 1, MemoryMB: 512, DiskGB: 5, CreatedBy: bob})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := desiredVM(t, e.connect(cred).desired(), bobVM.ID)
+	if d.Boot.Env["OWN"] != "v-own" {
+		t.Errorf("bob's VM env = %v", d.Boot.Env)
+	}
+	if d.Egress == nil || !slices.ContainsFunc(d.Egress.Secrets, func(s proto.HostBoundSecret) bool { return s.ID == "integration:"+github.ID.String() }) {
+		t.Errorf("bob's VM lacks the team's github integration: %+v", d.Egress)
 	}
 }
 

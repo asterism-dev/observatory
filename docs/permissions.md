@@ -140,9 +140,10 @@ and `GET /api/orgs/{org}/actions` list them.
   Grafana tokens ([telemetry.md](telemetry.md)).
 - `secrets:env:read` lists variables and secrets with their bound hosts and shows plain values; no action reads a secret
   value back. `secrets:env:set` creates, changes and binds hosts. `secrets:env:use` lets the VMs you create receive
-  a variable and lets you reference a secret in a recipe.
+  a variable shared from another account and lets you reference a secret in a recipe.
 - `integrations:integration:set` connects, replaces, signs in again and changes the mode; `integrations:integration:use`
-  decides whether a VM gets the integration (checked for its creator) and whether a recipe may reference it.
+  decides whether a VM gets an integration shared from another account (checked for its creator) and whether a recipe
+  may reference it.
 - `images:image:use` uses an image for VMs, defaults, base images and pulls; `images:image:build` builds and pushes;
   `images:image:edit` changes name, description, recipe, version tags and versions (the source and automatic rebuilds
   also need `images:image:build`); `images:image:default` sets the account's default image.
@@ -225,20 +226,22 @@ owner-tagged integrations in it. Whoever controls a VM can use what the VM carri
 
 ## What a VM receives
 
-A VM is not a caller. What it receives at boot is decided with the rights of the user who created it (`created_by`),
-acting in the VM's account:
+A VM is not a caller. It always receives what its own account holds, whoever created it. What it receives from other
+accounts is decided with the rights of the user who created it (`created_by`), acting in the VM's account:
 
 - **SSH keys** of every org member who holds `compute:vm:connect` on it.
-- **Variables and secrets:** every variable of the org the creator may `secrets:env:use`: those of the VM's own account,
-  and those of other accounts that share `secrets:env:use` with it ([egress.md](egress.md)). On a name clash the VM's
-  own account wins, then other accounts by account name.
-- **Integrations:** per kind, one integration the creator may `integrations:integration:use`, from the VM's own account
-  or shared with it. The VM's own account wins, then the creator's own subscription over one without an owner, then
-  other accounts by account name, then the oldest.
-- A VM without a known creator keeps its own account's variables unchecked, gets nothing from other accounts and no
-  integrations, since nobody's rights allow them.
-- Rights are re-evaluated on every push to the node, so a removed binding or share takes the items away. Removing a
-  member, or their binding, removes the env and integrations from the VMs they created at the next push.
+- **Variables and secrets:** every variable of the VM's own account, plus those of other accounts that share
+  `secrets:env:use` with it and that the creator may `secrets:env:use` ([egress.md](egress.md)). On a name clash the
+  VM's own account wins, then other accounts by account name.
+- **Integrations:** per kind, one integration from the VM's own account, or one shared with it that the creator may
+  `integrations:integration:use`. An `obs:owner`-tagged subscription reaches only its owner's VMs, also in its own
+  account ([Subscriptions](#subscriptions)). The VM's own account wins, then the creator's own subscription over one
+  without an owner, then other accounts by account name, then the oldest.
+- A VM without a known creator gets its own account's variables and integrations, except subscriptions, and nothing
+  from other accounts.
+- Rights are re-evaluated on every push to the node, so a removed share, or a creator's lost right, takes the shared
+  items away. Removing a member, or their binding, removes what other accounts share from the VMs they created at the
+  next push; their own account's items stay.
 - Boot checks carry no `obs:SourceIp` or `obs:SecureTransport`: allows conditioned on them never apply at boot, denies
   on them always do. `obs:CurrentTime` is the time of the push.
 
@@ -269,8 +272,8 @@ Org roles only cover administration of the org; they grant nothing on resources,
   time the creator must still be a member who may invite, and still pass the escalation rule for the bindings;
   otherwise the invite is invalid. An account or role deleted meanwhile voids it.
 - Removing a member leaves what they created in its accounts; nothing blocks the removal. Their bindings, devices and
-  subscriptions in the org go, and their telemetry tokens are revoked. The env and integrations of the VMs they created
-  go at the next push ([What a VM receives](#what-a-vm-receives)).
+  subscriptions in the org go, and their telemetry tokens are revoked. What other accounts share with the VMs they
+  created goes at the next push ([What a VM receives](#what-a-vm-receives)).
 
 ## Limits
 
@@ -318,7 +321,7 @@ database once, on its first start:
   dashboards are ordinary resources of `default` now, seen and used by everyone whose role allows it. Formerly private
   Claude and gcloud integrations got the `obs:owner` tag, so they stay their owner's ([Subscriptions](#subscriptions)).
 - **Nothing is private inside an account.** Every VM in an account receives every variable, secret and integration
-  of that account (one integration per kind), including the formerly private ones of other members: a VM in `default`
+  of that account (one integration per kind), whoever created the VM and whatever rights they hold, including the formerly private ones of other members: a VM in `default`
   gets every member's former private variables and secrets, and their secrets' hosts join its egress. Only
   `obs:owner`-tagged subscriptions stay with their owner's VMs.
 - **Whoever can connect to a VM can use what it carries.** That includes a member's Claude subscription on their own

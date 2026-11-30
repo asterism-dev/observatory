@@ -437,8 +437,8 @@ func (s *Store) DeleteIntegration(ctx context.Context, old Integration) error {
 	return s.integrationWriteResult(ctx, old, tag.RowsAffected(), err)
 }
 
-// ResolveVMIntegrations returns per kind, sorted, with its decrypted token, the integration of v's org that may allows: v's own account
-// before other accounts, then v's creator's own before unowned ones. Without a known creator only v's own account counts.
+// ResolveVMIntegrations returns per kind, sorted, with its decrypted token, the integration of v's org that v gets: v's own account
+// before other accounts (which may must allow), then v's creator's own before unowned ones. Without a known creator only v's own account counts.
 func (s *Store) ResolveVMIntegrations(ctx context.Context, v VM, may func(Integration) bool) ([]ResolvedIntegration, error) {
 	// Other accounts follow by account name, then the oldest integration first.
 	rows, err := s.q.Query(ctx, "SELECT "+integrationCols+", i.placeholder, i.nonce, i.ciphertext"+integrationFrom+
@@ -464,7 +464,7 @@ func (s *Store) ResolveVMIntegrations(ctx context.Context, v VM, may func(Integr
 	for _, r := range list {
 		owner, owned := r.Tags[OwnerTag]
 		mine := owned && v.CreatedBy != uuid.Nil && owner == v.CreatedBy.String()
-		if (owned && !mine) || !may(r.Integration) {
+		if (owned && !mine) || r.AccountID != v.AccountID && !may(r.Integration) {
 			continue
 		}
 		r.rank = [2]bool{r.AccountID != v.AccountID, !mine}

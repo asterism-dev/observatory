@@ -99,10 +99,11 @@ An integration belongs to an account. Everyone whose role allows it sees the acc
 
 - An account has at most one integration per kind, plus one per kind for each person's subscription (below). A second
   one answers `409`; to replace an integration, disconnect it first.
-- A VM gets, per kind, one integration its creator may `integrations:integration:use`, from its own account or from
-  another account of the org that shares `integrations:integration:use` with it. The VM's own account wins, then the
-  creator's own subscription over one without an owner, then other accounts by account name, then the oldest.
-- There is no per-VM selection: a VM gets every integration its creator is entitled to.
+- A VM gets, per kind, one integration from its own account, or from another account of the org that shares
+  `integrations:integration:use` with it, if its creator may `integrations:integration:use` that one. The VM's own
+  account wins, then the creator's own subscription over one without an owner, then other accounts by account name,
+  then the oldest. A subscription reaches only its owner's VMs.
+- There is no per-VM selection: a VM gets every integration of its account plus the shared ones its creator is entitled to.
 
 ### Subscriptions
 
@@ -285,7 +286,7 @@ example a database error): the push marks them unresolved, the node keeps the la
 | proxy → vm | Real value delivered on the next sync | — |
 | vm → proxy | Placeholder delivered on the next sync; the real value was in the guest, so the page asks to rotate or revoke it at the provider | — |
 | Disconnect | Next request fails; config removed within 5 min | Config removed within 5 min; the token stays valid at the provider, so the UI links to the provider's token page to revoke it |
-| The VM's creator loses `integrations:integration:use` | Next push | Next push + sync; same caveat |
+| The VM's creator loses `integrations:integration:use` on a shared integration | Next push | Next push + sync; same caveat |
 
 Claude Code's OAuth client has no revoke endpoint: disconnecting a signed-in Claude integration drops both tokens on
 the hub, and an access token already inside a `vm`-mode guest stays valid until it expires (hours).

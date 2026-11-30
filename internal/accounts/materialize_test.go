@@ -81,6 +81,8 @@ func TestMaterialize(t *testing.T) {
 	vm("bobvm", bob, uuid.Nil, bob)
 	vm("carolvm", carol, uuid.Nil, carol)
 	vm("mlvm", uuid.Nil, team, carol)
+	exec(`INSERT INTO vms (org_id, node_id, team_id, name, cpus, memory_mb, disk_gb) VALUES ($1, $2, $3, 'ghostvm', 1, 512, 5)`, org, node, team)
+	exec(`INSERT INTO integrations (id, org_id, kind, scope, team_id, placeholder, created_by, updated_by) VALUES ($1, $2, 'claude', 'team', $3, 'p4', $4, $4)`, uuid.New(), org, team, carol)
 	exec(`UPDATE vms SET image_id = $1 WHERE name = 'mlvm'`, teamUsedImage)
 	beta := id(`INSERT INTO orgs (name) VALUES ('beta') RETURNING id`)
 	exec(`INSERT INTO teams (org_id, name) VALUES ($1, 'default')`, beta)
@@ -192,7 +194,7 @@ func TestMaterialize(t *testing.T) {
 		t.Fatal(err)
 	}
 	for key, n := range map[string]int{"renamed": 5, "dropped_rules": 1, "dropped_limits": 1, "duplicate_integration_kinds": 1, "dropped_image_defaults": 0,
-		"renamed_accounts": 1, "changed_vms": 3} {
+		"renamed_accounts": 1, "changed_vms": 4} {
 		if len(report[key]) != n {
 			t.Errorf("report %s = %s, want %d entries", key, report[key], n)
 		}
@@ -218,6 +220,8 @@ func TestMaterialize(t *testing.T) {
 		"carolvm": {VM: "carolvm", Env: map[string][]string{"added": {"API_KEY_ORG", "GITHUB_TOKEN", "GITHUB_TOKEN_DAVE", "PORT_BOB", "PORT_DAVE"}, "changed": {"API_KEY"}},
 			Integrations: map[string][]string{"changed": {"github"}}},
 		"mlvm": {VM: "mlvm", Env: map[string][]string{"added": {"API_KEY_ORG"}, "removed": {"API_KEY"}}},
+		// Without a creator a team VM keeps its own account's integration but gets nothing through a share.
+		"ghostvm": {VM: "ghostvm", Env: map[string][]string{"removed": {"API_KEY", "PORT"}}, Integrations: map[string][]string{"removed": {"github"}}},
 	} {
 		if got := changes[name]; !reflect.DeepEqual(got, want) {
 			t.Errorf("changed %s = %+v, want %+v", name, got, want)

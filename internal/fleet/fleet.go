@@ -521,7 +521,7 @@ func MayUseEnv(rights *iam.Service, v store.VM) func(store.EnvVar) bool {
 	}
 }
 
-// MayUse reports whether v's creator, acting in v's account, may use an integration there; a VM is not a caller itself.
+// MayUse reports whether v's creator, acting in v's account, may use an integration shared from another account; a VM is not a caller itself.
 func MayUse(rights *iam.Service, v store.VM) func(store.Integration) bool {
 	return func(g store.Integration) bool {
 		id := policy.NewID("integrations", g.AccountID, "integration", g.ID.String())
