@@ -14,7 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
 )
@@ -42,8 +42,8 @@ type Registry struct {
 }
 
 // RegistryEndpoints serves the token endpoint and the registry's push events, and proxies the rest of /v2/ to the registry.
-func RegistryEndpoints(mux *http.ServeMux, s *store.Store, z *authz.Service, reg Registry) {
-	t := &registryTokens{store: s, z: z, reg: reg}
+func RegistryEndpoints(mux *http.ServeMux, s *store.Store, rights *iam.Service, reg Registry) {
+	t := &registryTokens{store: s, iam: rights, reg: reg}
 	mux.HandleFunc("GET /v2/token", t.token)
 	ev := &registryEvents{store: s, manifests: reg.Manifests, tags: reg.Tags, secret: reg.EventsSecret}
 	mux.HandleFunc("POST /internal/registry/events", ev.serve)
@@ -52,7 +52,7 @@ func RegistryEndpoints(mux *http.ServeMux, s *store.Store, z *authz.Service, reg
 
 type registryTokens struct {
 	store *store.Store
-	z     *authz.Service
+	iam   *iam.Service
 	reg   Registry
 }
 
@@ -66,7 +66,7 @@ func (p registryPrincipal) subject() string {
 	if p.build.ID != uuid.Nil {
 		return "build:" + p.build.ID.String()
 	}
-	return authz.UserSubject(p.user)
+	return "user:" + p.user.String()
 }
 
 func (t *registryTokens) token(w http.ResponseWriter, r *http.Request) {
@@ -148,12 +148,14 @@ func (t *registryTokens) grant(ctx context.Context, p registryPrincipal, scope s
 		if pull, err = t.buildMayPull(ctx, p.build, img); err != nil {
 			return a, err
 		}
-	case img.Scope != store.EnvScopeUser || *img.OwnerID == p.user:
-		sub, obj := authz.UserSubject(p.user), imageObject(img.Scope, img.OwnerID)
-		pull, push = t.z.Allowed(sub, img.OrgID, obj, "image:use"), t.z.Allowed(sub, img.OrgID, obj, "image:build")
+	default:
+		can := func(action string) bool {
+			return t.iam.Can(p.user, img.AccountID, action, imageID(img), imageContext(img)).Allowed
+		}
+		pull, push = can("images:image:use"), can("images:image:build") || can("images:image:edit")
 	}
 	if push && slices.Contains(requested, "push") {
-		over, err := overImageStorageLimit(ctx, t.store, img.OrgID)
+		over, err := overImageStorageLimit(ctx, t.store, img.AccountID)
 		if err != nil {
 			return a, err
 		}
@@ -168,29 +170,21 @@ func (t *registryTokens) grant(ctx context.Context, p registryPrincipal, scope s
 	return a, nil
 }
 
-func overImageStorageLimit(ctx context.Context, s *store.Store, org uuid.UUID) (bool, error) {
-	ls, err := s.Limits(ctx, org)
-	if err != nil {
-		return false, err
-	}
-	limit := ls[store.ScopeOrg].ImageStorageGB
-	if limit == nil {
-		return false, nil
-	}
-	used, err := s.OrgImageUsage(ctx, org)
-	return used >= int64(*limit)<<30, err
+const errImageStorageFull = "the image storage limit is reached"
+
+// overImageStorageLimit reports whether the account or its org has used up its image storage.
+func overImageStorageLimit(ctx context.Context, s *store.Store, account uuid.UUID) (bool, error) {
+	uses, err := s.ImageStorageUse(ctx, account)
+	return slices.ContainsFunc(uses, func(u store.ImageStorage) bool { return u.Used >= int64(u.LimitGB)<<30 }), err
 }
 
-// buildMayPull lets a build pull base images at its image's level or broader that the build's starter may use.
+// buildMayPull lets a build pull base images of its org that its starter may use acting in the built image's account.
 func (t *registryTokens) buildMayPull(ctx context.Context, b store.ImageBuild, img store.Image) (bool, error) {
 	built, err := t.store.ImageByID(ctx, b.ImageID)
 	if err != nil {
 		return false, err
 	}
-	if img.OrgID != built.OrgID || !refAllowed(store.RecipeRef{Scope: img.Scope, OwnerID: img.OwnerID}, built.Scope, built.OwnerID) {
-		return false, nil
-	}
-	return t.z.Allowed(authz.UserSubject(b.StartedBy), img.OrgID, imageObject(img.Scope, img.OwnerID), "image:use"), nil
+	return img.OrgID == built.OrgID && t.iam.Can(b.StartedBy, built.AccountID, "images:image:use", imageID(img), imageContext(img)).Allowed, nil
 }
 
 var realmPattern = regexp.MustCompile(`realm="[^"]*"`)

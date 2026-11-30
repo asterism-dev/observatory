@@ -14,6 +14,7 @@ type config struct {
 	Token     string    `json:"token,omitempty"`
 	ExpiresAt time.Time `json:"expiresAt,omitzero"`
 	Org       string    `json:"org,omitempty"`
+	Account   string    `json:"account,omitempty"`
 }
 
 func configDir(getenv func(string) string) (string, error) {

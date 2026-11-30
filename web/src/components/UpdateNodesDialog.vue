@@ -7,7 +7,7 @@ import { api } from '@/api'
 import { vmImpact } from '@/composables/nodeUpdates'
 import type { NodeInfo, UpdateRun } from '@/composables/nodes'
 
-const props = defineProps<{ open: boolean; orgId: string; nodes: NodeInfo[] }>()
+const props = defineProps<{ open: boolean; accountId: string; nodes: NodeInfo[] }>()
 const emit = defineEmits<{ 'update:open': [boolean]; started: [runId: string] }>()
 
 const { t } = useI18n()
@@ -23,7 +23,7 @@ async function start() {
   busy.value = true
   error.value = ''
   try {
-    const run = await api<UpdateRun>(`/api/orgs/${props.orgId}/node-updates`, {
+    const run = await api<UpdateRun>(`/api/accounts/${props.accountId}/node-updates`, {
       method: 'POST',
       body: JSON.stringify({ nodes: props.nodes.map((n) => n.id) }),
     })

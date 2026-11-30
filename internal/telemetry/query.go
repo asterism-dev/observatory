@@ -395,39 +395,45 @@ func (c *Client) VMDrops(ctx context.Context, org, vm uuid.UUID, from, to time.T
 // MaxQueryPoints caps the points per series of a RawQuery.
 const MaxQueryPoints = 11000
 
-// Scope confines a dashboard query to the series a viewer may see; the zero value matches nothing.
+// Scope confines a query to the VMs and nodes a viewer may see; the zero value matches nothing.
 type Scope struct {
-	// OrgWide is set for viewers holding vm:metrics and node:metrics on the whole org.
-	OrgWide bool
-	VMs     []uuid.UUID
-	Nodes   bool
+	VMs, Nodes []uuid.UUID
 }
 
-func (s Scope) empty() bool { return !s.OrgWide && len(s.VMs) == 0 && !s.Nodes }
+func (s Scope) empty() bool { return len(s.VMs) == 0 && len(s.Nodes) == 0 }
 
-// form scopes a request; VictoriaMetrics ORs the extra_filters[] and ANDs each with extra_label on every selector.
-func (s Scope) form(org uuid.UUID) url.Values {
-	form := url.Values{"extra_label": {"observatory_org=" + org.String()}}
-	if s.OrgWide {
-		return form
+func idsRegexp(ids []uuid.UUID) string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = id.String()
 	}
+	return strings.Join(out, "|")
+}
+
+// Filters are the extra_filters[] VictoriaMetrics ORs; an empty scope gets one no series matches.
+func (s Scope) Filters() []string {
+	var out []string
 	if len(s.VMs) > 0 {
-		ids := make([]string, len(s.VMs))
-		for i, vm := range s.VMs {
-			ids[i] = vm.String()
-		}
-		form.Add("extra_filters[]", `{observatory_vm=~"`+strings.Join(ids, "|")+`"}`)
+		out = append(out, `{observatory_vm=~"`+idsRegexp(s.VMs)+`"}`)
 	}
-	if s.Nodes {
-		form.Add("extra_filters[]", `{observatory_vm=""}`)
+	if len(s.Nodes) > 0 {
+		out = append(out, `{observatory_vm="",observatory_node=~"`+idsRegexp(s.Nodes)+`"}`)
 	}
-	return form
+	if len(out) == 0 {
+		out = []string{`{observatory_vm="-"}`}
+	}
+	return out
+}
+
+// form scopes a request; VictoriaMetrics ANDs extra_label with every selector.
+func (s Scope) form(org uuid.UUID) url.Values {
+	return url.Values{"extra_label": {"observatory_org=" + org.String()}, "extra_filters[]": s.Filters()}
 }
 
 // visible drops result series labelled with a VM outside the scope, which absent() fabricates from the query text.
 func (s Scope) visible(metric map[string]string) bool {
 	vm := metric["observatory_vm"]
-	return s.OrgWide || vm == "" || slices.ContainsFunc(s.VMs, func(id uuid.UUID) bool { return id.String() == vm })
+	return vm == "" || slices.ContainsFunc(s.VMs, func(id uuid.UUID) bool { return id.String() == vm })
 }
 
 type RangeResult struct {

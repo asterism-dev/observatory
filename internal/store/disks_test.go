@@ -11,11 +11,9 @@ import (
 )
 
 func (e vmEnv) disk(name string, owner *uuid.UUID, size int) store.Disk {
-	d := store.Disk{OrgID: e.org.ID, Name: name, SizeGB: size, CreatedBy: e.user}
-	if owner == nil || *owner == e.user {
-		d.UserID = &e.user
-	} else {
-		d.TeamID = owner
+	d := store.Disk{OrgID: e.org.ID, AccountID: e.acc, Name: name, SizeGB: size, CreatedBy: e.user}
+	if owner != nil && *owner == e.team.ID {
+		d.AccountID = e.teamAcc
 	}
 	return d
 }
@@ -35,7 +33,7 @@ func TestDiskLimits(t *testing.T) {
 	if err := e.s.SetLimits(ctx, e.org.ID, "org", store.Limits{DiskGB: ip(50)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.SetLimits(ctx, e.org.ID, "user:"+e.user.String(), store.Limits{DiskGB: ip(30)}); err != nil {
+	if err := e.s.SetLimits(ctx, e.org.ID, "account:"+e.acc.String(), store.Limits{DiskGB: ip(30)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.CreateVM(ctx, e.vm("root", nil, 1, 1, 20)); err != nil {
@@ -51,7 +49,7 @@ func TestDiskLimits(t *testing.T) {
 	}{
 		{"one more", func() error { _, err := e.s.CreateDisk(ctx, e.disk("one", nil, 1)); return err }},
 		{"copy", func() error { _, err := e.s.CreateDisk(ctx, copyOf); return err }},
-		{"grow", func() error { _, err := e.s.GrowDisk(ctx, e.org.ID, ten.ID, 11, true); return err }},
+		{"grow", func() error { _, err := e.s.GrowDisk(ctx, e.acc, ten.ID, 11, true); return err }},
 		{"team 21", func() error { _, err := e.s.CreateDisk(ctx, e.disk("team21", &e.team.ID, 21)); return err }},
 	} {
 		if err := c.op(); !errors.Is(err, store.ErrLimitExceeded) {
@@ -60,7 +58,7 @@ func TestDiskLimits(t *testing.T) {
 	}
 	mustCreateDisk(t, e, e.disk("team20", &e.team.ID, 20))
 
-	if err := e.s.DeleteDisk(ctx, e.org.ID, ten.ID); err != nil {
+	if err := e.s.DeleteDisk(ctx, e.acc, ten.ID); err != nil {
 		t.Fatal(err)
 	}
 	mustCreateDisk(t, e, e.disk("again", nil, 10))
@@ -69,7 +67,7 @@ func TestDiskLimits(t *testing.T) {
 func TestVMCreateCountsDisks(t *testing.T) {
 	ctx := context.Background()
 	e := newVMEnv(t)
-	if err := e.s.SetLimits(ctx, e.org.ID, "user:"+e.user.String(), store.Limits{DiskGB: ip(30)}); err != nil {
+	if err := e.s.SetLimits(ctx, e.org.ID, "account:"+e.acc.String(), store.Limits{DiskGB: ip(30)}); err != nil {
 		t.Fatal(err)
 	}
 	mustCreateDisk(t, e, e.disk("data", nil, 25))
@@ -85,25 +83,30 @@ func TestDiskNamesLive(t *testing.T) {
 	ctx := context.Background()
 	e := newVMEnv(t)
 	other := mustCreateOrg(t, e.s, "B", e.user)
-	d := mustCreateDisk(t, e, e.disk("data", nil, 1))
-	if _, err := e.s.CreateDisk(ctx, e.disk("data", &e.team.ID, 1)); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("duplicate: %v", err)
-	}
-	if _, err := e.s.CreateDisk(ctx, store.Disk{OrgID: other.ID, UserID: &e.user, Name: "data", SizeGB: 1, CreatedBy: e.user}); err != nil {
-		t.Fatalf("other org: %v", err)
-	}
-	if err := e.s.DeleteDisk(ctx, e.org.ID, d.ID); err != nil {
+	var otherAcc uuid.UUID
+	if err := e.pool.QueryRow(ctx, "SELECT id FROM accounts WHERE org_id = $1 AND name = 'default'", other.ID).Scan(&otherAcc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.Disk(ctx, e.org.ID, d.ID); !errors.Is(err, store.ErrNotFound) {
+	d := mustCreateDisk(t, e, e.disk("data", nil, 1))
+	if _, err := e.s.CreateDisk(ctx, e.disk("data", nil, 1)); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate: %v", err)
+	}
+	mustCreateDisk(t, e, e.disk("data", &e.team.ID, 1))
+	if _, err := e.s.CreateDisk(ctx, store.Disk{OrgID: other.ID, AccountID: otherAcc, Name: "data", SizeGB: 1, CreatedBy: e.user}); err != nil {
+		t.Fatalf("other org: %v", err)
+	}
+	if err := e.s.DeleteDisk(ctx, e.acc, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.Disk(ctx, e.acc, d.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("deleted disk visible: %v", err)
 	}
 	again := mustCreateDisk(t, e, e.disk("data", nil, 2))
-	list, err := e.s.Disks(ctx, e.org.ID)
-	if err != nil || len(list) != 1 || list[0].ID != again.ID || list[0].SizeGB != 2 || *list[0].UserID != e.user {
+	list, err := e.s.Disks(ctx, e.acc)
+	if err != nil || len(list) != 1 || list[0].ID != again.ID || list[0].SizeGB != 2 || list[0].AccountID != e.acc {
 		t.Fatalf("list %+v %v", list, err)
 	}
-	if _, err := e.s.Disk(ctx, other.ID, again.ID); !errors.Is(err, store.ErrNotFound) {
+	if _, err := e.s.Disk(ctx, otherAcc, again.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("foreign org: %v", err)
 	}
 }
@@ -117,11 +120,11 @@ func TestDeleteDiskConflicts(t *testing.T) {
 	}
 	attached := mustCreateDisk(t, e, e.disk("attached", nil, 1))
 	execSQL(t, e.pool, "INSERT INTO vm_disks (vm_id, disk_id, mount_path, position) VALUES ($1, $2, '/data', 0)", vm.ID, attached.ID)
-	got, err := e.s.Disk(ctx, e.org.ID, attached.ID)
+	got, err := e.s.Disk(ctx, e.acc, attached.ID)
 	if err != nil || got.Attachment == nil || got.Attachment.VMID != vm.ID || got.Attachment.VMName != "v" || got.Attachment.MountPath != "/data" {
 		t.Fatalf("attachment %+v %v", got, err)
 	}
-	if err := e.s.DeleteDisk(ctx, e.org.ID, attached.ID); !errors.Is(err, store.ErrConflict) {
+	if err := e.s.DeleteDisk(ctx, e.acc, attached.ID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("attached: %v", err)
 	}
 
@@ -132,13 +135,13 @@ func TestDeleteDiskConflicts(t *testing.T) {
 	if cp.SizeGB != 3 || cp.CopyFrom == nil || *cp.CopyFrom != src.ID {
 		t.Fatalf("copy %+v", cp)
 	}
-	if err := e.s.DeleteDisk(ctx, e.org.ID, src.ID); !errors.Is(err, store.ErrConflict) {
+	if err := e.s.DeleteDisk(ctx, e.acc, src.ID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("copy source: %v", err)
 	}
-	if err := e.s.DeleteDisk(ctx, e.org.ID, cp.ID); err != nil {
+	if err := e.s.DeleteDisk(ctx, e.acc, cp.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.DeleteDisk(ctx, e.org.ID, src.ID); err != nil {
+	if err := e.s.DeleteDisk(ctx, e.acc, src.ID); err != nil {
 		t.Fatalf("source after copy deleted: %v", err)
 	}
 	gone := e.disk("gone", nil, 0)
@@ -157,36 +160,36 @@ func TestGrowDiskRestart(t *testing.T) {
 	}
 	d := mustCreateDisk(t, e, e.disk("data", nil, 5))
 	execSQL(t, e.pool, "INSERT INTO vm_disks (vm_id, disk_id, mount_path, position) VALUES ($1, $2, '/data', 0)", vm.ID, d.ID)
-	if _, err := e.s.GrowDisk(ctx, e.org.ID, d.ID, 6, false); !errors.Is(err, store.ErrRestartRequired) {
+	if _, err := e.s.GrowDisk(ctx, e.acc, d.ID, 6, false); !errors.Is(err, store.ErrRestartRequired) {
 		t.Fatalf("running: %v", err)
 	}
 	for _, p := range []string{"paused", "hibernated"} {
 		execSQL(t, e.pool, "UPDATE vms SET power = $2 WHERE id = $1", vm.ID, p)
-		if _, err := e.s.GrowDisk(ctx, e.org.ID, d.ID, 6, false); !errors.Is(err, store.ErrRestartRequired) {
+		if _, err := e.s.GrowDisk(ctx, e.acc, d.ID, 6, false); !errors.Is(err, store.ErrRestartRequired) {
 			t.Fatalf("%s: %v", p, err)
 		}
 	}
 	execSQL(t, e.pool, "UPDATE vms SET power = 'running' WHERE id = $1", vm.ID)
-	if got, _ := e.s.Disk(ctx, e.org.ID, d.ID); got.SizeGB != 5 {
+	if got, _ := e.s.Disk(ctx, e.acc, d.ID); got.SizeGB != 5 {
 		t.Fatalf("size changed: %d", got.SizeGB)
 	}
-	if got, err := e.s.GrowDisk(ctx, e.org.ID, d.ID, 6, true); err != nil || got.SizeGB != 6 {
+	if got, err := e.s.GrowDisk(ctx, e.acc, d.ID, 6, true); err != nil || got.SizeGB != 6 {
 		t.Fatalf("grow %+v %v", got, err)
 	}
-	if _, err := e.s.GrowDisk(ctx, e.org.ID, d.ID, 6, true); !errors.Is(err, store.ErrInvalidSize) {
+	if _, err := e.s.GrowDisk(ctx, e.acc, d.ID, 6, true); !errors.Is(err, store.ErrInvalidSize) {
 		t.Fatalf("equal: %v", err)
 	}
 	execSQL(t, e.pool, "UPDATE vms SET power = 'stopped' WHERE id = $1", vm.ID)
-	if got, err := e.s.GrowDisk(ctx, e.org.ID, d.ID, 7, false); err != nil || got.SizeGB != 7 {
+	if got, err := e.s.GrowDisk(ctx, e.acc, d.ID, 7, false); err != nil || got.SizeGB != 7 {
 		t.Fatalf("stopped vm: %+v %v", got, err)
 	}
 	free := mustCreateDisk(t, e, e.disk("free", nil, 1))
-	if got, err := e.s.GrowDisk(ctx, e.org.ID, free.ID, 2, false); err != nil || got.SizeGB != 2 {
+	if got, err := e.s.GrowDisk(ctx, e.acc, free.ID, 2, false); err != nil || got.SizeGB != 2 {
 		t.Fatalf("unattached: %+v %v", got, err)
 	}
 	execSQL(t, e.pool, `INSERT INTO disk_exports (disk_id, node_id, port, key_id, nonce, sealed, releasing)
 		VALUES ($1, $2, 10810, 'k', '\x00', '\x00', true)`, free.ID, e.node.ID)
-	if _, err := e.s.GrowDisk(ctx, e.org.ID, free.ID, 3, true); !errors.Is(err, store.ErrConflict) {
+	if _, err := e.s.GrowDisk(ctx, e.acc, free.ID, 3, true); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("releasing: %v", err)
 	}
 }
@@ -199,40 +202,14 @@ func TestDiskLimitsIgnoreOtherDimensions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := e.s.SetLimits(ctx, e.org.ID, "user:"+e.user.String(), store.Limits{VMCount: ip(1), DiskGB: ip(5)}); err != nil {
+	if err := e.s.SetLimits(ctx, e.org.ID, "account:"+e.acc.String(), store.Limits{VMCount: ip(1), DiskGB: ip(5)}); err != nil {
 		t.Fatal(err)
 	}
 	d := mustCreateDisk(t, e, e.disk("data", nil, 2))
-	if _, err := e.s.GrowDisk(ctx, e.org.ID, d.ID, 3, true); err != nil {
+	if _, err := e.s.GrowDisk(ctx, e.acc, d.ID, 3, true); err != nil {
 		t.Fatalf("grow under vm count overrun: %v", err)
 	}
 	if _, err := e.s.CreateDisk(ctx, e.disk("big", nil, 1)); !errors.Is(err, store.ErrLimitExceeded) {
 		t.Fatalf("disk over: %v", err)
-	}
-}
-
-func TestOwnerOfDisksBlocksRemoval(t *testing.T) {
-	ctx := context.Background()
-	e := newVMEnv(t)
-	b := login(t, e.s, "b")
-	execSQL(t, e.pool, `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')`, e.org.ID, b.User.ID)
-	bd := mustCreateDisk(t, e, store.Disk{OrgID: e.org.ID, UserID: &b.User.ID, Name: "b", SizeGB: 1, CreatedBy: e.user})
-	td := mustCreateDisk(t, e, e.disk("t", &e.team.ID, 1))
-	if err := e.s.RemoveMember(ctx, e.org.ID, b.User.ID); !errors.Is(err, store.ErrOwnsResources) {
-		t.Fatalf("member: %v", err)
-	}
-	if err := e.s.DeleteTeam(ctx, e.org.ID, e.team.ID); !errors.Is(err, store.ErrOwnsResources) {
-		t.Fatalf("team: %v", err)
-	}
-	for _, id := range []uuid.UUID{bd.ID, td.ID} {
-		if err := e.s.DeleteDisk(ctx, e.org.ID, id); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := e.s.RemoveMember(ctx, e.org.ID, b.User.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.DeleteTeam(ctx, e.org.ID, e.team.ID); err != nil {
-		t.Fatal(err)
 	}
 }

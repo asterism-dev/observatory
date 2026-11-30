@@ -70,7 +70,7 @@ func TestRegistryPushRoundTrip(t *testing.T) {
 	}
 	upstream, _ := url.Parse(regURL)
 	mux := http.NewServeMux()
-	RegistryEndpoints(mux, e.store, e.z, Registry{Upstream: upstream, PublicURL: &url.URL{Scheme: "http", Host: testHubAddr}, Issuer: iss,
+	RegistryEndpoints(mux, e.store, e.api.iam, Registry{Upstream: upstream, PublicURL: &url.URL{Scheme: "http", Host: testHubAddr}, Issuer: iss,
 		Manifests: registry.Client{URL: regURL, Issuer: iss}, EventsSecret: os.Getenv("OBSERVATORY_REGISTRY_EVENTS_SECRET")})
 	ln, err := net.Listen("tcp", ":55090")
 	if err != nil {
@@ -121,7 +121,7 @@ func TestRegistryPushRoundTrip(t *testing.T) {
 	armLayers, _ := armChild.Layers()
 	amdSize, _ := layers[0].Size()
 	armSize, _ := armLayers[0].Size()
-	if used, _ := e.store.OrgImageUsage(ctx, org); used != amdSize+armSize {
+	if used, _ := e.orgImageUsage(org); used != amdSize+armSize {
 		t.Fatalf("usage %d, want both children %d", used, amdSize+armSize)
 	}
 

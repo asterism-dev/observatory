@@ -142,20 +142,10 @@ func (c *Client) GroupLogQuery(org uuid.UUID, g GroupRef, stream string) LogQuer
 	return q
 }
 
-// ExplorerQuery runs user LogsQL confined to the org and, when groups is non-empty, to those groups.
-func (c *Client) ExplorerQuery(ctx context.Context, org uuid.UUID, groups []GroupRef, q string, from, to time.Time, limit int) (QueryResult, error) {
-	if DeniedLogsQL(url.Values{"query": {q}}) {
-		return QueryResult{}, &RejectedError{Status: 400, Msg: "query uses a LogsQL construct that is not allowed"}
-	}
-	if limit <= 0 || limit > MaxExplorerRows {
-		limit = MaxExplorerRows
-	}
-	scope := orgFilter(org)
+// GroupsFilter confines LogsQL to org and groups; no groups matches nothing.
+func GroupsFilter(org uuid.UUID, groups []GroupRef) string {
 	ids := map[GroupKind][]string{}
 	for _, g := range groups {
-		if _, ok := groupKinds[g.Kind]; !ok {
-			return QueryResult{}, fmt.Errorf("telemetry: unknown log group kind %q", g.Kind)
-		}
 		ids[g.Kind] = append(ids[g.Kind], strconv.Quote(g.ID.String()))
 	}
 	var or []string
@@ -170,9 +160,26 @@ func (c *Client) ExplorerQuery(ctx context.Context, org uuid.UUID, groups []Grou
 		}
 		or = append(or, clause)
 	}
-	if len(or) > 0 {
-		scope += " (" + strings.Join(or, " or ") + ")"
+	if len(or) == 0 {
+		or = []string{`observatory.vm:="-"`}
 	}
+	return orgFilter(org) + " (" + strings.Join(or, " or ") + ")"
+}
+
+// ExplorerQuery runs user LogsQL confined to the org and groups.
+func (c *Client) ExplorerQuery(ctx context.Context, org uuid.UUID, groups []GroupRef, q string, from, to time.Time, limit int) (QueryResult, error) {
+	if DeniedLogsQL(url.Values{"query": {q}}) {
+		return QueryResult{}, &RejectedError{Status: 400, Msg: "query uses a LogsQL construct that is not allowed"}
+	}
+	if limit <= 0 || limit > MaxExplorerRows {
+		limit = MaxExplorerRows
+	}
+	for _, g := range groups {
+		if _, ok := groupKinds[g.Kind]; !ok {
+			return QueryResult{}, fmt.Errorf("telemetry: unknown log group kind %q", g.Kind)
+		}
+	}
+	scope := GroupsFilter(org, groups)
 	res, err := c.logsQuery(ctx, url.Values{
 		"query":         {q},
 		"extra_filters": {scope},

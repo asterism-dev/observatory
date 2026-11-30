@@ -29,14 +29,14 @@ func TestStorageEndpointsAuth(t *testing.T) {
 	if _, _, err := e.store.EnrollNode(ctx, tok); err != nil {
 		t.Fatal(err)
 	}
-	vm, err := e.store.CreateVM(ctx, store.VM{OrgID: org.ID, NodeID: node.ID, UserID: &u.ID, Name: "v", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: u.ID})
+	vm, err := e.store.CreateVM(ctx, store.VM{OrgID: org.ID, NodeID: node.ID, Name: "v", CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: u.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.store.SetVMPower(ctx, org.ID, vm.ID, proto.PowerStopped, proto.StopHard); err != nil {
 		t.Fatal(err)
 	}
-	d, err := e.store.CreateDisk(ctx, store.Disk{OrgID: org.ID, UserID: &u.ID, Name: "data", SizeGB: 1, CreatedBy: u.ID})
+	d, err := e.store.CreateDisk(ctx, store.Disk{OrgID: org.ID, AccountID: e.orgAccount(org.ID), Name: "data", SizeGB: 1, CreatedBy: u.ID})
 	if err != nil {
 		t.Fatal(err)
 	}

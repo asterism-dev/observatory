@@ -10,7 +10,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
 )
@@ -25,7 +24,7 @@ type autoEnv struct {
 
 func (e *buildEnv) withAuto() *autoEnv {
 	a := &autoEnv{buildEnv: e, now: time.Now(), bases: map[string]string{}}
-	a.auto = NewAutoRebuilds(e.store, e.z, e.sched, "https://hub.test", "http://hub.internal:8090")
+	a.auto = NewAutoRebuilds(e.store, e.api.iam, e.sched, "https://hub.test", "http://hub.internal:8090")
 	a.auto.Now = func() time.Time { return a.now }
 	a.auto.resolve = func(_ context.Context, ref name.Reference) (string, error) {
 		a.looks++
@@ -46,7 +45,7 @@ func (a *autoEnv) autoTick() {
 
 func (a *autoEnv) setAuto(tok string, org, img uuid.UUID, body string) {
 	a.t.Helper()
-	if rec := a.send("PATCH", imagePath(org, img), tok, body); rec.Code != 200 {
+	if rec := a.send("PATCH", a.imagePath(img), tok, body); rec.Code != 200 {
 		a.t.Fatalf("auto settings: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -110,22 +109,21 @@ func TestAutoSettings(t *testing.T) {
 	e.addMember(org, bob, store.RoleAdmin)
 	img := e.recipeImage(aliceTok, org, "basis", "")
 	bare := e.createImage(aliceTok, org, `{"name":"bare","scope":"org"}`)
-	noBuild := e.createRole(aliceTok, org, `{"name":"no builds","rules":[{"effect":"deny","object":"org/images","action":"image:build"}]}`)
-	e.bind(aliceTok, org, authz.UserSubject(bob.ID), noBuild)
+	e.denyIn(e.orgAccount(org), bob.ID, "images:image:build")
 
-	if rec := e.send("PATCH", imagePath(org, img), aliceTok, `{"autoSchedule":"hourly"}`); rec.Code != 400 {
+	if rec := e.send("PATCH", e.imagePath(img), aliceTok, `{"autoSchedule":"hourly"}`); rec.Code != 400 {
 		t.Fatalf("invalid schedule: %d", rec.Code)
 	}
-	if rec := e.send("PATCH", imagePath(org, bare), aliceTok, `{"autoOnBaseChange":true}`); rec.Code != 422 {
+	if rec := e.send("PATCH", e.imagePath(bare), aliceTok, `{"autoOnBaseChange":true}`); rec.Code != 422 {
 		t.Fatalf("no recipe: %d", rec.Code)
 	}
-	if rec := e.send("PATCH", imagePath(org, img), bobTok, `{"autoSchedule":"daily"}`); rec.Code != 403 {
+	if rec := e.send("PATCH", e.imagePath(img), bobTok, `{"autoSchedule":"daily"}`); rec.Code != 403 {
 		t.Fatalf("without image:build: %d", rec.Code)
 	}
-	if rec := e.send("PATCH", imagePath(org, img), bobTok, `{"description":"still editable"}`); rec.Code != 200 {
+	if rec := e.send("PATCH", e.imagePath(img), bobTok, `{"description":"still editable"}`); rec.Code != 200 {
 		t.Fatalf("plain edit: %d", rec.Code)
 	}
-	rec := e.send("PATCH", imagePath(org, img), aliceTok, `{"autoSchedule":"weekly","autoOnBaseChange":true}`)
+	rec := e.send("PATCH", e.imagePath(img), aliceTok, `{"autoSchedule":"weekly","autoOnBaseChange":true}`)
 	var got imageJSON
 	decode(t, rec, &got)
 	if rec.Code != 200 || got.AutoSchedule != "weekly" || !got.AutoOnBaseChange || got.AutoError != "" || got.AutoLastAt != nil {
@@ -174,7 +172,7 @@ func TestAutoScheduleDue(t *testing.T) {
 	if i := e.image(img); i.AutoLastAt == nil || i.AutoError != "" {
 		t.Fatalf("auto result: %+v", i)
 	}
-	rec := e.do("GET", buildsPath(org, img), aliceTok)
+	rec := e.do("GET", e.buildsPath(org, img), aliceTok)
 	if !strings.Contains(rec.Body.String(), `"automatic":true`) {
 		t.Fatalf("build json: %s", rec.Body.String())
 	}
@@ -246,7 +244,7 @@ func TestAutoBaseChange(t *testing.T) {
 	if i := e.image(img); i.AutoError != "" || e.latest(img) != digestN(3) {
 		t.Fatalf("success did not clear: %q latest %s", i.AutoError, e.latest(img))
 	}
-	rec := e.do("GET", imagePath(org, img), aliceTok)
+	rec := e.do("GET", e.imagePath(img), aliceTok)
 	var got imageJSON
 	decode(t, rec, &got)
 	if got.AutoError != "" || got.AutoLastAt == nil || !got.AutoOnBaseChange {
@@ -316,14 +314,13 @@ func TestAutoRunsWithStarterRights(t *testing.T) {
 	e.addMember(org, bob, store.RoleAdmin)
 	e.node(org)
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret","scope":"org"}`)
-	img := e.recipeImage(aliceTok, org, "basis", `[{"kind":"secret","scope":"org","name":"ORG_TOKEN"}]`)
+	img := e.recipeImage(aliceTok, org, "basis", `[{"kind":"secret","name":"ORG_TOKEN"}]`)
 	e.setAuto(bobTok, org, img, `{"autoSchedule":"weekly"}`)
-	deny := e.createRole(aliceTok, org, `{"name":"no secrets","rules":[{"effect":"deny","object":"org/env","action":"env:use"}]}`)
-	e.bind(aliceTok, org, authz.UserSubject(bob.ID), deny)
+	e.denyIn(e.orgAccount(org), bob.ID, "secrets:env:use")
 
 	e.autoTick()
 	bs := e.builds(img)
-	if len(bs) != 1 || bs[0].State != store.BuildFailed || bs[0].StartedBy != bob.ID || !strings.Contains(bs[0].Error, "run as bob: no right to use secret org/ORG_TOKEN") {
+	if len(bs) != 1 || bs[0].State != store.BuildFailed || bs[0].StartedBy != bob.ID || !strings.Contains(bs[0].Error, "run as bob: no right to use secret ORG_TOKEN") {
 		t.Fatalf("builds: %+v", bs)
 	}
 	if i := e.image(img); i.AutoError != bs[0].Error || i.AutoSchedule != "weekly" {
@@ -361,18 +358,18 @@ func TestAutoEditorCannotBorrowRefs(t *testing.T) {
 	e.addMember(org, bob, store.RoleAdmin)
 	e.node(org)
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret","scope":"org"}`)
-	refs := `[{"kind":"secret","scope":"org","name":"ORG_TOKEN"}]`
+	refs := `[{"kind":"secret","name":"ORG_TOKEN"}]`
 	img := e.recipeImage(aliceTok, org, "basis", refs)
 	e.setAuto(aliceTok, org, img, `{"autoSchedule":"weekly"}`)
-	editOnly := e.createRole(aliceTok, org, `{"name":"edit only","rules":[{"effect":"deny","object":"org/images","action":"image:build"},{"effect":"deny","object":"org/env","action":"env:use"}]}`)
-	e.bind(aliceTok, org, authz.UserSubject(bob.ID), editOnly)
+	e.denyIn(e.orgAccount(org), bob.ID, "images:image:build")
+	e.denyIn(e.orgAccount(org), bob.ID, "secrets:env:use")
 	// "RlJPTSBhbHBpbmU=" is "FROM alpine"; the references stay as alice added them.
-	if rec := e.send("POST", imagePath(org, img)+"/recipe/edits", bobTok, `{"base":1,"put":[{"path":"Dockerfile","content":"RlJPTSBhbHBpbmU="}]}`); rec.Code != 200 {
+	if rec := e.send("POST", e.imagePath(img)+"/recipe/edits", bobTok, `{"base":1,"put":[{"path":"Dockerfile","content":"RlJPTSBhbHBpbmU="}]}`); rec.Code != 200 {
 		t.Fatalf("edit: %d %s", rec.Code, rec.Body.String())
 	}
 
 	var shown imageJSON
-	decode(t, e.do("GET", imagePath(org, img), aliceTok), &shown)
+	decode(t, e.do("GET", e.imagePath(img), aliceTok), &shown)
 	if !shown.AutoNeedsApproval || shown.AutoRevision != nil || *shown.RecipeRevision != 2 {
 		t.Fatalf("approval not asked for: %+v", shown)
 	}
@@ -397,14 +394,14 @@ func TestAutoEditorCannotBorrowRefs(t *testing.T) {
 	}
 
 	// Only the revision the client showed can be approved.
-	rec := e.send("PATCH", imagePath(org, img), aliceTok, `{"approveRevision":1}`)
+	rec := e.send("PATCH", e.imagePath(img), aliceTok, `{"approveRevision":1}`)
 	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "recipe_changed") {
 		t.Fatalf("stale approval: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.send("PATCH", imagePath(org, img), bobTok, `{"approveRevision":2}`); rec.Code != 403 {
+	if rec := e.send("PATCH", e.imagePath(img), bobTok, `{"approveRevision":2}`); rec.Code != 403 {
 		t.Fatalf("approval without image:build: %d", rec.Code)
 	}
-	rec = e.send("PATCH", imagePath(org, img), aliceTok, `{"approveRevision":2}`)
+	rec = e.send("PATCH", e.imagePath(img), aliceTok, `{"approveRevision":2}`)
 	decode(t, rec, &shown)
 	if rec.Code != 200 || shown.AutoNeedsApproval || shown.AutoRevision == nil || *shown.AutoRevision != 2 || shown.AutoError != "" {
 		t.Fatalf("approve: %d %+v", rec.Code, shown)
@@ -476,7 +473,7 @@ func TestSetSourceAnswersWithSavedApproval(t *testing.T) {
 	e.setAuto(aliceTok, org, img, `{"autoSchedule":"weekly","approveRevision":1}`)
 
 	var shown imageJSON
-	rec := e.send("PUT", imagePath(org, img)+"/source", bobTok, sourceBody)
+	rec := e.send("PUT", e.imagePath(img)+"/source", bobTok, sourceBody)
 	decode(t, rec, &shown)
 	if rec.Code != 200 || !shown.AutoNeedsApproval || shown.AutoRevision != nil {
 		t.Fatalf("stale answer: %d %s", rec.Code, rec.Body.String())
@@ -493,11 +490,11 @@ func TestAutoApprovalIsPersonal(t *testing.T) {
 	e.addMember(org, carol, store.RoleAdmin)
 	e.node(org)
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret","scope":"org"}`)
-	img := e.recipeImage(aliceTok, org, "basis", `[{"kind":"secret","scope":"org","name":"ORG_TOKEN"}]`)
+	img := e.recipeImage(aliceTok, org, "basis", `[{"kind":"secret","name":"ORG_TOKEN"}]`)
 	e.setAuto(aliceTok, org, img, `{"autoSchedule":"weekly","approveRevision":1}`)
-	editOnly := e.createRole(aliceTok, org, `{"name":"edit only","rules":[{"effect":"deny","object":"org/images","action":"image:build"},{"effect":"deny","object":"org/env","action":"env:use"}]}`)
-	e.bind(aliceTok, org, authz.UserSubject(bob.ID), editOnly)
-	if rec := e.send("POST", imagePath(org, img)+"/recipe/edits", bobTok, `{"base":1,"put":[{"path":"Dockerfile","content":"RlJPTSBhbHBpbmU="}]}`); rec.Code != 200 {
+	e.denyIn(e.orgAccount(org), bob.ID, "images:image:build")
+	e.denyIn(e.orgAccount(org), bob.ID, "secrets:env:use")
+	if rec := e.send("POST", e.imagePath(img)+"/recipe/edits", bobTok, `{"base":1,"put":[{"path":"Dockerfile","content":"RlJPTSBhbHBpbmU="}]}`); rec.Code != 200 {
 		t.Fatalf("edit: %d %s", rec.Code, rec.Body.String())
 	}
 	e.setAuto(aliceTok, org, img, `{"approveRevision":2}`)
@@ -505,14 +502,14 @@ func TestAutoApprovalIsPersonal(t *testing.T) {
 	// Alice's own settings change keeps her approval.
 	e.setAuto(aliceTok, org, img, `{"autoOnBaseChange":true}`)
 	var shown imageJSON
-	decode(t, e.do("GET", imagePath(org, img), aliceTok), &shown)
+	decode(t, e.do("GET", e.imagePath(img), aliceTok), &shown)
 	if shown.AutoNeedsApproval || shown.AutoRevision == nil || *shown.AutoRevision != 2 {
 		t.Fatalf("own change dropped the approval: %+v", shown)
 	}
 
 	// Carol's settings change does not inherit it.
 	e.setAuto(carolTok, org, img, `{"autoSchedule":"daily"}`)
-	decode(t, e.do("GET", imagePath(org, img), carolTok), &shown)
+	decode(t, e.do("GET", e.imagePath(img), carolTok), &shown)
 	if !shown.AutoNeedsApproval || shown.AutoRevision != nil {
 		t.Fatalf("carol inherited alice's approval: %+v", shown)
 	}

@@ -8,25 +8,27 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
 const maxDiskGB = 4096
 
 type diskJSON struct {
-	ID             uuid.UUID       `json:"id"`
-	Name           string          `json:"name"`
-	Owner          ownerJSON       `json:"owner"`
-	SizeGB         int             `json:"sizeGB"`
-	AllocatedBytes int64           `json:"allocatedBytes"`
-	State          string          `json:"state"`
-	ExportError    string          `json:"exportError,omitempty"`
-	Attachment     *diskAttachJSON `json:"attachment,omitempty"`
-	CreatedAt      time.Time       `json:"createdAt"`
-	CanUpdate      bool            `json:"canUpdate"`
-	CanDelete      bool            `json:"canDelete"`
-	CanUse         bool            `json:"canUse"`
+	ID             uuid.UUID         `json:"id"`
+	Name           string            `json:"name"`
+	AccountID      uuid.UUID         `json:"accountId"`
+	Tags           map[string]string `json:"tags"`
+	SizeGB         int               `json:"sizeGB"`
+	AllocatedBytes int64             `json:"allocatedBytes"`
+	State          string            `json:"state"`
+	ExportError    string            `json:"exportError,omitempty"`
+	Attachment     *diskAttachJSON   `json:"attachment,omitempty"`
+	CreatedBy      uuid.UUID         `json:"createdBy"`
+	CreatedAt      time.Time         `json:"createdAt"`
+	CanUpdate      bool              `json:"canUpdate"`
+	CanDelete      bool              `json:"canDelete"`
+	CanUse         bool              `json:"canUse"`
 }
 
 type diskAttachJSON struct {
@@ -34,40 +36,17 @@ type diskAttachJSON struct {
 	MountPath string  `json:"mountPath"`
 }
 
-type ownerNames struct{ users, teams map[uuid.UUID]string }
-
-func (h *api) ownerNames(r *http.Request, org uuid.UUID) (ownerNames, error) {
-	n := ownerNames{users: map[uuid.UUID]string{}, teams: map[uuid.UUID]string{}}
-	members, err := h.store.Members(r.Context(), org)
-	if err != nil {
-		return n, err
-	}
-	for _, m := range members {
-		n.users[m.User.ID] = m.User.Name
-	}
-	teams, err := h.store.Teams(r.Context(), org)
-	if err != nil {
-		return n, err
-	}
-	for _, t := range teams {
-		n.teams[t.ID] = t.Name
-	}
-	return n, nil
+func diskID(d store.Disk) policy.ID {
+	return policy.NewID("compute", d.AccountID, "disk", d.ID.String())
 }
 
-func (h *api) diskJSON(r *http.Request, d store.Disk, names ownerNames) diskJSON {
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub, obj := h.z.Enforcer(), authz.UserSubject(p.User.ID), authz.DiskObject(d.ID)
+func (h *api) diskJSON(r *http.Request, d store.Disk) diskJSON {
+	id, ctx := diskID(d), resourceContext(d.Tags, d.CreatedBy)
 	info := h.disks.Info(d)
-	j := diskJSON{ID: d.ID, Name: d.Name, SizeGB: d.SizeGB, AllocatedBytes: info.AllocatedBytes, State: info.State,
-		ExportError: info.ExportError, CreatedAt: d.CreatedAt,
-		CanUpdate: e.Allowed(sub, d.OrgID, obj, "disk:update"), CanDelete: e.Allowed(sub, d.OrgID, obj, store.ActionDiskDelete),
-		CanUse: e.Allowed(sub, d.OrgID, obj, "disk:use")}
-	if d.UserID != nil {
-		j.Owner = ownerJSON{"user", *d.UserID, names.users[*d.UserID]}
-	} else if d.TeamID != nil {
-		j.Owner = ownerJSON{"team", *d.TeamID, names.teams[*d.TeamID]}
-	}
+	j := diskJSON{ID: d.ID, Name: d.Name, AccountID: d.AccountID, Tags: d.Tags, SizeGB: d.SizeGB, AllocatedBytes: info.AllocatedBytes, State: info.State,
+		ExportError: info.ExportError, CreatedBy: d.CreatedBy, CreatedAt: d.CreatedAt,
+		CanUpdate: h.can(r, d.AccountID, "compute:disk:update", id, ctx), CanDelete: h.can(r, d.AccountID, "compute:disk:delete", id, ctx),
+		CanUse: h.can(r, d.AccountID, "compute:disk:use", id, ctx)}
 	if d.Attachment != nil {
 		j.Attachment = &diskAttachJSON{refJSON{d.Attachment.VMID, d.Attachment.VMName}, d.Attachment.MountPath}
 	}
@@ -75,12 +54,7 @@ func (h *api) diskJSON(r *http.Request, d store.Disk, names ownerNames) diskJSON
 }
 
 func (h *api) writeDisk(w http.ResponseWriter, r *http.Request, status int, d store.Disk, warning string) {
-	names, err := h.ownerNames(r, d.OrgID)
-	if err != nil {
-		serverError(w, "disk owners", err)
-		return
-	}
-	j := h.diskJSON(r, d, names)
+	j := h.diskJSON(r, d)
 	if warning == "" {
 		writeJSON(w, status, j)
 		return
@@ -92,7 +66,7 @@ func (h *api) writeDisk(w http.ResponseWriter, r *http.Request, status int, d st
 }
 
 func diskAudit(r *http.Request, action string, d store.Disk) store.AuditEntry {
-	e := auditEntry(r, &d.OrgID, action, authz.DiskObject(d.ID), store.ResultAllowed)
+	e := auditEntry(r, &d.OrgID, action, diskID(d).String(), store.ResultAllowed)
 	e.Details = map[string]any{"name": d.Name, "sizeGB": d.SizeGB}
 	return e
 }
@@ -113,30 +87,9 @@ func validDiskSize(w http.ResponseWriter, sizeGB int) bool {
 	return true
 }
 
-type diskOwnerBody struct {
-	Kind   string
-	TeamID *uuid.UUID
-}
-
-// diskOwner authorizes disk:create for the owner scope and fills the disk's owner.
-func (h *api) diskOwner(w http.ResponseWriter, r *http.Request, org uuid.UUID, o diskOwnerBody, d *store.Disk) bool {
-	p, _ := auth.PrincipalFrom(r.Context())
-	var obj string
-	switch {
-	case o.Kind == "user":
-		d.UserID, obj = &p.User.ID, authz.ObjDisks
-	case o.Kind == "team" && o.TeamID != nil:
-		d.TeamID, obj = o.TeamID, authz.TeamDisksObject(*o.TeamID)
-	default:
-		writeError(w, http.StatusBadRequest, "invalid owner")
-		return false
-	}
-	return h.authorize(w, r, org, obj, store.ActionDiskCreate)
-}
-
-// diskFromPath loads {id} within the caller's org and authorizes act on it.
-func (h *api) diskFromPath(w http.ResponseWriter, r *http.Request, act string) (store.Disk, bool) {
-	m, ok := h.orgFromPath(w, r)
+// diskFromPath loads {id} within {account} and authorizes action on it; a disk of another account is not found.
+func (h *api) diskFromPath(w http.ResponseWriter, r *http.Request, action string) (store.Disk, bool) {
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return store.Disk{}, false
 	}
@@ -144,7 +97,7 @@ func (h *api) diskFromPath(w http.ResponseWriter, r *http.Request, act string) (
 	if !ok {
 		return store.Disk{}, false
 	}
-	d, err := h.store.Disk(r.Context(), m.Org.ID, id)
+	d, err := h.store.Disk(r.Context(), acc.ID, id)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
 		return store.Disk{}, false
@@ -153,37 +106,30 @@ func (h *api) diskFromPath(w http.ResponseWriter, r *http.Request, act string) (
 		serverError(w, "disk", err)
 		return store.Disk{}, false
 	}
-	return d, h.authorize(w, r, d.OrgID, authz.DiskObject(d.ID), act)
+	return d, h.authorize(w, r, acc.ID, action, diskID(d), resourceContext(d.Tags, d.CreatedBy))
 }
 
 func (h *api) listDisks(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
-	ds, err := h.store.Disks(r.Context(), m.Org.ID)
+	ds, err := h.store.Disks(r.Context(), acc.ID)
 	if err != nil {
 		serverError(w, "disks", err)
 		return
 	}
-	names, err := h.ownerNames(r, m.Org.ID)
-	if err != nil {
-		serverError(w, "disk owners", err)
-		return
-	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
 	out := []diskJSON{}
 	for _, d := range ds {
-		if e.Allowed(sub, m.Org.ID, authz.DiskObject(d.ID), "disk:read") {
-			out = append(out, h.diskJSON(r, d, names))
+		if h.can(r, acc.ID, "compute:disk:read", diskID(d), resourceContext(d.Tags, d.CreatedBy)) {
+			out = append(out, h.diskJSON(r, d))
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"disks": out, "storageOnline": h.disks.Online()})
 }
 
 func (h *api) getDisk(w http.ResponseWriter, r *http.Request) {
-	d, ok := h.diskFromPath(w, r, "disk:read")
+	d, ok := h.diskFromPath(w, r, "compute:disk:read")
 	if !ok {
 		return
 	}
@@ -191,43 +137,96 @@ func (h *api) getDisk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) createDisk(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
 	var body struct {
 		Name   string
-		Owner  diskOwnerBody
 		SizeGB int
+		Tags   map[string]string
 	}
 	if !readJSON(w, r, &body) || !validDisk(w, body.Name, body.SizeGB) {
 		return
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	d := store.Disk{OrgID: m.Org.ID, Name: body.Name, SizeGB: body.SizeGB, CreatedBy: p.User.ID}
-	if !h.diskOwner(w, r, m.Org.ID, body.Owner, &d) {
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !h.authorize(w, r, acc.ID, "compute:disk:create", policy.NewID("compute", acc.ID, "disk", "-"), requestTagContext(nil, body.Tags)) {
+		return
+	}
+	p, _ := auth.PrincipalFrom(r.Context())
+	d := store.Disk{OrgID: acc.OrgID, AccountID: acc.ID, Tags: body.Tags, Name: body.Name, SizeGB: body.SizeGB, CreatedBy: p.User.ID}
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
 		if d, err = tx.CreateDisk(r.Context(), d); err != nil {
 			return err
 		}
-		return tx.Audit(r.Context(), diskAudit(r, store.ActionDiskCreate, d))
+		e := diskAudit(r, store.ActionDiskCreate, d)
+		if len(d.Tags) > 0 {
+			e.Details["tags"] = d.Tags
+		}
+		return tx.Audit(r.Context(), e)
 	}) {
 		return
 	}
 	h.writeDisk(w, r, http.StatusCreated, d, "")
 }
 
+func (h *api) setDiskTags(w http.ResponseWriter, r *http.Request) {
+	acc, ok := h.accountFromPath(w, r)
+	if !ok {
+		return
+	}
+	var body struct{ Tags map[string]string }
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	d, err := h.store.Disk(r.Context(), acc.ID, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	} else if err != nil {
+		serverError(w, "disk", err)
+		return
+	}
+	if !h.authorize(w, r, acc.ID, "compute:disk:tag", diskID(d), requestTagContext(resourceContext(d.Tags, d.CreatedBy), body.Tags)) {
+		return
+	}
+	if body.Tags == nil {
+		body.Tags = map[string]string{}
+	}
+	if !h.commit(w, r, func(tx *store.Store) error {
+		var err error
+		if d, err = tx.SetDiskTags(r.Context(), acc.ID, d.ID, body.Tags); err != nil {
+			return err
+		}
+		e := diskAudit(r, "disk:tag", d)
+		e.Details["tags"] = body.Tags
+		return tx.Audit(r.Context(), e)
+	}) {
+		return
+	}
+	h.writeDisk(w, r, http.StatusOK, d, "")
+}
+
 func (h *api) copyDisk(w http.ResponseWriter, r *http.Request) {
-	src, ok := h.diskFromPath(w, r, "disk:use")
+	src, ok := h.diskFromPath(w, r, "compute:disk:use")
 	if !ok {
 		return
 	}
 	var body struct {
-		Name  string
-		Owner diskOwnerBody
+		Name string
+		Tags map[string]string
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -236,11 +235,15 @@ func (h *api) copyDisk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid name")
 		return
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	d := store.Disk{OrgID: src.OrgID, Name: body.Name, CopyFrom: &src.ID, CreatedBy: p.User.ID}
-	if !h.diskOwner(w, r, src.OrgID, body.Owner, &d) {
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !h.authorize(w, r, src.AccountID, "compute:disk:create", policy.NewID("compute", src.AccountID, "disk", "-"), requestTagContext(nil, body.Tags)) {
+		return
+	}
+	p, _ := auth.PrincipalFrom(r.Context())
+	d := store.Disk{OrgID: src.OrgID, AccountID: src.AccountID, Tags: body.Tags, Name: body.Name, CopyFrom: &src.ID, CreatedBy: p.User.ID}
 	if h.disks.Info(src).State == "missing" {
 		writeError(w, http.StatusConflict, "source disk is missing from storage")
 		return
@@ -264,7 +267,7 @@ func (h *api) copyDisk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) growDisk(w http.ResponseWriter, r *http.Request) {
-	d, ok := h.diskFromPath(w, r, "disk:update")
+	d, ok := h.diskFromPath(w, r, "compute:disk:update")
 	if !ok {
 		return
 	}
@@ -277,7 +280,7 @@ func (h *api) growDisk(w http.ResponseWriter, r *http.Request) {
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
-		if d, err = tx.GrowDisk(r.Context(), d.OrgID, d.ID, body.SizeGB, body.RestartAllowed); err != nil {
+		if d, err = tx.GrowDisk(r.Context(), d.AccountID, d.ID, body.SizeGB, body.RestartAllowed); err != nil {
 			return err
 		}
 		return tx.Audit(r.Context(), diskAudit(r, store.ActionDiskGrow, d))
@@ -289,12 +292,12 @@ func (h *api) growDisk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) releaseDisk(w http.ResponseWriter, r *http.Request) {
-	d, ok := h.diskFromPath(w, r, "disk:update")
+	d, ok := h.diskFromPath(w, r, "compute:disk:update")
 	if !ok {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
-		if err := tx.ForceRelease(r.Context(), d.OrgID, d.ID); err != nil {
+		if err := tx.ForceRelease(r.Context(), d.AccountID, d.ID); err != nil {
 			return err
 		}
 		return tx.Audit(r.Context(), diskAudit(r, store.ActionDiskRelease, d))
@@ -306,12 +309,12 @@ func (h *api) releaseDisk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) deleteDisk(w http.ResponseWriter, r *http.Request) {
-	d, ok := h.diskFromPath(w, r, store.ActionDiskDelete)
+	d, ok := h.diskFromPath(w, r, "compute:disk:delete")
 	if !ok {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
-		if err := tx.DeleteDisk(r.Context(), d.OrgID, d.ID); err != nil {
+		if err := tx.DeleteDisk(r.Context(), d.AccountID, d.ID); err != nil {
 			return err
 		}
 		return tx.Audit(r.Context(), diskAudit(r, store.ActionDiskDelete, d))

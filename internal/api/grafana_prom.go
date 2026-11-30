@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/store"
+	"github.com/asterism-dev/observatory/internal/telemetry"
 )
 
 const (
@@ -25,31 +26,37 @@ const (
 
 var promPath = regexp.MustCompile(`^/grafana/prometheus/api/v1/(query|query_range|series|labels|label/[a-zA-Z_][a-zA-Z0-9_.]*/values|status/buildinfo|metadata)$`)
 
-// grafanaRequest authenticates a Grafana bearer token and applies its rate limit and request cap (ok: caller calls done); telemetry off reads as 404.
-func (h *api) grafanaRequest(w http.ResponseWriter, r *http.Request) (tok store.TelemetryToken, done func(), ok bool) {
+// grafanaRequest authenticates a Grafana bearer token, applies its rate limit and request cap (ok: caller calls done) and computes the VMs and nodes it may read; telemetry off reads as 404.
+func (h *api) grafanaRequest(w http.ResponseWriter, r *http.Request) (tok store.TelemetryToken, scope telemetry.Scope, done func(), ok bool) {
 	if h.telemetry == nil {
 		http.NotFound(w, r)
-		return tok, nil, false
+		return tok, scope, nil, false
 	}
 	_, tok, status := h.grafanaAuth(r)
 	switch {
 	case status == http.StatusUnauthorized:
 		writeError(w, status, "unauthorized")
-		return tok, nil, false
+		return tok, scope, nil, false
 	case status != http.StatusOK:
 		writeError(w, status, "internal error")
-		return tok, nil, false
+		return tok, scope, nil, false
 	case !h.grafanaLimit.allow(tok.ID, h.now()):
 		writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
-		return tok, nil, false
+		return tok, scope, nil, false
 	}
 	if done, ok = h.grafanaInflight.acquire(tok.ID); !ok {
 		writeError(w, http.StatusTooManyRequests, "too many concurrent requests")
-		return tok, nil, false
+		return tok, scope, nil, false
+	}
+	scope, err := h.metricsScope(r, tok.CreatedBy, tok.AccountID)
+	if err != nil {
+		done()
+		serverError(w, "grafana scope", err)
+		return tok, scope, nil, false
 	}
 	// The hub's server-wide write timeout is shorter than a slow store query may take.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(grafanaUpstreamTimeout + 5*time.Second))
-	return tok, done, true
+	return tok, scope, done, true
 }
 
 // grafanaParams merges the query string and, for POST, a url-encoded body of at most 1 MiB; it writes the error itself.
@@ -97,9 +104,9 @@ func stripParams(v url.Values, names ...string) {
 	}
 }
 
-// promProxy forwards an allowlisted Prometheus API read to VictoriaMetrics, confined to the token's org.
+// promProxy forwards an allowlisted Prometheus API read to VictoriaMetrics, confined to the token's scope.
 func (h *api) promProxy(w http.ResponseWriter, r *http.Request) {
-	tok, done, ok := h.grafanaRequest(w, r)
+	tok, scope, done, ok := h.grafanaRequest(w, r)
 	if !ok {
 		return
 	}
@@ -122,6 +129,7 @@ func (h *api) promProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	stripParams(params, "extra_label", "extra_filters", "extra_filters[]")
 	params.Set("extra_label", "observatory_org="+tok.OrgID.String())
+	params["extra_filters[]"] = scope.Filters()
 
 	ctx, cancel := context.WithTimeout(r.Context(), grafanaUpstreamTimeout)
 	defer cancel()

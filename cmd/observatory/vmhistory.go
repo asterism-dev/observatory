@@ -8,10 +8,7 @@ import (
 )
 
 type vmHistoryJSON struct {
-	Name  string `json:"name"`
-	Owner struct {
-		Kind, ID, Name string
-	} `json:"owner"`
+	Name      string    `json:"name"`
 	CPUs      int       `json:"cpus"`
 	MemoryMB  int       `json:"memoryMB"`
 	DiskGB    int       `json:"diskGB"`
@@ -23,7 +20,7 @@ type vmHistoryJSON struct {
 }
 
 func (c *cli) vmListDeleted() error {
-	path, err := c.orgPath("/vms/history")
+	path, err := c.accountPath("/vms/history")
 	if err != nil {
 		return err
 	}
@@ -45,14 +42,10 @@ func (c *cli) vmListDeleted() error {
 			by = userName(v.DeletedBy)
 		}
 		size := vmJSON{CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskGB: v.DiskGB}.size()
-		owner := "unknown"
-		if v.Owner.Name != "" {
-			owner = c.ownerLabel(v.Owner.Kind, v.Owner.ID, v.Owner.Name)
-		}
-		rows[i] = []string{v.Name, owner, size,
+		rows[i] = []string{v.Name, size,
 			when(v.CreatedAt), userName(v.CreatedBy), when(v.DeletedAt), by, lifetime(v.DeletedAt.Sub(v.CreatedAt))}
 	}
-	return c.emit(raw, []string{"name", "owner", "size", "created", "by", "deleted", "by", "lifetime"}, rows)
+	return c.emit(raw, []string{"name", "size", "created", "by", "deleted", "by", "lifetime"}, rows)
 }
 
 func userName(r *ref) string {

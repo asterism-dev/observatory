@@ -1,0 +1,5 @@
+   NAME      ORG       ID  ROLE
+*  default   ada       a1  admin
+   default   acme      a2  member
+   infra     acme      a3  admin
+   platform  platform  p1  admin

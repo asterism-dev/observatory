@@ -9,7 +9,7 @@ import { formatValue, type Series } from '@/composables/telemetry'
 import { Card } from '@/ui'
 
 // tick: bumped by the page to re-run the query for the same range.
-const props = defineProps<{ orgId: string; panel: Panel; from: Date; to: Date; syncKey: string; tick?: number }>()
+const props = defineProps<{ accountId: string; panel: Panel; from: Date; to: Date; syncKey: string; tick?: number }>()
 const emit = defineEmits<{ zoom: [from: number, to: number]; reset: [] }>()
 
 const { t } = useI18n()
@@ -26,7 +26,7 @@ const empty = computed(() => loaded.value && !error.value && (props.panel.type =
 async function load() {
   const n = ++seq
   const { query, type } = props.panel
-  const url = `/api/orgs/${props.orgId}/dashboards/query`
+  const url = `/api/accounts/${props.accountId}/dashboards/query`
   // A query superseded while waiting for a slot is dropped; the catch below ignores it.
   const post = <T,>(body: object) => panelQueue(() => (n === seq ? api<T>(url, { method: 'POST', body: JSON.stringify(body) }) : Promise.reject(new Error('stale'))))
   try {

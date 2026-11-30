@@ -22,17 +22,11 @@ type memberJSON struct {
 	JoinedAt time.Time `json:"joinedAt"`
 }
 
-type teamJSON struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	MemberCount int       `json:"memberCount"`
-	CreatedAt   time.Time `json:"createdAt"`
-}
-
 type ruleJSON struct {
-	Effect string `json:"effect"`
-	Object string `json:"object"`
-	Action string `json:"action"`
+	Effect     string            `json:"effect"`
+	Actions    []string          `json:"actions"`
+	Resources  []string          `json:"resources"`
+	Conditions []json.RawMessage `json:"conditions,omitempty"`
 }
 
 type roleJSON struct {
@@ -63,38 +57,35 @@ type limitsJSON struct {
 
 func orgCommands() []command {
 	return []command{
-		{"team list", "", "list teams", cmdTeamList},
-		{"team show", "<team>", "show a team and its members", cmdTeamShow},
-		{"team create", "<name>", "create a team", cmdTeamCreate},
-		{"team rename", "<team> <name>", "rename a team", cmdTeamRename},
-		{"team delete", "<team>", "delete a team", cmdTeamDelete},
-		{"team add", "<team> <member> [--admin]", "add a member to a team", cmdTeamAdd},
-		{"team remove", "<team> <member>", "remove a member from a team", cmdTeamRemove},
 		{"member list", "", "list org members", cmdMemberList},
 		{"member role", "<member> owner|admin|member", "change a member's org role", cmdMemberRole},
 		{"member remove", "<member>", "remove a member from the org", cmdMemberRemove},
 		{"invite list", "", "list open invites", cmdInviteList},
-		{"invite create", "[--role member]", "create an invite link", cmdInviteCreate},
+		{"invite create", "[--role member] [--bind ACCOUNT=ROLE]...", "create an invite link, optionally with account roles", cmdInviteCreate},
 		{"invite revoke", "<id>", "revoke an invite", cmdInviteRevoke},
 		{"invite accept", "[--from-file F|-]", "join an org with an invite (token or URL from stdin or --from-file)", cmdInviteAccept},
 		{"role list", "", "list roles", cmdRoleList},
 		{"role show", "<role>", "show a role's rules", cmdRoleShow},
-		{"role catalog", "", "list the permissions a rule can name", cmdRoleCatalog},
+		{"role catalog", "", "list the actions a rule can name", cmdRoleCatalog},
 		{"role create", "--file F", "create a custom role from a JSON file", cmdRoleCreate},
 		{"role update", "<role> --file F", "replace a custom role from a JSON file", cmdRoleUpdate},
 		{"role delete", "<role>", "delete a custom role", cmdRoleDelete},
-		{"binding list", "", "list role bindings", cmdBindingList},
-		{"binding add", "<subject> <role>", "bind a custom role to user:<x> or team:<x>", cmdBindingAdd},
+		{"binding list", "", "list who holds which role in the account", cmdBindingList},
+		{"binding add", "--user MEMBER --role viewer|member|admin|<custom>", "give a member a role in the account", cmdBindingAdd},
 		{"binding delete", "<id>", "delete a role binding", cmdBindingDelete},
-		{"limit show", "", "show resource limits", cmdLimitShow},
-		{"limit set", "<team:T|user:M> [flags]", "set resource limits", cmdLimitSet},
+		{"share list", "", "list what the account shares with other accounts", cmdShareList},
+		{"share add", "--grantee ACCOUNT... --rule-file F", "share resources of the account by a rule from a JSON file", cmdShareAdd},
+		{"share delete", "<id>", "delete a share", cmdShareDelete},
+		{"limit show", "", "show the org's and its accounts' resource limits", cmdLimitShow},
+		{"limit set", "[--account A] [flags]", "set the resource limits of an account (or of the org: platform admins)", cmdLimitSet},
 		{"session list", "", "list your sessions", cmdSessionList},
 		{"session revoke", "<id>", "revoke a session", cmdSessionRevoke},
 	}
 }
 
-func getList[T any](c *cli, rest string) ([]T, json.RawMessage, error) {
-	path, err := c.orgPath(rest)
+// getList GETs at(rest), where at is c.orgPath or c.accountPath, and decodes a JSON array.
+func getList[T any](c *cli, at func(string) (string, error), rest string) ([]T, json.RawMessage, error) {
+	path, err := at(rest)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -122,8 +113,19 @@ func findBy[T any](kind, key string, l []T, r func(T) ref) (T, error) {
 	return l[slices.IndexFunc(refs, func(x ref) bool { return x.ID == got.ID })], nil
 }
 
+func (c *cli) members() ([]memberJSON, error) {
+	if c.memberCache == nil {
+		l, _, err := getList[memberJSON](c, c.orgPath, "/members")
+		if err != nil {
+			return nil, err
+		}
+		c.memberCache = l
+	}
+	return c.memberCache, nil
+}
+
 func (c *cli) findMember(key string) (memberJSON, error) {
-	l, _, err := getList[memberJSON](c, "/members")
+	l, err := c.members()
 	if err != nil {
 		return memberJSON{}, err
 	}
@@ -140,16 +142,51 @@ func (c *cli) findMember(key string) (memberJSON, error) {
 	return findBy("member", key, l, func(m memberJSON) ref { return ref{m.ID, m.Name} })
 }
 
-func (c *cli) findTeam(key string) (teamJSON, error) {
-	l, _, err := getList[teamJSON](c, "/teams")
-	if err != nil {
-		return teamJSON{}, err
+// refName prefers the name the API sent over a lookup.
+func (c *cli) refName(r ref) string {
+	if r.Name != "" {
+		return r.Name
 	}
-	return findBy("team", key, l, func(t teamJSON) ref { return ref{t.ID, t.Name} })
+	return c.userName(r.ID)
+}
+
+// userName names a user by ID for output, falling back to the ID when they are no member of the org.
+func (c *cli) userName(id string) string {
+	if id == "" {
+		return "–"
+	}
+	if me, err := c.cachedMe(); err == nil && me.User.ID == id {
+		return me.User.Name
+	}
+	l, err := c.members()
+	if err != nil {
+		return id
+	}
+	if i := slices.IndexFunc(l, func(m memberJSON) bool { return m.ID == id }); i >= 0 {
+		return l[i].Name
+	}
+	return id
+}
+
+func (c *cli) orgAccounts() ([]ref, json.RawMessage, error) {
+	return getList[ref](c, c.orgPath, "/accounts")
+}
+
+func (c *cli) findOrgAccount(key string) (ref, error) {
+	l, _, err := c.orgAccounts()
+	if err != nil {
+		return ref{}, err
+	}
+	return pick("account", key, l)
+}
+
+func (c *cli) roles() ([]roleJSON, error) {
+	l, _, err := getList[roleJSON](c, c.orgPath, "/roles")
+	return l, err
 }
 
 func (c *cli) findRole(key string) (roleJSON, error) {
-	l, _, err := getList[roleJSON](c, "/roles")
+	l, err := c.roles()
 	if err != nil {
 		return roleJSON{}, err
 	}
@@ -164,6 +201,35 @@ func (c *cli) customRole(key string) (roleJSON, error) {
 	return r, err
 }
 
+var builtinRoles = []string{"viewer", "member", "admin"}
+
+// accountRole is the JSON a binding takes for a built-in role name or a custom role.
+type accountRole struct {
+	Builtin string  `json:"builtin,omitempty"`
+	RoleID  *string `json:"roleId,omitempty"`
+}
+
+func (c *cli) resolveAccountRole(key string) (accountRole, error) {
+	if slices.Contains(builtinRoles, key) {
+		return accountRole{Builtin: key}, nil
+	}
+	r, err := c.customRole(key)
+	if err != nil {
+		return accountRole{}, err
+	}
+	return accountRole{RoleID: &r.ID}, nil
+}
+
+func roleName(r accountRole, roles []roleJSON) string {
+	if r.RoleID == nil {
+		return r.Builtin
+	}
+	if i := slices.IndexFunc(roles, func(x roleJSON) bool { return x.ID == *r.RoleID }); i >= 0 {
+		return roles[i].Name
+	}
+	return *r.RoleID
+}
+
 func day(t time.Time) string { return t.Format("2006-01-02") }
 
 func (c *cli) simpleCall(method, rest string, body any) error {
@@ -174,163 +240,19 @@ func (c *cli) simpleCall(method, rest string, body any) error {
 	return c.call(method, path, body, nil)
 }
 
-func cmdTeamList(c *cli, args []string) error {
-	if _, err := c.parse(c.flags("team list"), args, 0, 0); err != nil {
-		return err
-	}
-	l, raw, err := getList[teamJSON](c, "/teams")
+func (c *cli) accountCall(method, rest string, body any) error {
+	path, err := c.accountPath(rest)
 	if err != nil {
 		return err
 	}
-	rows := make([][]string, len(l))
-	for i, t := range l {
-		rows[i] = []string{t.Name, fmt.Sprint(t.MemberCount), day(t.CreatedAt)}
-	}
-	return c.emit(raw, []string{"name", "members", "created"}, rows)
-}
-
-func cmdTeamShow(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("team show"), args, 1, 1)
-	if err != nil {
-		return err
-	}
-	t, err := c.findTeam(pos[0])
-	if err != nil {
-		return err
-	}
-	path, err := c.orgPath("/teams/" + t.ID)
-	if err != nil {
-		return err
-	}
-	var raw json.RawMessage
-	if err := c.call(http.MethodGet, path, nil, &raw); err != nil {
-		return err
-	}
-	var res struct {
-		Members []struct {
-			Name, Email string
-			Admin       bool
-		}
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return err
-	}
-	if c.g.json {
-		return c.printJSON(raw)
-	}
-	if err := c.emitKV(nil, [][2]string{{"name", t.Name}, {"id", t.ID}}); err != nil {
-		return err
-	}
-	fmt.Fprintln(c.stdout)
-	rows := make([][]string, len(res.Members))
-	for i, m := range res.Members {
-		role := "member"
-		if m.Admin {
-			role = "admin"
-		}
-		rows[i] = []string{m.Name, m.Email, role}
-	}
-	return c.emit(nil, []string{"name", "email", "team role"}, rows)
-}
-
-func cmdTeamCreate(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("team create"), args, 1, 1)
-	if err != nil {
-		return err
-	}
-	path, err := c.orgPath("/teams")
-	if err != nil {
-		return err
-	}
-	var raw json.RawMessage
-	if err := c.call(http.MethodPost, path, map[string]string{"name": pos[0]}, &raw); err != nil {
-		return err
-	}
-	var t teamJSON
-	if err := json.Unmarshal(raw, &t); err != nil {
-		return err
-	}
-	return c.done(raw, "Team %s created.", t.Name)
-}
-
-func cmdTeamRename(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("team rename"), args, 2, 2)
-	if err != nil {
-		return err
-	}
-	t, err := c.findTeam(pos[0])
-	if err != nil {
-		return err
-	}
-	if err := c.simpleCall(http.MethodPatch, "/teams/"+t.ID, map[string]string{"name": pos[1]}); err != nil {
-		return err
-	}
-	return c.done(nil, "Team %s renamed to %s.", t.Name, pos[1])
-}
-
-func cmdTeamDelete(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("team delete"), args, 1, 1)
-	if err != nil {
-		return err
-	}
-	t, err := c.findTeam(pos[0])
-	if err != nil {
-		return err
-	}
-	if err := c.confirm(fmt.Sprintf("Delete team %s?", t.Name)); err != nil {
-		return err
-	}
-	if err := c.simpleCall(http.MethodDelete, "/teams/"+t.ID, nil); err != nil {
-		return err
-	}
-	return c.done(nil, "Team %s deleted.", t.Name)
-}
-
-func teamMemberArgs(c *cli, fs *flag.FlagSet, args []string) (teamJSON, memberJSON, error) {
-	pos, err := c.parse(fs, args, 2, 2)
-	if err != nil {
-		return teamJSON{}, memberJSON{}, err
-	}
-	t, err := c.findTeam(pos[0])
-	if err != nil {
-		return t, memberJSON{}, err
-	}
-	m, err := c.findMember(pos[1])
-	return t, m, err
-}
-
-func cmdTeamAdd(c *cli, args []string) error {
-	fs := c.flags("team add")
-	admin := fs.Bool("admin", false, "make the member a team admin")
-	t, m, err := teamMemberArgs(c, fs, args)
-	if err != nil {
-		return err
-	}
-	if err := c.simpleCall(http.MethodPut, "/teams/"+t.ID+"/members/"+m.ID, map[string]bool{"admin": *admin}); err != nil {
-		return err
-	}
-	return c.done(nil, "%s added to team %s.", m.Name, t.Name)
-}
-
-func cmdTeamRemove(c *cli, args []string) error {
-	t, m, err := teamMemberArgs(c, c.flags("team remove"), args)
-	if err != nil {
-		return err
-	}
-	if err := c.confirm(fmt.Sprintf("Remove %s from team %s?", m.Name, t.Name)); err != nil {
-		return err
-	}
-	if err := c.simpleCall(http.MethodDelete, "/teams/"+t.ID+"/members/"+m.ID, nil); err != nil {
-		return err
-	}
-	return c.done(nil, "%s removed from team %s.", m.Name, t.Name)
+	return c.call(method, path, body, nil)
 }
 
 func cmdMemberList(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("member list"), args, 0, 0); err != nil {
 		return err
 	}
-	l, raw, err := getList[memberJSON](c, "/members")
+	l, raw, err := getList[memberJSON](c, c.orgPath, "/members")
 	if err != nil {
 		return err
 	}
@@ -388,35 +310,88 @@ func cmdInviteList(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("invite list"), args, 0, 0); err != nil {
 		return err
 	}
-	l, raw, err := getList[struct {
-		ID, Role             string
-		CreatedAt, ExpiresAt time.Time
-	}](c, "/invites")
+	type invite struct {
+		ID       string `json:"id"`
+		Role     string `json:"role"`
+		Bindings []struct {
+			Account string `json:"account"`
+			accountRole
+		} `json:"bindings"`
+		CreatedAt time.Time `json:"createdAt"`
+		ExpiresAt time.Time `json:"expiresAt"`
+	}
+	l, raw, err := getList[invite](c, c.orgPath, "/invites")
 	if err != nil {
 		return err
 	}
+	var accounts []ref
+	var roles []roleJSON
+	if !c.g.json && slices.ContainsFunc(l, func(v invite) bool { return len(v.Bindings) > 0 }) {
+		if accounts, _, err = c.orgAccounts(); err != nil {
+			return err
+		}
+		if roles, err = c.roles(); err != nil {
+			return err
+		}
+	}
 	rows := make([][]string, len(l))
 	for i, v := range l {
-		rows[i] = []string{v.ID, v.Role, day(v.CreatedAt), day(v.ExpiresAt)}
+		binds := make([]string, len(v.Bindings))
+		for j, b := range v.Bindings {
+			binds[j] = refName(accounts, b.Account) + "=" + roleName(b.accountRole, roles)
+		}
+		rows[i] = []string{v.ID, v.Role, orDash(strings.Join(binds, ", ")), day(v.CreatedAt), day(v.ExpiresAt)}
 	}
-	return c.emit(raw, []string{"id", "role", "created", "expires"}, rows)
+	return c.emit(raw, []string{"id", "role", "accounts", "created", "expires"}, rows)
+}
+
+func refName(l []ref, id string) string {
+	if i := slices.IndexFunc(l, func(r ref) bool { return r.ID == id }); i >= 0 {
+		return l[i].Name
+	}
+	return id
 }
 
 func cmdInviteCreate(c *cli, args []string) error {
 	fs := c.flags("invite create")
 	role := fs.String("role", "member", "org role: owner|admin|member")
+	var binds stringList
+	fs.Var(&binds, "bind", "give the invitee `ACCOUNT=ROLE` (viewer|member|admin|<custom>) on joining (repeatable)")
 	if _, err := c.parse(fs, args, 0, 0); err != nil {
 		return err
 	}
 	if err := validOrgRole(*role); err != nil {
 		return err
 	}
+	type binding struct {
+		Account string `json:"account"`
+		accountRole
+	}
+	bindings := []binding{}
+	for _, b := range binds {
+		acc, r, ok := strings.Cut(b, "=")
+		if !ok || acc == "" || r == "" {
+			return usagef("--bind %q: use ACCOUNT=ROLE", b)
+		}
+		a, err := c.findOrgAccount(acc)
+		if err != nil {
+			return err
+		}
+		ar, err := c.resolveAccountRole(r)
+		if err != nil {
+			return err
+		}
+		bindings = append(bindings, binding{a.ID, ar})
+	}
 	path, err := c.orgPath("/invites")
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
-	if err := c.call(http.MethodPost, path, map[string]string{"role": *role}, &raw); err != nil {
+	if err := c.call(http.MethodPost, path, struct {
+		Role     string    `json:"role"`
+		Bindings []binding `json:"bindings"`
+	}{*role, bindings}, &raw); err != nil {
 		return err
 	}
 	var res struct{ URL string }
@@ -479,7 +454,7 @@ func cmdRoleList(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("role list"), args, 0, 0); err != nil {
 		return err
 	}
-	l, raw, err := getList[roleJSON](c, "/roles")
+	l, raw, err := getList[roleJSON](c, c.orgPath, "/roles")
 	if err != nil {
 		return err
 	}
@@ -499,11 +474,7 @@ func cmdRoleShow(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	l, _, err := getList[roleJSON](c, "/roles")
-	if err != nil {
-		return err
-	}
-	r, err := findBy("role", pos[0], l, roleJSON.ref)
+	r, err := c.findRole(pos[0])
 	if err != nil {
 		return err
 	}
@@ -525,32 +496,40 @@ func cmdRoleShow(c *cli, args []string) error {
 		return err
 	}
 	fmt.Fprintln(c.stdout)
-	rows := make([][]string, len(r.Rules))
-	for i, x := range r.Rules {
-		rows[i] = []string{x.Effect, x.Object, x.Action}
+	return c.emit(nil, []string{"effect", "actions", "resources", "conditions"}, ruleRows(r.Rules))
+}
+
+func ruleRows(rules []ruleJSON) [][]string {
+	rows := make([][]string, len(rules))
+	for i, x := range rules {
+		rows[i] = []string{x.Effect, strings.Join(x.Actions, ", "), strings.Join(x.Resources, ", "), orDash(conditionCount(x))}
 	}
-	return c.emit(nil, []string{"effect", "object", "action"}, rows)
+	return rows
+}
+
+func conditionCount(r ruleJSON) string {
+	if len(r.Conditions) == 0 {
+		return ""
+	}
+	return strconv.Itoa(len(r.Conditions))
 }
 
 func cmdRoleCatalog(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("role catalog"), args, 0, 0); err != nil {
 		return err
 	}
-	l, raw, err := getList[struct{ Action, Object string }](c, "/catalog")
+	l, raw, err := getList[string](c, c.orgPath, "/actions")
 	if err != nil {
 		return err
 	}
 	rows := make([][]string, len(l))
-	for i, p := range l {
-		rows[i] = []string{p.Action, p.Object}
+	for i, a := range l {
+		rows[i] = []string{a}
 	}
-	return c.emit(raw, []string{"action", "object"}, rows)
+	return c.emit(raw, []string{"action"}, rows)
 }
 
-func (c *cli) roleFile(file string) (json.RawMessage, error) {
-	if file == "" {
-		return nil, usagef("--file is required")
-	}
+func (c *cli) jsonFile(file string) (json.RawMessage, error) {
 	var b []byte
 	var err error
 	if file == "-" {
@@ -573,7 +552,10 @@ func cmdRoleCreate(c *cli, args []string) error {
 	if _, err := c.parse(fs, args, 0, 0); err != nil {
 		return err
 	}
-	body, err := c.roleFile(*file)
+	if *file == "" {
+		return usagef("--file is required")
+	}
+	body, err := c.jsonFile(*file)
 	if err != nil {
 		return err
 	}
@@ -599,7 +581,10 @@ func cmdRoleUpdate(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	body, err := c.roleFile(*file)
+	if *file == "" {
+		return usagef("--file is required")
+	}
+	body, err := c.jsonFile(*file)
 	if err != nil {
 		return err
 	}
@@ -635,63 +620,63 @@ func cmdBindingList(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("binding list"), args, 0, 0); err != nil {
 		return err
 	}
-	l, raw, err := getList[struct {
-		ID, Subject, RoleID string
-		CreatedAt           time.Time
-	}](c, "/bindings")
+	type binding struct {
+		ID     string `json:"id"`
+		UserID string `json:"userId"`
+		accountRole
+		CreatedAt time.Time `json:"createdAt"`
+	}
+	l, raw, err := getList[binding](c, c.accountPath, "/bindings")
 	if err != nil {
 		return err
 	}
-	roles, _, err := getList[roleJSON](c, "/roles")
-	if err != nil {
-		return err
+	var roles []roleJSON
+	if !c.g.json && slices.ContainsFunc(l, func(b binding) bool { return b.RoleID != nil }) {
+		if roles, err = c.roles(); err != nil {
+			return err
+		}
 	}
 	rows := make([][]string, len(l))
 	for i, b := range l {
-		role := b.RoleID
-		if j := slices.IndexFunc(roles, func(r roleJSON) bool { return r.ID == b.RoleID }); j >= 0 {
-			role = roles[j].Name
-		}
-		rows[i] = []string{b.ID, b.Subject, role, day(b.CreatedAt)}
+		rows[i] = []string{b.ID, c.userName(b.UserID), roleName(b.accountRole, roles), day(b.CreatedAt)}
 	}
-	return c.emit(raw, []string{"id", "subject", "role", "created"}, rows)
-}
-
-func (c *cli) resolveSubject(s string) (string, error) {
-	kind, key, _ := strings.Cut(s, ":")
-	switch kind {
-	case "user":
-		m, err := c.findMember(key)
-		return "user:" + m.ID, err
-	case "team":
-		t, err := c.findTeam(key)
-		return "team:" + t.ID, err
-	}
-	return s, nil
+	return c.emit(raw, []string{"id", "user", "role", "created"}, rows)
 }
 
 func cmdBindingAdd(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("binding add"), args, 2, 2)
+	fs := c.flags("binding add")
+	user := fs.String("user", "", "org member `NAME|EMAIL|ID`")
+	role := fs.String("role", "", "built-in role viewer|member|admin or a custom `ROLE`")
+	if _, err := c.parse(fs, args, 0, 0); err != nil {
+		return err
+	}
+	if *user == "" || *role == "" {
+		return usagef("--user and --role are required")
+	}
+	m, err := c.findMember(*user)
 	if err != nil {
 		return err
 	}
-	subject, err := c.resolveSubject(pos[0])
+	ar, err := c.resolveAccountRole(*role)
 	if err != nil {
 		return err
 	}
-	r, err := c.customRole(pos[1])
+	a, err := c.currentAccount()
 	if err != nil {
 		return err
 	}
-	path, err := c.orgPath("/bindings")
+	path, err := c.accountPath("/bindings")
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
-	if err := c.call(http.MethodPost, path, map[string]string{"subject": subject, "roleId": r.ID}, &raw); err != nil {
+	if err := c.call(http.MethodPost, path, struct {
+		UserID string `json:"userId"`
+		accountRole
+	}{m.ID, ar}, &raw); err != nil {
 		return err
 	}
-	return c.done(raw, "Bound %s to role %s.", pos[0], r.Name)
+	return c.done(raw, "%s is now %s in account %s.", m.Name, *role, a.Name)
 }
 
 func cmdBindingDelete(c *cli, args []string) error {
@@ -702,10 +687,100 @@ func cmdBindingDelete(c *cli, args []string) error {
 	if err := c.confirm(fmt.Sprintf("Delete binding %s?", pos[0])); err != nil {
 		return err
 	}
-	if err := c.simpleCall(http.MethodDelete, "/bindings/"+pos[0], nil); err != nil {
+	if err := c.accountCall(http.MethodDelete, "/bindings/"+pos[0], nil); err != nil {
 		return err
 	}
 	return c.done(nil, "Binding %s deleted.", pos[0])
+}
+
+func cmdShareList(c *cli, args []string) error {
+	if _, err := c.parse(c.flags("share list"), args, 0, 0); err != nil {
+		return err
+	}
+	type share struct {
+		ID        string    `json:"id"`
+		Grantees  []string  `json:"grantees"`
+		Rule      ruleJSON  `json:"rule"`
+		CreatedAt time.Time `json:"createdAt"`
+	}
+	l, raw, err := getList[share](c, c.accountPath, "/shares")
+	if err != nil {
+		return err
+	}
+	var accounts []ref
+	if !c.g.json && len(l) > 0 {
+		if accounts, _, err = c.orgAccounts(); err != nil {
+			return err
+		}
+	}
+	rows := make([][]string, len(l))
+	for i, s := range l {
+		names := make([]string, len(s.Grantees))
+		for j, g := range s.Grantees {
+			names[j] = refName(accounts, g)
+		}
+		r := ruleRows([]ruleJSON{s.Rule})[0]
+		rows[i] = append([]string{s.ID, strings.Join(names, ", ")}, r...)
+	}
+	return c.emit(raw, []string{"id", "grantees", "effect", "actions", "resources", "conditions"}, rows)
+}
+
+func cmdShareAdd(c *cli, args []string) error {
+	fs := c.flags("share add")
+	var grantees stringList
+	fs.Var(&grantees, "grantee", "`ACCOUNT` of the org to share with (repeatable)")
+	file := fs.String("rule-file", "", "rule JSON `file` (- for stdin)")
+	if _, err := c.parse(fs, args, 0, 0); err != nil {
+		return err
+	}
+	if len(grantees) == 0 {
+		return usagef("pass at least one --grantee")
+	}
+	if *file == "" {
+		return usagef("--rule-file is required")
+	}
+	rule, err := c.jsonFile(*file)
+	if err != nil {
+		return err
+	}
+	ids := make([]string, len(grantees))
+	for i, g := range grantees {
+		a, err := c.findOrgAccount(g)
+		if err != nil {
+			return err
+		}
+		ids[i] = a.ID
+	}
+	path, err := c.accountPath("/shares")
+	if err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	if err := c.call(http.MethodPost, path, struct {
+		Grantees []string        `json:"grantees"`
+		Rule     json.RawMessage `json:"rule"`
+	}{ids, rule}, &raw); err != nil {
+		return err
+	}
+	var res struct{ ID string }
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return err
+	}
+	return c.done(raw, "Share %s created.", res.ID)
+}
+
+func cmdShareDelete(c *cli, args []string) error {
+	pos, err := c.parse(c.flags("share delete"), args, 1, 1)
+	if err != nil {
+		return err
+	}
+	if err := c.confirm(fmt.Sprintf("Delete share %s?", pos[0])); err != nil {
+		return err
+	}
+	if err := c.accountCall(http.MethodDelete, "/shares/"+pos[0], nil); err != nil {
+		return err
+	}
+	return c.done(nil, "Share %s deleted.", pos[0])
 }
 
 func limitCell(v *int, f func(int) string) string {
@@ -722,9 +797,8 @@ func limitRow(scope string, l limitsJSON) []string {
 }
 
 type orgLimits struct {
-	Org     limitsJSON            `json:"org"`
-	Teams   map[string]limitsJSON `json:"teams"`
-	Members map[string]limitsJSON `json:"members"`
+	Org      limitsJSON            `json:"org"`
+	Accounts map[string]limitsJSON `json:"accounts"`
 }
 
 func (c *cli) orgLimits() (orgLimits, json.RawMessage, error) {
@@ -743,15 +817,6 @@ func (c *cli) orgLimits() (orgLimits, json.RawMessage, error) {
 	return ol, raw, nil
 }
 
-func sortedKeys(m map[string]limitsJSON) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
 func cmdLimitShow(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("limit show"), args, 0, 0); err != nil {
 		return err
@@ -761,36 +826,14 @@ func cmdLimitShow(c *cli, args []string) error {
 		return err
 	}
 	rows := [][]string{limitRow("org", ol.Org)}
-	if !c.g.json {
-		names := map[string]string{}
-		if len(ol.Teams) > 0 {
-			ts, _, err := getList[teamJSON](c, "/teams")
-			if err != nil {
-				return err
-			}
-			for _, t := range ts {
-				names["team:"+t.ID] = t.Name
-			}
+	if !c.g.json && len(ol.Accounts) > 0 {
+		accounts, _, err := c.orgAccounts()
+		if err != nil {
+			return err
 		}
-		if len(ol.Members) > 0 {
-			ms, _, err := getList[memberJSON](c, "/members")
-			if err != nil {
-				return err
-			}
-			for _, m := range ms {
-				names["user:"+m.ID] = m.Name
-			}
-		}
-		for _, s := range []struct {
-			prefix string
-			set    map[string]limitsJSON
-		}{{"team:", ol.Teams}, {"user:", ol.Members}} {
-			for _, id := range sortedKeys(s.set) {
-				label := s.prefix + id
-				if n := names[label]; n != "" {
-					label += " (" + n + ")"
-				}
-				rows = append(rows, limitRow(label, s.set[id]))
+		for _, a := range accounts {
+			if l, ok := ol.Accounts[a.ID]; ok {
+				rows = append(rows, limitRow("account "+a.Name, l))
 			}
 		}
 	}
@@ -808,68 +851,56 @@ func parseLimit(name, v string) (*int, error) {
 	return &n, nil
 }
 
+// cmdLimitSet sets the limits of --account (resolved like every --account), or the org's without it.
 func cmdLimitSet(c *cli, args []string) error {
 	fs := c.flags("limit set")
 	vals := map[string]*string{}
-	for _, f := range [][2]string{{"vcpu", "vCPUs"}, {"ram", "RAM in MB"}, {"disk", "disk in GB"}, {"vms", "VM count"}, {"snapshots", "snapshot count"}} {
+	for _, f := range [][2]string{{"vcpu", "vCPUs"}, {"ram", "RAM in MB"}, {"disk", "disk in GB"}, {"vms", "VM count"}, {"snapshots", "snapshot count"}, {"images", "image storage in GB"}} {
 		vals[f[0]] = fs.String(f[0], "", f[1]+" or none")
 	}
-	pos, err := c.parse(fs, args, 1, 1)
-	if err != nil {
+	if _, err := c.parse(fs, args, 0, 0); err != nil {
 		return err
 	}
-	set := map[string]string{}
+	parsed := map[string]*int{}
+	var perr error
 	fs.Visit(func(f *flag.Flag) {
-		if _, ok := vals[f.Name]; ok {
-			set[f.Name] = f.Value.String()
+		if _, ok := vals[f.Name]; ok && perr == nil {
+			parsed[f.Name], perr = parseLimit(f.Name, f.Value.String())
 		}
 	})
-	if len(set) == 0 {
-		return usagef("pass at least one of --vcpu, --ram, --disk, --vms, --snapshots")
+	if perr != nil {
+		return perr
 	}
-	parsed := map[string]*int{}
-	for name, v := range set {
-		if parsed[name], err = parseLimit(name, v); err != nil {
-			return err
-		}
-	}
-	kind, key, _ := strings.Cut(pos[0], ":")
-	var scope string
-	switch {
-	case pos[0] == "org":
-		return usagef("org limits are set by a platform admin in the web UI")
-	case kind == "team" && key != "":
-		t, err := c.findTeam(key)
-		if err != nil {
-			return err
-		}
-		scope = "team:" + t.ID
-	case kind == "user" && key != "":
-		m, err := c.findMember(key)
-		if err != nil {
-			return err
-		}
-		scope = "user:" + m.ID
-	default:
-		return usagef("scope must be org, team:<team> or user:<member>")
+	if len(parsed) == 0 {
+		return usagef("pass at least one of --vcpu, --ram, --disk, --vms, --snapshots, --images")
 	}
 	ol, _, err := c.orgLimits()
 	if err != nil {
 		return err
 	}
-	cur := ol.Teams[strings.TrimPrefix(scope, "team:")]
-	if kind == "user" {
-		cur = ol.Members[strings.TrimPrefix(scope, "user:")]
-	}
-	for name, p := range map[string]**int{"vcpu": &cur.VCPU, "ram": &cur.RAMMB, "disk": &cur.DiskGB, "vms": &cur.VMCount, "snapshots": &cur.SnapshotCount} {
-		if _, ok := parsed[name]; ok {
-			*p = parsed[name]
+	cur, label, path := ol.Org, "the org", ""
+	if c.g.account != "" {
+		a, err := c.currentAccount()
+		if err != nil {
+			return err
 		}
-	}
-	if err := c.simpleCall(http.MethodPut, "/limits/"+scope, cur); err != nil {
+		cur, label = ol.Accounts[a.ID], "account "+a.Name
+		path, err = c.accountPath("/limits")
+		if err != nil {
+			return err
+		}
+	} else if path, err = c.orgPath("/limits"); err != nil {
 		return err
 	}
-	return c.done(nil, "Limits for %s set.", pos[0])
+	for name, p := range map[string]**int{"vcpu": &cur.VCPU, "ram": &cur.RAMMB, "disk": &cur.DiskGB, "vms": &cur.VMCount, "snapshots": &cur.SnapshotCount, "images": &cur.ImageStorageGB} {
+		if v, ok := parsed[name]; ok {
+			*p = v
+		}
+	}
+	if err := c.call(http.MethodPut, path, cur, nil); err != nil {
+		return err
+	}
+	return c.done(nil, "Limits of %s set.", label)
 }
 
 type sessionJSON struct {

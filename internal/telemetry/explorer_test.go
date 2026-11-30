@@ -177,8 +177,8 @@ func TestExplorerQueryScope(t *testing.T) {
 	if got[0].Get("query") != `error | stats count()` || got[0].Get("limit") != "50" || got[0].Get("start") != "2026-11-20T00:00:00Z" || got[0].Get("end") != "2026-11-21T00:00:00Z" {
 		t.Errorf("form %v", got[0])
 	}
-	if f := got[1]["extra_filters"]; len(f) != 1 || f[0] != orgFilter(exOrg) {
-		t.Errorf("unscoped extra_filters %v", f)
+	if f := got[1]["extra_filters"]; len(f) != 1 || f[0] != orgFilter(exOrg)+` (observatory.vm:="-")` {
+		t.Errorf("no groups must match nothing: %v", f)
 	}
 	if got[1].Get("limit") != "1000" {
 		t.Errorf("default limit %q", got[1].Get("limit"))

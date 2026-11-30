@@ -10,19 +10,24 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/db/dbtest"
+	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/netaddr"
 	"github.com/asterism-dev/observatory/internal/network"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
+	"github.com/asterism-dev/observatory/internal/seal"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/wgkey"
 )
 
 type fixture struct {
 	t                      testing.TB
+	pool                   *pgxpool.Pool
 	s                      *store.Store
-	z                      *authz.Service
+	iam                    *iam.Service
 	h                      *network.Hub
 	orgA, orgB             uuid.UUID
 	owner, a1, a2, adm, b1 uuid.UUID
@@ -32,19 +37,20 @@ type fixture struct {
 func newFixture(t testing.TB) *fixture {
 	t.Helper()
 	ctx := context.Background()
-	f := &fixture{t: t, s: newStore(t)}
+	pool := dbtest.New(t)
+	f := &fixture{t: t, pool: pool, s: store.New(pool).WithMasterKey(seal.Key(bytes.Repeat([]byte{1}, 32)))}
 	f.owner, f.a1, f.a2, f.adm, f.b1 = f.user("owner"), f.user("a1"), f.user("a2"), f.user("adm"), f.user("b1")
 	f.orgA, f.orgB = f.org(f.owner), f.org(f.b1)
 	f.member(f.orgA, f.a1, store.RoleMember)
 	f.member(f.orgA, f.a2, store.RoleMember)
 	f.member(f.orgA, f.adm, store.RoleAdmin)
 	f.nodeA, f.nodeB = f.node(f.orgA, f.owner, "n"), f.node(f.orgB, f.b1, "n")
-	z, err := authz.NewService(ctx, f.s.PolicySnapshot)
+	rights, err := iam.New(ctx, f.s.IAMSnapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.z = z
-	if f.h, err = network.Load(ctx, f.s, z, cfg); err != nil {
+	f.iam = rights
+	if f.h, err = network.Load(ctx, f.s, rights, cfg); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -116,21 +122,6 @@ func (f *fixture) key() string {
 	return pub
 }
 
-func (f *fixture) team(members ...uuid.UUID) uuid.UUID {
-	f.t.Helper()
-	ctx := context.Background()
-	team, err := f.s.CreateTeam(ctx, f.orgA, "core")
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	for _, u := range members {
-		if err := f.s.SetTeamMember(ctx, f.orgA, team.ID, u, false); err != nil {
-			f.t.Fatal(err)
-		}
-	}
-	return team.ID
-}
-
 func (f *fixture) network(name string) store.Network {
 	f.t.Helper()
 	n, err := f.s.CreateNetwork(context.Background(), store.Network{OrgID: f.orgA, Name: name, CreatedBy: f.owner})
@@ -147,23 +138,9 @@ func (f *fixture) attach(vm store.VM, n store.Network) {
 	}
 }
 
-func (f *fixture) bindRole(rule authz.Rule, subjects ...string) {
+func (f *fixture) vm(org, node uuid.UUID, name string) store.VM {
 	f.t.Helper()
-	ctx := context.Background()
-	r, err := f.s.CreateRole(ctx, f.orgA, authz.CustomRole{Name: uuid.NewString(), Rules: []authz.Rule{rule}})
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	for _, sub := range subjects {
-		if _, err := f.s.Bind(ctx, f.orgA, sub, r.ID); err != nil {
-			f.t.Fatal(err)
-		}
-	}
-}
-
-func (f *fixture) vm(org, node uuid.UUID, name string, user, team *uuid.UUID) store.VM {
-	f.t.Helper()
-	v, err := f.s.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, UserID: user, TeamID: team, Name: name, CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: f.owner})
+	v, err := f.s.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, Name: name, CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: f.owner})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -173,7 +150,7 @@ func (f *fixture) vm(org, node uuid.UUID, name string, user, team *uuid.UUID) st
 func (f *fixture) state() proto.GatewayState {
 	f.t.Helper()
 	ctx := context.Background()
-	if err := f.z.Reload(ctx); err != nil {
+	if err := f.iam.Reload(ctx); err != nil {
 		f.t.Fatal(err)
 	}
 	st, err := f.h.State(ctx)
@@ -210,80 +187,39 @@ func allowed(t *testing.T, st proto.GatewayState, vm store.VM, d store.Device) b
 	return slices.Contains(mgmtPort(t, st, vm).AllowFrom, d.IP.String())
 }
 
-func TestAllowListOtherPerson(t *testing.T) {
+func TestRemovedBindingRevokes(t *testing.T) {
 	f := newFixture(t)
-	d1 := f.device(f.orgA, f.a1, "laptop")
-	v1 := f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil)
-	v2 := f.vm(f.orgA, f.nodeA, "v2", &f.a2, nil)
-	st := f.state()
-	if !allowed(t, st, v1, d1) {
-		t.Error("owner's device missing from own VM")
+	ops := f.account("ops")
+	b := f.bind(ops.ID, f.a1, "member", nil)
+	d := f.device(f.orgA, f.a1, "laptop")
+	v := f.accountVM(ops.ID, "v")
+	if !allowed(t, f.state(), v, d) {
+		t.Fatal("bound member not admitted")
 	}
-	if allowed(t, st, v2, d1) {
-		t.Error("a1's device admitted to a2's VM")
-	}
-	p := mgmtPort(t, st, v1)
-	if p.IP != v1.MgmtIP.String() || p.MAC != netaddr.MAC(v1.MgmtIP) {
-		t.Errorf("port %+v", p)
-	}
-}
-
-func TestUserVMAdmitsOnlyOwner(t *testing.T) {
-	f := newFixture(t)
-	d2 := f.device(f.orgA, f.a2, "laptop")
-	v1 := f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil)
-	f.bindRole(authz.Rule{Effect: authz.Allow, Object: authz.VMObject(v1.ID), Action: "vm:connect"}, authz.UserSubject(f.a2))
-	st := f.state()
-	if !f.z.Allowed(authz.UserSubject(f.a2), f.orgA, authz.VMObject(v1.ID), "vm:connect") {
-		t.Fatal("custom grant not effective")
-	}
-	if allowed(t, st, v1, d2) {
-		t.Error("custom grant admitted a2's device to a1's VM")
-	}
-}
-
-func TestTeamVMAllowList(t *testing.T) {
-	f := newFixture(t)
-	team := f.team(f.a1)
-	d1, d2 := f.device(f.orgA, f.a1, "laptop"), f.device(f.orgA, f.a2, "laptop")
-	v := f.vm(f.orgA, f.nodeA, "tv", nil, &team)
-	st := f.state()
-	if !allowed(t, st, v, d1) || allowed(t, st, v, d2) {
-		t.Fatalf("team VM allow list %v", mgmtPort(t, st, v).AllowFrom)
-	}
-	if err := f.s.RemoveTeamMember(context.Background(), f.orgA, team, f.a1); err != nil {
+	if _, err := f.s.DeleteAccountBinding(context.Background(), ops.ID, b.ID); err != nil {
 		t.Fatal(err)
 	}
-	if st := f.state(); allowed(t, st, v, d1) {
-		t.Error("removed member still admitted")
-	}
-}
-
-func TestAdminDeviceNotAllowed(t *testing.T) {
-	f := newFixture(t)
-	da, do := f.device(f.orgA, f.adm, "laptop"), f.device(f.orgA, f.owner, "laptop")
-	vms := []store.VM{f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil), f.vm(f.orgA, f.nodeA, "v2", &f.a2, nil)}
-	st := f.state()
-	for _, v := range vms {
-		if allowed(t, st, v, da) || allowed(t, st, v, do) {
-			t.Errorf("%s admits admin/owner: %v", v.Name, mgmtPort(t, st, v).AllowFrom)
-		}
+	if allowed(t, f.state(), v, d) {
+		t.Error("member admitted after the binding went")
 	}
 }
 
 func TestDenyConnectEmptiesList(t *testing.T) {
 	f := newFixture(t)
-	team := f.team(f.a1)
-	d1 := f.device(f.orgA, f.a1, "laptop")
-	f.device(f.orgA, f.a2, "laptop")
-	v1 := f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil)
-	f.vm(f.orgA, f.nodeA, "v2", &f.a2, nil)
-	f.vm(f.orgA, f.nodeA, "tv", nil, &team)
-	if !allowed(t, f.state(), v1, d1) {
-		t.Fatal("a1's device not admitted to v1 before the deny")
+	def, ok := f.iam.AccountByName(f.orgA, "default")
+	if !ok {
+		t.Fatal("no default account")
 	}
-	f.bindRole(authz.Rule{Effect: authz.Deny, Object: authz.ObjVMs + "/*", Action: "vm:connect"},
-		authz.UserSubject(f.a1), authz.UserSubject(f.a2), authz.TeamSubject(team))
+	f.device(f.orgA, f.a1, "laptop")
+	f.device(f.orgA, f.a2, "laptop")
+	f.vm(f.orgA, f.nodeA, "v1")
+	f.vm(f.orgA, f.nodeA, "v2")
+	if len(orgOf(t, f.state(), f.orgA).Ports[0].AllowFrom) == 0 {
+		t.Fatal("no device admitted before the deny")
+	}
+	deny := f.role(policy.Rule{Effect: policy.Deny, Actions: []string{"compute:vm:connect"}, Resources: []string{"obs:compute:${account}:vm/*"}})
+	f.bind(def.ID, f.a1, "", &deny)
+	f.bind(def.ID, f.a2, "", &deny)
 	for _, p := range orgOf(t, f.state(), f.orgA).Ports {
 		if len(p.AllowFrom) != 0 {
 			t.Errorf("%s allows %v", p.Name, p.AllowFrom)
@@ -294,9 +230,9 @@ func TestDenyConnectEmptiesList(t *testing.T) {
 func TestOrgIsolation(t *testing.T) {
 	f := newFixture(t)
 	f.member(f.orgB, f.a1, store.RoleMember)
-	va := f.vm(f.orgA, f.nodeA, "dev", &f.a1, nil)
-	vb := f.vm(f.orgB, f.nodeB, "dev", &f.b1, nil)
-	f.vm(f.orgB, f.nodeB, "bonly", &f.b1, nil)
+	va := f.vm(f.orgA, f.nodeA, "dev")
+	vb := f.vm(f.orgB, f.nodeB, "dev")
+	f.vm(f.orgB, f.nodeB, "bonly")
 	f.device(f.orgA, f.a1, "laptop")
 	bDevices := []store.Device{f.device(f.orgB, f.b1, "laptop"), f.device(f.orgB, f.a1, "laptop")}
 	st := f.state()
@@ -326,7 +262,7 @@ func TestPortsRequestChassis(t *testing.T) {
 	n := f.network("build")
 	nodeA2 := f.node(f.orgA, f.owner, "n2")
 	vms := map[string]string{}
-	for _, v := range []store.VM{f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil), f.vm(f.orgA, nodeA2, "v2", &f.a1, nil)} {
+	for _, v := range []store.VM{f.vm(f.orgA, f.nodeA, "v1"), f.vm(f.orgA, nodeA2, "v2")} {
 		f.attach(v, n)
 		vms[v.ID.String()] = v.NodeID.String()
 	}
@@ -357,7 +293,7 @@ func TestNetworkPortsAndRecords(t *testing.T) {
 	ctx := context.Background()
 	n := f.network("build")
 	f.device(f.orgA, f.a1, "laptop")
-	v := f.vm(f.orgA, f.nodeA, "dev", &f.a1, nil)
+	v := f.vm(f.orgA, f.nodeA, "dev")
 	f.attach(v, n)
 	nics, err := f.s.VMNetworks(ctx, v.ID)
 	if err != nil || len(nics) != 1 {
@@ -380,7 +316,7 @@ func TestNetworkPortsAndRecords(t *testing.T) {
 func TestDeletedDeviceLeavesState(t *testing.T) {
 	f := newFixture(t)
 	d := f.device(f.orgA, f.a1, "laptop")
-	v := f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil)
+	v := f.vm(f.orgA, f.nodeA, "v1")
 	if !allowed(t, f.state(), v, d) {
 		t.Fatal("device not admitted before delete")
 	}
@@ -395,14 +331,13 @@ func TestDeletedDeviceLeavesState(t *testing.T) {
 
 func TestStateDeterministic(t *testing.T) {
 	f := newFixture(t)
-	team := f.team(f.a1, f.a2)
 	for _, u := range []uuid.UUID{f.a1, f.a2} {
 		f.device(f.orgA, u, "laptop")
 		f.device(f.orgA, u, "phone")
 	}
 	n := f.network("build")
 	for _, name := range []string{"c", "a", "b"} {
-		f.attach(f.vm(f.orgA, f.nodeA, name, nil, &team), n)
+		f.attach(f.vm(f.orgA, f.nodeA, name), n)
 	}
 	first, err := json.Marshal(f.state())
 	if err != nil {
@@ -420,24 +355,21 @@ func TestStateDeterministic(t *testing.T) {
 // The build must agree with CanConnect for every device × VM pair.
 func TestAllowListMatchesCanConnect(t *testing.T) {
 	f := newFixture(t)
-	ctx := context.Background()
-	team := f.team(f.a2)
-	if err := f.s.SetTeamMember(ctx, f.orgA, team, f.adm, true); err != nil {
-		t.Fatal(err)
-	}
+	ops := f.account("ops")
+	f.bind(ops.ID, f.a2, "member", nil)
 	var devices []store.Device
 	for _, u := range []uuid.UUID{f.owner, f.a1, f.a2, f.adm} {
 		devices = append(devices, f.device(f.orgA, u, "laptop"))
 	}
-	vms := []store.VM{f.vm(f.orgA, f.nodeA, "v1", &f.a1, nil), f.vm(f.orgA, f.nodeA, "v2", &f.a2, nil), f.vm(f.orgA, f.nodeA, "tv", nil, &team)}
-	f.bindRole(authz.Rule{Effect: authz.Deny, Object: authz.VMObject(vms[1].ID), Action: "vm:connect"}, authz.UserSubject(f.a2))
+	vms := []store.VM{f.vm(f.orgA, f.nodeA, "v1"), f.vm(f.orgA, f.nodeA, "v2"), f.accountVM(ops.ID, "ov")}
+	deny := f.role(policy.Rule{Effect: policy.Deny, Actions: []string{"compute:vm:connect"}, Resources: []string{"obs:compute:${account}:vm/" + vms[1].ID.String()}})
+	def, _ := f.iam.AccountByName(f.orgA, "default")
+	f.bind(def.ID, f.a2, "", &deny)
 	st := f.state()
-	e := f.z.Enforcer()
 	hits := 0
 	for _, v := range vms {
-		ref := authz.VMRef{OrgID: v.OrgID, ID: v.ID, UserID: v.UserID, TeamID: v.TeamID}
 		for _, d := range devices {
-			want := e.CanConnect(d.UserID, ref)
+			want := f.iam.CanConnect(d.UserID, v)
 			if want {
 				hits++
 			}
@@ -446,8 +378,9 @@ func TestAllowListMatchesCanConnect(t *testing.T) {
 			}
 		}
 	}
-	if hits != 3 {
-		t.Errorf("want 3 connecting pairs (a1/v1, a2/tv, adm/tv), got %d", hits)
+	// owner and adm reach all three, a1 v1+v2, a2 v1+ov.
+	if hits != 10 {
+		t.Errorf("want 10 connecting pairs, got %d", hits)
 	}
 }
 
@@ -508,7 +441,11 @@ func TestQuarantineUntilReenroll(t *testing.T) {
 	if q := quarantined(); !q[f.nodeA.String()] {
 		t.Fatal("quarantine lifted without re-enrollment")
 	}
-	token, err := f.s.RegenerateNodeCredential(ctx, f.orgA, f.nodeA)
+	node, err := f.s.Node(ctx, f.orgA, f.nodeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := f.s.RegenerateNodeCredential(ctx, node.AccountID, f.nodeA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +460,7 @@ func TestQuarantineUntilReenroll(t *testing.T) {
 	}
 }
 
-// BenchmarkState builds the state for 200 devices and 500 VMs, half of them owned by a 50-member team.
+// BenchmarkState builds the state for 200 devices and 500 VMs, half of them in an account of 50 members.
 func BenchmarkState(b *testing.B) {
 	f := newFixture(b)
 	users := make([]uuid.UUID, 100)
@@ -533,16 +470,19 @@ func BenchmarkState(b *testing.B) {
 		f.device(f.orgA, users[i], "laptop")
 		f.device(f.orgA, users[i], "phone")
 	}
-	team := f.team(users[:50]...)
+	ops := f.account("ops")
+	for _, u := range users[:50] {
+		f.bind(ops.ID, u, "member", nil)
+	}
 	for i := range 500 {
 		if i%2 == 0 {
-			f.vm(f.orgA, f.nodeA, fmt.Sprintf("u%d", i), &users[i%len(users)], nil)
+			f.vm(f.orgA, f.nodeA, fmt.Sprintf("u%d", i))
 		} else {
-			f.vm(f.orgA, f.nodeA, fmt.Sprintf("t%d", i), nil, &team)
+			f.accountVM(ops.ID, fmt.Sprintf("t%d", i))
 		}
 	}
 	ctx := context.Background()
-	if err := f.z.Reload(ctx); err != nil {
+	if err := f.iam.Reload(ctx); err != nil {
 		b.Fatal(err)
 	}
 	b.ResetTimer()
@@ -550,5 +490,94 @@ func BenchmarkState(b *testing.B) {
 		if _, err := f.h.State(ctx); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func (f *fixture) account(name string) store.Account {
+	f.t.Helper()
+	a, err := f.s.CreateAccount(context.Background(), f.orgA, name, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return a
+}
+
+func (f *fixture) bind(acc, user uuid.UUID, builtin string, role *uuid.UUID) store.AccountBinding {
+	f.t.Helper()
+	b, err := f.s.CreateAccountBinding(context.Background(), store.AccountBinding{AccountID: acc, UserID: user, Builtin: builtin, RoleID: role})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return b
+}
+
+func (f *fixture) role(rules ...policy.Rule) uuid.UUID {
+	f.t.Helper()
+	r, err := f.s.CreateRole(context.Background(), store.PolicyRole{OrgID: f.orgA, Name: uuid.NewString(), Rules: rules})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return r.ID
+}
+
+func (f *fixture) accountVM(acc uuid.UUID, name string) store.VM {
+	f.t.Helper()
+	v, err := f.s.CreateVM(context.Background(), store.VM{OrgID: f.orgA, NodeID: f.nodeA, AccountID: acc, Name: name, CPUs: 1, MemoryMB: 1, DiskGB: 1, CreatedBy: f.owner})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return v
+}
+
+func TestAllowListFollowsConnectRule(t *testing.T) {
+	f := newFixture(t)
+	ops := f.account("ops")
+	stranger := f.user("stranger")
+	f.member(f.orgA, stranger, store.RoleMember)
+	f.bind(ops.ID, f.a1, "member", nil)
+	f.bind(ops.ID, f.a2, "viewer", nil)
+	v1, v2 := f.accountVM(ops.ID, "v1"), f.accountVM(ops.ID, "v2")
+	deny := f.role(policy.Rule{Effect: policy.Deny, Actions: []string{"compute:vm:connect"}, Resources: []string{"obs:compute:${account}:vm/" + v2.ID.String()}})
+	f.bind(ops.ID, f.a1, "", &deny)
+	d1, d2, ds, da := f.device(f.orgA, f.a1, "laptop"), f.device(f.orgA, f.a2, "laptop"), f.device(f.orgA, stranger, "laptop"), f.device(f.orgA, f.adm, "laptop")
+	st := f.state()
+	for _, c := range []struct {
+		name string
+		vm   store.VM
+		d    store.Device
+		want bool
+	}{
+		{"member", v1, d1, true},
+		{"member with deny", v2, d1, false},
+		{"viewer", v1, d2, false},
+		{"no bindings", v1, ds, false},
+		{"org admin", v1, da, true},
+	} {
+		if got := allowed(t, st, c.vm, c.d); got != c.want {
+			t.Errorf("%s: allowed %v, want %v", c.name, got, c.want)
+		}
+	}
+	if p := mgmtPort(t, st, v1); p.IP != v1.MgmtIP.String() || p.MAC != netaddr.MAC(v1.MgmtIP) {
+		t.Errorf("port %+v", p)
+	}
+}
+
+// Connect is decided in the VM's own account: a share from it grants neither device reach nor SSH keys.
+func TestShareGrantsNoConnect(t *testing.T) {
+	f := newFixture(t)
+	ops := f.account("ops")
+	def, _ := f.iam.AccountByName(f.orgA, "default")
+	if _, err := f.s.CreateAccountShare(context.Background(), store.AccountShare{Owner: ops.ID, Grantees: []uuid.UUID{def.ID},
+		Rule: policy.Rule{Effect: policy.Allow, Actions: []string{"compute:vm:connect"}, Resources: []string{"obs:compute:${account}:vm/*"}}}); err != nil {
+		t.Fatal(err)
+	}
+	d := f.device(f.orgA, f.a1, "laptop")
+	v := f.accountVM(ops.ID, "v")
+	st := f.state()
+	if !slices.ContainsFunc(f.iam.Rights(f.a1).Shares, func(sh policy.Share) bool { return sh.Owner == ops.ID }) {
+		t.Fatal("share not in a1's rights")
+	}
+	if allowed(t, st, v, d) || f.iam.CanConnect(f.a1, v) {
+		t.Error("share granted connect")
 	}
 }

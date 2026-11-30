@@ -17,10 +17,11 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/netaddr"
 	"github.com/asterism-dev/observatory/internal/network"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -30,7 +31,7 @@ const platformImageRef = "observatory/standard"
 
 type Fleet struct {
 	store *store.Store
-	authz *authz.Service
+	iam   *iam.Service
 	net   *network.Hub
 
 	// seq numbers every desired list hub-wide; starting at the clock (or above any recorded release_seq) keeps it increasing across hub restarts.
@@ -60,15 +61,17 @@ type Fleet struct {
 // BuilderBoot returns a builder VM's whole env and its integration tokens.
 type BuilderBoot func(ctx context.Context, v store.VM) (map[string]string, []proto.IntegrationToken, error)
 
-func New(ctx context.Context, s *store.Store, z *authz.Service, n *network.Hub) (*Fleet, error) {
+func New(ctx context.Context, s *store.Store, rights *iam.Service, n *network.Hub) (*Fleet, error) {
 	maxSeq, err := s.MaxReleaseSeq(ctx)
 	if err != nil {
 		return nil, err
 	}
-	f := &Fleet{store: s, authz: z, net: n, conns: map[uuid.UUID]*conn{}, diskErrs: map[uuid.UUID]map[string]string{}, retrying: map[uuid.UUID]bool{}, imageRetries: map[uuid.UUID]imageRetry{},
+	f := &Fleet{store: s, iam: rights, net: n, conns: map[uuid.UUID]*conn{}, diskErrs: map[uuid.UUID]map[string]string{}, retrying: map[uuid.UUID]bool{}, imageRetries: map[uuid.UUID]imageRetry{},
 		runs: map[uuid.UUID]*updateRun{}, updateErrs: map[uuid.UUID]string{}, updateTimeouts: updateTimeouts{back: 15 * time.Minute, vms: 10 * time.Minute, vmErrGrace: 2 * time.Minute, poll: 2 * time.Second}}
 	f.ctx, f.stop = context.WithCancel(ctx)
 	f.seq.Store(max(uint64(time.Now().UnixNano()), maxSeq+1))
+	// ponytail: any rights change re-pushes every node (kicks coalesce); diff connect rights per org if pushes get costly.
+	rights.OnReload(func(context.Context) { f.notifyAll() })
 	return f, nil
 }
 
@@ -186,6 +189,14 @@ func (f *Fleet) NotifyOrg(org uuid.UUID) {
 		if c.org == org {
 			c.kick()
 		}
+	}
+}
+
+func (f *Fleet) notifyAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.conns {
+		c.kick()
 	}
 }
 
@@ -454,36 +465,22 @@ func (f *Fleet) nics(ctx context.Context, v store.VM, rank map[uuid.UUID]int) ([
 	return out, nil
 }
 
-// ponytail: keys and env resolved per VM; cache per owner if nodes carry many VMs of one owner.
+// ponytail: keys and env resolved per VM; cache per account if nodes carry many VMs of one account.
 func (f *Fleet) boot(ctx context.Context, org uuid.UUID, v store.VM) (_ *proto.Boot, _ []proto.HostBoundSecret, _ []proto.IntegrationToken, unresolved bool, _ error) {
 	if v.Kind == store.VMKindBuilder {
 		return f.bootBuilder(ctx, v)
 	}
-	var owner string
-	var users []uuid.UUID
-	switch {
-	case v.UserID != nil:
-		owner, users = authz.UserSubject(*v.UserID), []uuid.UUID{*v.UserID}
-	case v.TeamID != nil:
-		owner = authz.TeamSubject(*v.TeamID)
-		members, err := f.store.TeamMembers(ctx, org, *v.TeamID)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		for _, m := range members {
-			users = append(users, m.User.ID)
-		}
-	}
+	users := slices.DeleteFunc(f.iam.Members(org), func(u uuid.UUID) bool { return !f.iam.CanConnect(u, v) })
 	keys, err := f.store.SSHKeysOf(ctx, users)
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
-	env, bound, err := f.store.ResolveVMEnv(ctx, f.authz.Enforcer(), org, owner)
+	env, bound, err := f.store.ResolveVMEnv(ctx, v, MayUseEnv(f.iam, v))
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
 	var tokens []proto.IntegrationToken
-	res, err := f.store.ResolveVMIntegrations(ctx, f.authz.Enforcer(), org, owner)
+	res, err := f.store.ResolveVMIntegrations(ctx, v, MayUse(f.iam, v))
 	if err != nil {
 		// Like egress, one VM's integration trouble must not stall the node's list.
 		slog.Error("integrations for vm", "vm", v.ID, "reason", "resolve failed")
@@ -514,6 +511,22 @@ func (f *Fleet) bootBuilder(ctx context.Context, v store.VM) (*proto.Boot, []pro
 	}
 	boot.Env = env
 	return boot, nil, tokens, false, nil
+}
+
+// MayUseEnv is MayUse for variables.
+func MayUseEnv(rights *iam.Service, v store.VM) func(store.EnvVar) bool {
+	return func(e store.EnvVar) bool {
+		id := policy.NewID("secrets", e.AccountID, "env", e.ID.String())
+		return rights.Can(v.CreatedBy, v.AccountID, "secrets:env:use", id, policy.ResourceContext(e.Tags, e.CreatedBy)).Allowed
+	}
+}
+
+// MayUse reports whether v's creator, acting in v's account, may use an integration shared from another account; a VM is not a caller itself.
+func MayUse(rights *iam.Service, v store.VM) func(store.Integration) bool {
+	return func(g store.Integration) bool {
+		id := policy.NewID("integrations", g.AccountID, "integration", g.ID.String())
+		return rights.Can(v.CreatedBy, v.AccountID, "integrations:integration:use", id, policy.ResourceContext(g.Tags, g.CreatedBy)).Allowed
+	}
 }
 
 // IntegrationEntries turns resolved integrations into proxy secrets (proxy mode) and the tokens a VM receives.

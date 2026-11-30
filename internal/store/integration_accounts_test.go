@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/seal"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -55,9 +55,9 @@ func activate(t *testing.T, pool *pgxpool.Pool, integration, account uuid.UUID) 
 	execSQL(t, pool, "UPDATE integration_accounts SET active = true WHERE id = $1", account)
 }
 
-func mustAccounts(t *testing.T, s *store.Store, org, integration uuid.UUID) []store.IntegrationAccount {
+func mustAccounts(t *testing.T, s *store.Store, v store.Integration) []store.IntegrationAccount {
 	t.Helper()
-	list, err := s.IntegrationAccounts(context.Background(), org, integration)
+	list, err := s.IntegrationAccounts(context.Background(), v.AccountID, v.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,16 +66,26 @@ func mustAccounts(t *testing.T, s *store.Store, org, integration uuid.UUID) []st
 
 func TestMigrationMovesClaudeTokenToAccount(t *testing.T) {
 	ctx := context.Background()
-	s, pool, uid, org, _ := newIntegrationStore(t)
-	// Creates the org key while the schema is current.
-	mustCreateEnv(t, s, store.EnvVar{OrgID: org.ID, Kind: store.EnvSecret, Scope: store.EnvScopeOrg, Name: "K", CreatedBy: uid, UpdatedBy: uid}, "v")
+	pool := dbtest.NewAt(t, 26)
+	s := store.New(pool).WithMasterKey(testKey(1))
+	var uid uuid.UUID
+	var org store.Org
+	if err := pool.QueryRow(ctx, `INSERT INTO users (subject, email, name) VALUES ('u', 'u@x.io', 'u') RETURNING id`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO orgs (name) VALUES ('I') RETURNING id`).Scan(&org.ID); err != nil {
+		t.Fatal(err)
+	}
+	orgKey := testKey(2)
+	wn, wrapped, err := seal.Seal(testKey(1), orgKey[:], org.ID[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, pool, `INSERT INTO org_keys (org_id, master_key_id, nonce, wrapped) VALUES ($1, $2, $3, $4)`, org.ID, testKey(1).ID(), wn, wrapped)
 	conn := stdlib.OpenDB(*pool.Config().ConnConfig)
 	defer conn.Close()
 	provider, err := goose.NewProvider(goose.DialectPostgres, conn, os.DirFS("../db/migrations"))
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := provider.DownTo(ctx, 26); err != nil {
 		t.Fatal(err)
 	}
 	claudeID, ghID := uuid.New(), uuid.New()
@@ -89,11 +99,13 @@ func TestMigrationMovesClaudeTokenToAccount(t *testing.T) {
 		claudeID, org.ID, uid, n, ct, rn, rct, exp)
 	execSQL(t, pool, `INSERT INTO integrations (id, org_id, kind, source, scope, account, nonce, ciphertext, placeholder, created_by, updated_by)
 		VALUES ($1, $2, 'github', 'pat', 'org', 'octo', $3, $4, 'obsph_g', $5, $5)`, ghID, org.ID, gn, gct, uid)
-	if _, err := provider.Up(ctx); err != nil {
+	// 00039 can't go down, so the round trips stay below it.
+	if _, err := provider.UpTo(ctx, 38); err != nil {
 		t.Fatal(err)
 	}
 
-	accts := mustAccounts(t, s, org.ID, claudeID)
+	cl := mustIntegration(t, s, org.ID, claudeID)
+	accts := mustAccounts(t, s, cl)
 	if len(accts) != 1 {
 		t.Fatalf("accounts %+v", accts)
 	}
@@ -103,7 +115,6 @@ func TestMigrationMovesClaudeTokenToAccount(t *testing.T) {
 		a.AccessExpiresAt == nil || !a.AccessExpiresAt.Equal(exp) || a.CreatedBy != uid {
 		t.Fatalf("account %+v", a)
 	}
-	cl := mustIntegration(t, s, org.ID, claudeID)
 	if cl.Account != "me@example.com" || cl.Status != store.IntegrationExpired || cl.Source != integrations.SourceOAuth {
 		t.Fatalf("integration %+v", cl)
 	}
@@ -125,7 +136,7 @@ func TestMigrationMovesClaudeTokenToAccount(t *testing.T) {
 	if _, err := provider.DownTo(ctx, 26); err != nil {
 		t.Fatalf("down: %v", err)
 	}
-	if _, err := provider.Up(ctx); err != nil {
+	if _, err := provider.UpTo(ctx, 38); err != nil {
 		t.Fatalf("up again: %v", err)
 	}
 	if tok, err := s.IntegrationToken(ctx, cl); err != nil || tok != dummyAccess {
@@ -140,10 +151,10 @@ func TestMigrationMovesClaudeTokenToAccount(t *testing.T) {
 
 func TestCreateClaudeIntegrationCreatesActiveAccount(t *testing.T) {
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	v := integ(org, uid, integrations.Claude, integrations.SourceSetupToken, store.EnvScopeUser, &uid)
+	v := ownedBy(integ(org, uid, integrations.Claude, integrations.SourceSetupToken), uid)
 	v.Account = "me@example.com"
 	cl := mustCreateIntegration(t, s, v, store.IntegrationSecret{Token: dummyAccess})
-	accts := mustAccounts(t, s, org.ID, cl.ID)
+	accts := mustAccounts(t, s, cl)
 	if len(accts) != 1 || !accts[0].Active || accts[0].Position != 0 || accts[0].Account != "me@example.com" ||
 		accts[0].Source != integrations.SourceSetupToken || accts[0].Status != store.IntegrationOK {
 		t.Fatalf("accounts %+v", accts)
@@ -152,21 +163,27 @@ func TestCreateClaudeIntegrationCreatesActiveAccount(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), "SELECT ciphertext IS NULL FROM integrations WHERE id = $1", cl.ID).Scan(&null); err != nil || !null {
 		t.Fatalf("token kept on the integration: %v", err)
 	}
-	all, err := s.OrgIntegrationAccounts(context.Background(), org.ID)
+	all, err := s.AccountIntegrationAccounts(context.Background(), cl.AccountID)
 	if err != nil || len(all) != 1 || len(all[cl.ID]) != 1 || all[cl.ID][0].ID != accts[0].ID {
-		t.Fatalf("org accounts %+v %v", all, err)
+		t.Fatalf("account's accounts %+v %v", all, err)
+	}
+	if other, err := s.AccountIntegrationAccounts(context.Background(), uuid.New()); err != nil || len(other) != 0 {
+		t.Fatalf("another account's accounts %+v %v", other, err)
+	}
+	if other, err := s.IntegrationAccounts(context.Background(), uuid.New(), cl.ID); err != nil || len(other) != 0 {
+		t.Fatalf("integration under another account %+v %v", other, err)
 	}
 }
 
 func TestResolveClaudeUsesActiveAccount(t *testing.T) {
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceSetupToken, store.EnvScopeUser, &uid),
+	cl := mustCreateIntegration(t, s, ownedBy(integ(org, uid, integrations.Claude, integrations.SourceSetupToken), uid),
 		store.IntegrationSecret{Token: dummyAccess})
-	first := mustAccounts(t, s, org.ID, cl.ID)[0].ID
+	first := mustAccounts(t, s, cl)[0].ID
 	second := insertAccount(t, pool, cl, "two@example.com", dummyAccess+"2", store.IntegrationOK)
 	activate(t, pool, cl.ID, second)
 	setAutoSwitch(t, s, cl, true)
-	r := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid))[integrations.Claude]
+	r := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll)[integrations.Claude]
 	if r.Token != dummyAccess+"2" || len(r.Accounts) != 2 || r.Accounts[0].ID != second || r.Accounts[1].ID != first ||
 		r.Accounts[0].Token != dummyAccess+"2" || r.Accounts[1].Token != dummyAccess {
 		t.Fatalf("resolved token ok %v, %d accounts", r.Token == dummyAccess+"2", len(r.Accounts))
@@ -184,12 +201,12 @@ func TestResolveClaudeUsesActiveAccount(t *testing.T) {
 
 func TestResolveClaudeSkipsExpiredAlternates(t *testing.T) {
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceSetupToken, store.EnvScopeUser, &uid),
+	cl := mustCreateIntegration(t, s, ownedBy(integ(org, uid, integrations.Claude, integrations.SourceSetupToken), uid),
 		store.IntegrationSecret{Token: dummyAccess})
 	insertAccount(t, pool, cl, "old@example.com", dummyAccess+"x", store.IntegrationExpired)
 	ok := insertAccount(t, pool, cl, "ok@example.com", dummyAccess+"2", store.IntegrationOK)
 	setAutoSwitch(t, s, cl, true)
-	r := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid))[integrations.Claude]
+	r := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll)[integrations.Claude]
 	if r.Token != dummyAccess || len(r.Accounts) != 2 || r.Accounts[1].ID != ok {
 		t.Fatalf("%d accounts", len(r.Accounts))
 	}
@@ -197,7 +214,7 @@ func TestResolveClaudeSkipsExpiredAlternates(t *testing.T) {
 
 func TestOneActiveAccountEnforced(t *testing.T) {
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceSetupToken, store.EnvScopeUser, &uid),
+	cl := mustCreateIntegration(t, s, ownedBy(integ(org, uid, integrations.Claude, integrations.SourceSetupToken), uid),
 		store.IntegrationSecret{Token: dummyAccess})
 	insertAccount(t, pool, cl, "two@example.com", dummyAccess+"2", store.IntegrationOK)
 	if _, err := pool.Exec(context.Background(), "UPDATE integration_accounts SET active = true WHERE integration_id = $1", cl.ID); err == nil {
@@ -205,13 +222,12 @@ func TestOneActiveAccountEnforced(t *testing.T) {
 	}
 }
 
-func newClaude(t *testing.T, s *store.Store, org store.Org, uid uuid.UUID, scope store.EnvScope, mode integrations.Mode) store.Integration {
+func newClaude(t *testing.T, s *store.Store, org store.Org, uid uuid.UUID, owned bool, mode integrations.Mode) store.Integration {
 	t.Helper()
-	var owner *uuid.UUID
-	if scope == store.EnvScopeUser {
-		owner = &uid
+	v := integ(org, uid, integrations.Claude, integrations.SourceSetupToken)
+	if owned {
+		v = ownedBy(v, uid)
 	}
-	v := integ(org, uid, integrations.Claude, integrations.SourceSetupToken, scope, owner)
 	v.Mode = mode
 	v.Account = "one@example.com"
 	return mustCreateIntegration(t, s, v, store.IntegrationSecret{Token: dummyAccess})
@@ -221,20 +237,14 @@ func newAccount(email string, by uuid.UUID) store.IntegrationAccount {
 	return store.IntegrationAccount{Account: email, Source: integrations.SourceSetupToken, CreatedBy: by}
 }
 
-func TestAddAccountOnlyPrivateProxy(t *testing.T) {
+func TestAddAccountOnlyOwnedProxy(t *testing.T) {
 	ctx := context.Background()
-	s, _, uid, org, team := newIntegrationStore(t)
+	s, _, uid, org, _ := newIntegrationStore(t)
 	sec := store.IntegrationSecret{Token: dummyAccess + "2"}
-	if _, err := s.AddIntegrationAccount(ctx, newClaude(t, s, org, uid, store.EnvScopeOrg, ""), newAccount("two@example.com", uid), sec); !errors.Is(err, store.ErrMultiAccountNotAllowed) {
-		t.Fatalf("org scope: %v", err)
+	if _, err := s.AddIntegrationAccount(ctx, newClaude(t, s, org, uid, false, ""), newAccount("two@example.com", uid), sec); !errors.Is(err, store.ErrMultiAccountNotAllowed) {
+		t.Fatalf("without owner: %v", err)
 	}
-	teamClaude := integ(org, uid, integrations.Claude, integrations.SourceSetupToken, store.EnvScopeTeam, &team.ID)
-	teamClaude.Account = "one@example.com"
-	teamClaude = mustCreateIntegration(t, s, teamClaude, store.IntegrationSecret{Token: dummyAccess})
-	if _, err := s.AddIntegrationAccount(ctx, teamClaude, newAccount("two@example.com", uid), sec); !errors.Is(err, store.ErrMultiAccountNotAllowed) {
-		t.Fatalf("team scope: %v", err)
-	}
-	user := newClaude(t, s, org, uid, store.EnvScopeUser, integrations.ModeVM)
+	user := newClaude(t, s, org, uid, true, integrations.ModeVM)
 	if _, err := s.AddIntegrationAccount(ctx, user, newAccount("two@example.com", uid), sec); !errors.Is(err, store.ErrMultiAccountNotAllowed) {
 		t.Fatalf("vm mode: %v", err)
 	}
@@ -250,7 +260,7 @@ func TestAddAccountOnlyPrivateProxy(t *testing.T) {
 func TestAddAccountDuplicateEmail(t *testing.T) {
 	ctx := context.Background()
 	s, _, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
+	cl := newClaude(t, s, org, uid, true, "")
 	sec := store.IntegrationSecret{Token: dummyAccess + "2"}
 	if _, err := s.AddIntegrationAccount(ctx, cl, newAccount("two@example.com", uid), sec); err != nil {
 		t.Fatal(err)
@@ -258,7 +268,7 @@ func TestAddAccountDuplicateEmail(t *testing.T) {
 	if _, err := s.AddIntegrationAccount(ctx, cl, newAccount("two@example.com", uid), sec); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("duplicate: %v", err)
 	}
-	if n := len(mustAccounts(t, s, org.ID, cl.ID)); n != 2 {
+	if n := len(mustAccounts(t, s, cl)); n != 2 {
 		t.Fatalf("%d accounts", n)
 	}
 }
@@ -266,11 +276,11 @@ func TestAddAccountDuplicateEmail(t *testing.T) {
 func TestReplaceAccountToken(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
+	cl := newClaude(t, s, org, uid, true, "")
 	b := insertAccount(t, pool, cl, "b@example.com", "old", store.IntegrationExpired)
 	execSQL(t, pool, "UPDATE integration_accounts SET last_error = 'sign in again' WHERE id = $1", b)
 	var acct store.IntegrationAccount
-	for _, x := range mustAccounts(t, s, org.ID, cl.ID) {
+	for _, x := range mustAccounts(t, s, cl) {
 		if x.ID == b {
 			acct = x
 		}
@@ -278,7 +288,7 @@ func TestReplaceAccountToken(t *testing.T) {
 	if err := s.ReplaceAccountToken(ctx, acct, integrations.SourceSetupToken, "b@example.com", store.IntegrationSecret{Token: "fresh"}, uid); err != nil {
 		t.Fatal(err)
 	}
-	for _, x := range mustAccounts(t, s, org.ID, cl.ID) {
+	for _, x := range mustAccounts(t, s, cl) {
 		if x.ID == b && (x.Status != store.IntegrationOK || x.LastError != "") {
 			t.Fatalf("account %+v", x)
 		}
@@ -291,13 +301,13 @@ func TestReplaceAccountToken(t *testing.T) {
 	if err := s.ReplaceAccountToken(ctx, acct, integrations.SourceSetupToken, "b@example.com", store.IntegrationSecret{Token: "again"}, uid); err != nil {
 		t.Fatal(err)
 	}
-	if x := mustAccounts(t, s, org.ID, cl.ID)[1]; x.LimitedUntil == nil || x.Usage.At == nil || !x.ActivatedManually {
+	if x := mustAccounts(t, s, cl)[1]; x.LimitedUntil == nil || x.Usage.At == nil || !x.ActivatedManually {
 		t.Fatalf("same email dropped state %+v", x)
 	}
 	if err := s.ReplaceAccountToken(ctx, acct, integrations.SourceSetupToken, "other@example.com", store.IntegrationSecret{Token: "new"}, uid); err != nil {
 		t.Fatal(err)
 	}
-	if x := mustAccounts(t, s, org.ID, cl.ID)[1]; x.Account != "other@example.com" || x.LimitedUntil != nil || x.ActivatedManually || x.Usage != (store.AccountUsage{}) {
+	if x := mustAccounts(t, s, cl)[1]; x.Account != "other@example.com" || x.LimitedUntil != nil || x.ActivatedManually || x.Usage != (store.AccountUsage{}) {
 		t.Fatalf("new email kept old state %+v", x)
 	}
 	acct.ID = uuid.New()
@@ -309,13 +319,13 @@ func TestReplaceAccountToken(t *testing.T) {
 func TestActivateAccountSwapsActive(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
+	cl := newClaude(t, s, org, uid, true, "")
 	b := insertAccount(t, pool, cl, "b@example.com", "b", store.IntegrationOK)
-	accts := mustAccounts(t, s, org.ID, cl.ID)
+	accts := mustAccounts(t, s, cl)
 	if err := s.ActivateAccount(ctx, accts[1], true, uid); err != nil {
 		t.Fatal(err)
 	}
-	got := mustAccounts(t, s, org.ID, cl.ID)
+	got := mustAccounts(t, s, cl)
 	// Only a choice made while the account is limited counts as manual.
 	if got[0].Active || !got[1].Active || got[1].ID != b || got[1].ActivatedManually {
 		t.Fatalf("accounts %+v", got)
@@ -325,13 +335,13 @@ func TestActivateAccountSwapsActive(t *testing.T) {
 func TestReorderAccounts(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
-	a := mustAccounts(t, s, org.ID, cl.ID)[0].ID
+	cl := newClaude(t, s, org, uid, true, "")
+	a := mustAccounts(t, s, cl)[0].ID
 	b := insertAccount(t, pool, cl, "b@example.com", "b", store.IntegrationOK)
 	if err := s.ReorderAccounts(ctx, cl, []uuid.UUID{b, a}, uid); err != nil {
 		t.Fatal(err)
 	}
-	got := mustAccounts(t, s, org.ID, cl.ID)
+	got := mustAccounts(t, s, cl)
 	if got[0].ID != b || got[1].ID != a || !got[1].Active || got[0].Active {
 		t.Fatalf("accounts %+v", got)
 	}
@@ -345,15 +355,15 @@ func TestReorderAccounts(t *testing.T) {
 func TestDeleteActiveAccountActivatesNext(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
+	cl := newClaude(t, s, org, uid, true, "")
 	b := insertAccount(t, pool, cl, "b@example.com", "b", store.IntegrationOK)
 	c := insertAccount(t, pool, cl, "c@example.com", "c", store.IntegrationOK)
 	execSQL(t, pool, "UPDATE integration_accounts SET limited_until = now() + interval '1 hour' WHERE id = $1", b)
-	last, err := s.DeleteIntegrationAccount(ctx, mustAccounts(t, s, org.ID, cl.ID)[0])
+	last, err := s.DeleteIntegrationAccount(ctx, mustAccounts(t, s, cl)[0])
 	if err != nil || last {
 		t.Fatalf("last %v: %v", last, err)
 	}
-	got := mustAccounts(t, s, org.ID, cl.ID)
+	got := mustAccounts(t, s, cl)
 	if len(got) != 2 || got[0].ID != b || got[0].Active || got[1].ID != c || !got[1].Active {
 		t.Fatalf("accounts %+v", got)
 	}
@@ -362,13 +372,13 @@ func TestDeleteActiveAccountActivatesNext(t *testing.T) {
 func TestDeleteActiveAccountFallsBackWhenNoneEligible(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
+	cl := newClaude(t, s, org, uid, true, "")
 	b := insertAccount(t, pool, cl, "b@example.com", "b", store.IntegrationExpired)
 	insertAccount(t, pool, cl, "c@example.com", "c", store.IntegrationExpired)
-	if _, err := s.DeleteIntegrationAccount(ctx, mustAccounts(t, s, org.ID, cl.ID)[0]); err != nil {
+	if _, err := s.DeleteIntegrationAccount(ctx, mustAccounts(t, s, cl)[0]); err != nil {
 		t.Fatal(err)
 	}
-	got := mustAccounts(t, s, org.ID, cl.ID)
+	got := mustAccounts(t, s, cl)
 	if !got[0].Active || got[0].ID != b || got[1].Active {
 		t.Fatalf("accounts %+v", got)
 	}
@@ -380,12 +390,12 @@ func TestDeleteActiveAccountFallsBackWhenNoneEligible(t *testing.T) {
 func TestDeleteInactiveAccountKeepsActive(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
+	cl := newClaude(t, s, org, uid, true, "")
 	insertAccount(t, pool, cl, "b@example.com", "b", store.IntegrationOK)
-	if _, err := s.DeleteIntegrationAccount(ctx, mustAccounts(t, s, org.ID, cl.ID)[1]); err != nil {
+	if _, err := s.DeleteIntegrationAccount(ctx, mustAccounts(t, s, cl)[1]); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustAccounts(t, s, org.ID, cl.ID); len(got) != 1 || !got[0].Active {
+	if got := mustAccounts(t, s, cl); len(got) != 1 || !got[0].Active {
 		t.Fatalf("accounts %+v", got)
 	}
 }
@@ -393,8 +403,8 @@ func TestDeleteInactiveAccountKeepsActive(t *testing.T) {
 func TestDeleteLastAccountDeletesIntegration(t *testing.T) {
 	ctx := context.Background()
 	s, _, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
-	last, err := s.DeleteIntegrationAccount(ctx, mustAccounts(t, s, org.ID, cl.ID)[0])
+	cl := newClaude(t, s, org, uid, true, "")
+	last, err := s.DeleteIntegrationAccount(ctx, mustAccounts(t, s, cl)[0])
 	if err != nil || !last {
 		t.Fatalf("last %v: %v", last, err)
 	}
@@ -406,7 +416,7 @@ func TestDeleteLastAccountDeletesIntegration(t *testing.T) {
 func TestModeVMRefusedWithTwoAccounts(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
+	cl := newClaude(t, s, org, uid, true, "")
 	if err := s.SetIntegrationMode(ctx, cl, integrations.ModeVM, uid); err != nil {
 		t.Fatalf("one account: %v", err)
 	}
@@ -429,8 +439,8 @@ func limitObs(id uuid.UUID, at time.Time, until time.Time) store.UsageObservatio
 func twoAccounts(t *testing.T) (*store.Store, *pgxpool.Pool, uuid.UUID, store.Integration, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
-	a := mustAccounts(t, s, org.ID, cl.ID)[0].ID
+	cl := newClaude(t, s, org, uid, true, "")
+	a := mustAccounts(t, s, cl)[0].ID
 	b := insertAccount(t, pool, cl, "b@example.com", "b", store.IntegrationOK)
 	setAutoSwitch(t, s, cl, true)
 	cl.AutoSwitch = true
@@ -446,7 +456,7 @@ func setAutoSwitch(t *testing.T, s *store.Store, cl store.Integration, on bool) 
 
 func activeID(t *testing.T, s *store.Store, cl store.Integration) uuid.UUID {
 	t.Helper()
-	for _, x := range mustAccounts(t, s, cl.OrgID, cl.ID) {
+	for _, x := range mustAccounts(t, s, cl) {
 		if x.Active {
 			return x.ID
 		}
@@ -473,7 +483,7 @@ func TestRecordUsageNewerWins(t *testing.T) {
 	if _, err := s.RecordUsage(ctx, store.UsageObservation{Account: b, FiveHourPct: pct(90), Source: "proxy", ObservedAt: now.Add(-time.Minute)}, now); err != nil {
 		t.Fatal(err)
 	}
-	u := mustAccounts(t, s, cl.OrgID, cl.ID)[1].Usage
+	u := mustAccounts(t, s, cl)[1].Usage
 	if u.FiveHourPct == nil || *u.FiveHourPct != 40 || u.WeekPct == nil || *u.WeekPct != 10 || u.Source != "poll" || u.At == nil || !u.At.Equal(now) {
 		t.Fatalf("usage %+v", u)
 	}
@@ -491,7 +501,7 @@ func TestRecordUsageLimitSwitches(t *testing.T) {
 	if sw.OrgID != cl.OrgID || sw.IntegrationID != cl.ID || sw.From != a || sw.To != b || !sw.LimitedUntil.Equal(until) {
 		t.Fatalf("switch %+v", sw)
 	}
-	got := mustAccounts(t, s, cl.OrgID, cl.ID)
+	got := mustAccounts(t, s, cl)
 	if got[0].Active || !got[1].Active || got[1].ActivatedManually || got[0].LimitedUntil == nil || !got[0].LimitedUntil.Equal(until) {
 		t.Fatalf("accounts %+v", got)
 	}
@@ -502,7 +512,7 @@ func TestRecordUsageLimitSwitches(t *testing.T) {
 	if _, err := s.RecordUsage(ctx, store.UsageObservation{Account: a, FiveHourPct: pct(20), Source: "poll", ObservedAt: now.Add(time.Second)}, now); err != nil {
 		t.Fatal(err)
 	}
-	if l := mustAccounts(t, s, cl.OrgID, cl.ID)[0].LimitedUntil; l == nil || !l.Equal(until) {
+	if l := mustAccounts(t, s, cl)[0].LimitedUntil; l == nil || !l.Equal(until) {
 		t.Fatalf("limited until %v", l)
 	}
 }
@@ -521,7 +531,7 @@ func TestRecordUsageAlreadyLimitedNoSecondSwitch(t *testing.T) {
 	if _, err := s.RecordUsage(ctx, limitObs(a, now.Add(2*time.Second), now.Add(time.Minute)), now); err != nil {
 		t.Fatal(err)
 	}
-	if l := mustAccounts(t, s, cl.OrgID, cl.ID)[0].LimitedUntil; l == nil || !l.Equal(now.Add(2*time.Hour)) {
+	if l := mustAccounts(t, s, cl)[0].LimitedUntil; l == nil || !l.Equal(now.Add(2*time.Hour)) {
 		t.Fatalf("limited until %v", l)
 	}
 	if id := activeID(t, s, cl); id != b {
@@ -536,13 +546,13 @@ func TestRecordUsageManualActiveNoSwitch(t *testing.T) {
 	if sw, err := s.RecordUsage(ctx, limitObs(a, now, now.Add(time.Hour)), now); err != nil || sw == nil {
 		t.Fatalf("first limit %v: %v", sw, err)
 	}
-	if err := s.ActivateAccount(ctx, mustAccounts(t, s, cl.OrgID, cl.ID)[0], true, uid); err != nil {
+	if err := s.ActivateAccount(ctx, mustAccounts(t, s, cl)[0], true, uid); err != nil {
 		t.Fatal(err)
 	}
 	if from, to := lastSwitch(t, pool, cl.ID); from != nil || to != nil {
 		t.Fatalf("manual activation kept last switch %v → %v", from, to)
 	}
-	if !mustAccounts(t, s, cl.OrgID, cl.ID)[0].ActivatedManually {
+	if !mustAccounts(t, s, cl)[0].ActivatedManually {
 		t.Fatal("limited account activated manually not marked")
 	}
 	if sw, err := s.RecordUsage(ctx, limitObs(a, now.Add(time.Second), now.Add(2*time.Hour)), now); err != nil || sw != nil {
@@ -556,7 +566,7 @@ func TestRecordUsageManualActiveNoSwitch(t *testing.T) {
 func TestRecordUsageManualUnlimitedThenLimitSwitches(t *testing.T) {
 	ctx := context.Background()
 	s, _, uid, cl, a, b := twoAccounts(t)
-	if err := s.ActivateAccount(ctx, mustAccounts(t, s, cl.OrgID, cl.ID)[1], true, uid); err != nil {
+	if err := s.ActivateAccount(ctx, mustAccounts(t, s, cl)[1], true, uid); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().Truncate(time.Second)
@@ -571,7 +581,7 @@ func TestManualLimitedAccountSwitchesAfterItsLimitPassed(t *testing.T) {
 	s, pool, uid, cl, a, b := twoAccounts(t)
 	now := time.Now().Truncate(time.Second)
 	execSQL(t, pool, "UPDATE integration_accounts SET limited_until = $2 WHERE id = $1", a, now.Add(time.Hour))
-	if err := s.ActivateAccount(ctx, mustAccounts(t, s, cl.OrgID, cl.ID)[0], true, uid); err != nil {
+	if err := s.ActivateAccount(ctx, mustAccounts(t, s, cl)[0], true, uid); err != nil {
 		t.Fatal(err)
 	}
 	execSQL(t, pool, "UPDATE integration_accounts SET limited_until = $2 WHERE id = $1", b, now.Add(150*time.Minute))
@@ -580,7 +590,7 @@ func TestManualLimitedAccountSwitchesAfterItsLimitPassed(t *testing.T) {
 	if sw, err := s.RecordUsage(ctx, limitObs(a, later, now.Add(5*time.Hour)), later); err != nil || sw != nil {
 		t.Fatalf("switch %v: %v", sw, err)
 	}
-	if mustAccounts(t, s, cl.OrgID, cl.ID)[0].ActivatedManually {
+	if mustAccounts(t, s, cl)[0].ActivatedManually {
 		t.Fatal("manual flag outlived the limit it was chosen under")
 	}
 	sws, err := s.ResumeLimited(ctx, now.Add(3*time.Hour))
@@ -593,7 +603,7 @@ func TestConcurrentActivateAndAutoSwitchKeepOneActive(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, cl, a, b := twoAccounts(t)
 	insertAccount(t, pool, cl, "c@example.com", "c", store.IntegrationOK)
-	accts := mustAccounts(t, s, cl.OrgID, cl.ID)
+	accts := mustAccounts(t, s, cl)
 	now := time.Now().Truncate(time.Second)
 	var wg sync.WaitGroup
 	errs := make(chan error, 12)
@@ -653,7 +663,7 @@ func TestRecordUsageInactiveAccountNoSwitch(t *testing.T) {
 	if sw, err := s.RecordUsage(ctx, limitObs(b, now, until), now); err != nil || sw != nil {
 		t.Fatalf("switch %v: %v", sw, err)
 	}
-	got := mustAccounts(t, s, cl.OrgID, cl.ID)
+	got := mustAccounts(t, s, cl)
 	if !got[0].Active || got[0].ID != a || got[1].LimitedUntil == nil || !got[1].LimitedUntil.Equal(until) {
 		t.Fatalf("accounts %+v", got)
 	}
@@ -677,7 +687,7 @@ func TestResumeLimited(t *testing.T) {
 		t.Fatalf("last switch %v → %v", from, to)
 	}
 
-	if err := s.ActivateAccount(ctx, mustAccounts(t, s, cl.OrgID, cl.ID)[0], true, uid); err != nil {
+	if err := s.ActivateAccount(ctx, mustAccounts(t, s, cl)[0], true, uid); err != nil {
 		t.Fatal(err)
 	}
 	if sws, err := s.ResumeLimited(ctx, later); err != nil || len(sws) != 0 {
@@ -700,7 +710,7 @@ func TestRecordUsageOlderProxyLimitStillSwitches(t *testing.T) {
 	if err != nil || sw == nil || sw.From != a || sw.To != b {
 		t.Fatalf("switch %+v: %v", sw, err)
 	}
-	got := mustAccounts(t, s, cl.OrgID, cl.ID)[0]
+	got := mustAccounts(t, s, cl)[0]
 	if got.LimitedUntil == nil || !got.LimitedUntil.Equal(until) || got.Usage.Source != "poll" || *got.Usage.FiveHourPct != 50 {
 		t.Fatalf("account %+v", got)
 	}
@@ -709,13 +719,13 @@ func TestRecordUsageOlderProxyLimitStillSwitches(t *testing.T) {
 func TestAutoSwitchOff(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	cl := newClaude(t, s, org, uid, store.EnvScopeUser, "")
-	a := mustAccounts(t, s, org.ID, cl.ID)[0].ID
+	cl := newClaude(t, s, org, uid, true, "")
+	a := mustAccounts(t, s, cl)[0].ID
 	b := insertAccount(t, pool, cl, "b@example.com", "b", store.IntegrationOK)
 	if mustIntegration(t, s, org.ID, cl.ID).AutoSwitch {
 		t.Fatal("auto switch on by default")
 	}
-	r := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid))[integrations.Claude]
+	r := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll)[integrations.Claude]
 	if len(r.Accounts) != 1 || r.Accounts[0].ID != a {
 		t.Fatalf("%d accounts resolved without auto switch", len(r.Accounts))
 	}
@@ -724,7 +734,7 @@ func TestAutoSwitchOff(t *testing.T) {
 	if sw, err := s.RecordUsage(ctx, limitObs(a, now, until), now); err != nil || sw != nil {
 		t.Fatalf("switch %v: %v", sw, err)
 	}
-	if got := mustAccounts(t, s, org.ID, cl.ID)[0]; !got.Active || got.LimitedUntil == nil || !got.LimitedUntil.Equal(until) {
+	if got := mustAccounts(t, s, cl)[0]; !got.Active || got.LimitedUntil == nil || !got.LimitedUntil.Equal(until) {
 		t.Fatalf("account %+v", got)
 	}
 	if sws, err := s.ResumeLimited(ctx, now); err != nil || len(sws) != 0 {

@@ -19,7 +19,7 @@ import (
 
 type logsExplorerEnv struct {
 	*env
-	org                                           uuid.UUID
+	org, acc                                      uuid.UUID
 	admin                                         store.User
 	adminTok, memberTok, platformTok, outsiderTok string
 	node                                          string
@@ -28,7 +28,7 @@ type logsExplorerEnv struct {
 	answer                                        func(path string, form url.Values) string
 }
 
-// newLogsExplorerEnv: root is the platform admin and only a member of the org; alice owns it, carol is an admin.
+// newLogsExplorerEnv: root is the platform admin and only a member of the org; alice owns it, carol is an admin, bob may not read logs.
 func newLogsExplorerEnv(t *testing.T) *logsExplorerEnv {
 	t.Helper()
 	le := &logsExplorerEnv{env: newEnv(t)}
@@ -54,12 +54,14 @@ func newLogsExplorerEnv(t *testing.T) *logsExplorerEnv {
 	le.addMember(le.org, root, store.RoleMember)
 	le.addMember(le.org, bob, store.RoleMember)
 	le.addMember(le.org, le.admin, store.RoleAdmin)
+	le.acc = le.orgAccount(le.org)
+	le.denyIn(le.acc, bob.ID, "telemetry:logs:read")
 	le.node = le.createNode(ownerTok, le.org, "n1").Node.ID
 	return le
 }
 
 func (le *logsExplorerEnv) path(suffix string) string {
-	return "/api/orgs/" + le.org.String() + "/logs" + suffix
+	return accLogsPath(le.acc) + suffix
 }
 
 func (le *logsExplorerEnv) received() []url.Values {
@@ -86,7 +88,7 @@ func (le *logsExplorerEnv) endpoints() []struct{ method, path, body string } {
 func TestLogsNeedPermission(t *testing.T) {
 	le := newLogsExplorerEnv(t)
 	for _, c := range le.endpoints() {
-		for tok, want := range map[string]int{le.memberTok: 403, le.platformTok: 403, le.outsiderTok: 404, le.adminTok: 200} {
+		for tok, want := range map[string]int{le.memberTok: 403, le.platformTok: 404, le.outsiderTok: 404, le.adminTok: 200} {
 			if rec := le.send(c.method, c.path, tok, c.body); rec.Code != want {
 				t.Errorf("%s %s: got %d, want %d: %s", c.method, c.path, rec.Code, want, rec.Body.String())
 			}
@@ -130,9 +132,12 @@ func TestLogsBadGroupRef(t *testing.T) {
 		t.Fatalf("bad refs reached the store: %v", got)
 	}
 	for _, p := range []string{"/groups/vm/" + id + "/entries?stream=app", "/groups/node/" + id + "/entries?stream=firecracker", "/groups/image/" + id + "/entries?stream=" + id} {
-		if rec := le.do("GET", le.path(p), le.adminTok); rec.Code != 200 {
-			t.Errorf("%s: %d", p, rec.Code)
+		if rec := le.do("GET", le.path(p), le.adminTok); rec.Code != 404 {
+			t.Errorf("group outside the account %s: %d", p, rec.Code)
 		}
+	}
+	if rec := le.do("GET", le.path("/groups/node/"+le.node+"/entries?stream=firecracker"), le.adminTok); rec.Code != 200 {
+		t.Errorf("own node: %d", rec.Code)
 	}
 }
 
@@ -158,14 +163,28 @@ type logGroupTest struct {
 	LastAt  time.Time
 }
 
-func TestLogsGroupsDeletedAndReusedName(t *testing.T) {
+func vmGroupRow(id, name, last string) string {
+	return `{"observatory.vm":"` + id + `","last":"` + last + `","streams":"1","name":"{\"observatory.vm_name\":\"` + name + `\"}"}`
+}
+
+func TestLogsGroupsDeletedAndRenamed(t *testing.T) {
 	le := newLogsExplorerEnv(t)
-	old := uuid.NewString()
-	le.answer = nodeGroupsAnswer(nodeGroupRow(le.node, "n1", "2026-11-21T10:00:00Z"), nodeGroupRow(old, "n1", "2026-11-20T10:00:00Z"))
-	if rec := le.send("PATCH", nodesPath(le.org)+"/"+le.node, le.adminTok, `{"name":"n2"}`); rec.Code != 204 {
+	gone, foreign, oldNode := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	le.exec(`INSERT INTO vm_history (id, org_id, account_id, name, cpus, memory_mb, disk_gb, created_at, reason) VALUES ($1, $2, $3, 'web', 1, 512, 10, now(), 'user')`, gone, le.org, le.acc)
+	le.answer = func(_ string, form url.Values) string {
+		q := form.Get("query")
+		switch {
+		case strings.Contains(q, "by (observatory.node)"):
+			return nodeGroupRow(le.node, "n1", "2026-11-21T10:00:00Z") + "\n" + nodeGroupRow(oldNode, "n1", "2026-11-20T10:00:00Z")
+		case strings.Contains(q, "by (observatory.vm)"):
+			return vmGroupRow(gone, "old-web", "2026-11-19T10:00:00Z") + "\n" + vmGroupRow(foreign, "x", "2026-11-19T10:00:00Z")
+		}
+		return ""
+	}
+	if rec := le.send("PATCH", le.nodesPath(le.org)+"/"+le.node, le.adminTok, `{"name":"n2"}`); rec.Code != 204 {
 		t.Fatalf("rename: %d %s", rec.Code, rec.Body.String())
 	}
-	rec := le.do("GET", le.path("/groups?kind=node"), le.adminTok)
+	rec := le.do("GET", le.path("/groups"), le.adminTok)
 	if rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
@@ -179,17 +198,17 @@ func TestLogsGroupsDeletedAndReusedName(t *testing.T) {
 		t.Errorf("retention %d", list.RetentionSeconds)
 	}
 	if len(got) != 2 {
-		t.Fatalf("%+v", got)
+		t.Fatalf("only the account's live node and deleted VM: %+v", got)
 	}
-	live, gone := got[0], got[1]
+	live, deleted := got[0], got[1]
 	if live.ID.String() != le.node || live.Deleted || live.Name != "n2" || live.Kind != "node" || live.Streams != 2 || live.LastAt.IsZero() {
 		t.Errorf("live: %+v", live)
 	}
-	if gone.ID.String() != old || !gone.Deleted || gone.Name != "n1" {
-		t.Errorf("deleted: %+v", gone)
+	if deleted.ID.String() != gone || !deleted.Deleted || deleted.Name != "web" || deleted.Kind != "vm" {
+		t.Errorf("deleted: %+v", deleted)
 	}
-	if rec := le.do("GET", le.path("/groups?kind=vm"), le.adminTok); !strings.Contains(rec.Body.String(), `"groups":[]`) {
-		t.Errorf("vm filter: %s", rec.Body.String())
+	if rec := le.do("GET", le.path("/groups?kind=image"), le.adminTok); !strings.Contains(rec.Body.String(), `"groups":[]`) {
+		t.Errorf("kind filter: %s", rec.Body.String())
 	}
 }
 
@@ -219,10 +238,9 @@ func TestLogsGroupsCached(t *testing.T) {
 
 func TestLogsQueryIgnoresClientScope(t *testing.T) {
 	le := newLogsExplorerEnv(t)
-	vm := uuid.NewString()
 	le.answer = func(string, url.Values) string { return `{"_time":"2026-11-21T10:00:00Z","_msg":"boom"}` }
 	body := `{"query":"error","extra_filters":"observatory.org:=\"x\"","extra_stream_filters":"{a=\"b\"}","tenant":"7",` +
-		`"groups":[{"kind":"vm","id":"` + vm + `","extra_filters":"y"}]}`
+		`"groups":[{"kind":"node","id":"` + le.node + `","extra_filters":"y"}]}`
 	rec := le.query(le.adminTok, body)
 	if rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
@@ -242,7 +260,7 @@ func TestLogsQueryIgnoresClientScope(t *testing.T) {
 	}
 	f := got[0]
 	ef := f["extra_filters"]
-	if len(ef) != 1 || !strings.HasPrefix(ef[0], `observatory.org:="`+le.org.String()+`"`) || !strings.Contains(ef[0], vm) || strings.Contains(ef[0], `"x"`) {
+	if len(ef) != 1 || !strings.HasPrefix(ef[0], `observatory.org:="`+le.org.String()+`"`) || !strings.Contains(ef[0], le.node) || strings.Contains(ef[0], `"x"`) {
 		t.Fatalf("extra_filters %q", ef)
 	}
 	for k := range f {
@@ -361,7 +379,7 @@ func TestLogsHubWideCap(t *testing.T) {
 	if rec := le.query(le.adminTok, `{"query":"*"}`); rec.Code != 429 {
 		t.Errorf("query: %d", rec.Code)
 	}
-	if rec := le.do("GET", nodesPath(le.org)+"/"+le.node+"/logs", le.adminTok); rec.Code != 200 {
+	if rec := le.do("GET", le.nodesPath(le.org)+"/"+le.node+"/logs", le.adminTok); rec.Code != 200 {
 		t.Errorf("detail page shares the cap: %d", rec.Code)
 	}
 	if got := len(le.received()); got != 1 {
@@ -376,7 +394,7 @@ func TestLogsHubWideCap(t *testing.T) {
 func TestLogsImageStreamsBuildInfo(t *testing.T) {
 	le := newLogsExplorerEnv(t)
 	ctx := context.Background()
-	img := le.createImage(le.adminTok, le.org, `{"name":"web","scope":"org"}`)
+	img := le.createImage(le.adminTok, le.org, `{"name":"web"}`)
 	b, err := le.store.CreateImageBuild(ctx, store.ImageBuild{ImageID: img, Revision: 1, StartedBy: le.admin.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -405,7 +423,7 @@ func TestLogsImageStreamsBuildInfo(t *testing.T) {
 
 func TestLogsEntriesStreamForNodeAndImage(t *testing.T) {
 	le := newLogsExplorerEnv(t)
-	img, build := uuid.NewString(), uuid.NewString()
+	img, build := le.createImage(le.adminTok, le.org, `{"name":"web"}`).String(), uuid.NewString()
 	le.answer = func(_ string, form url.Values) string {
 		if strings.Contains(form.Get("query"), "observatory.image") || strings.Contains(form.Get("extra_filters"), "observatory.image") {
 			return `{"_time":"2026-11-21T10:00:00Z","_msg":"step","observatory.build":"` + build + `","observatory.stream":"build"}`

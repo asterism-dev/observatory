@@ -12,7 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/version"
@@ -160,7 +160,7 @@ func (f *Fleet) runUpdate(r *updateRun, nodes []store.Node) {
 		r.Nodes[i].Status, r.Nodes[i].Reason = result, reason
 		f.mu.Unlock()
 		err := f.store.Audit(context.Background(), store.AuditEntry{ActorKind: store.ActorUser, ActorID: r.StartedBy.String(), OrgID: &r.Org,
-			Action: store.ActionNodeUpdate, Resource: authz.NodeObject(n.ID), Result: res,
+			Action: store.ActionNodeUpdate, Resource: policy.NewID("compute", n.AccountID, "node", n.ID.String()).String(), Result: res,
 			Details: map[string]any{"name": n.Name, "update": result, "reason": reason, "run": r.ID.String()}})
 		if err != nil {
 			slog.Error("audit node update", "node", n.ID, "err", err)

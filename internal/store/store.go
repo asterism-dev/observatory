@@ -27,6 +27,9 @@ type Store struct {
 
 func New(pool *pgxpool.Pool) *Store { return &Store{q: pool} }
 
+// OnTx returns a Store whose queries run in tx; the caller commits.
+func OnTx(tx pgx.Tx) *Store { return &Store{q: tx} }
+
 // WithMasterKey returns a copy of s that wraps org keys with k.
 func (s *Store) WithMasterKey(k seal.Key) *Store { return &Store{q: s.q, master: &k} }
 
@@ -42,4 +45,9 @@ func (s *Store) InTx(ctx context.Context, fn func(tx *Store) error) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }

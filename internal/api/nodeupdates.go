@@ -10,8 +10,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/fleet"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -31,34 +31,37 @@ type updateNodeJSON struct {
 	Reason string    `json:"reason"`
 }
 
-func (h *api) updateRunJSON(r *http.Request, run fleet.UpdateRun, names map[uuid.UUID]string) (updateRunJSON, error) {
-	if names == nil {
-		nodes, err := h.store.Nodes(r.Context(), run.Org)
-		if err != nil {
-			return updateRunJSON{}, err
-		}
-		names = map[uuid.UUID]string{}
-		for _, n := range nodes {
-			names[n.ID] = n.Name
+// updateRunJSON lists only the run's nodes that are in acc and readable by the caller.
+func (h *api) updateRunJSON(r *http.Request, acc store.Account, run fleet.UpdateRun) (updateRunJSON, error) {
+	nodes, err := h.store.AccountNodes(r.Context(), acc.ID)
+	if err != nil {
+		return updateRunJSON{}, err
+	}
+	visible := map[uuid.UUID]string{}
+	for _, n := range nodes {
+		if h.can(r, acc.ID, "compute:node:read", nodeID(n), resourceContext(n.Tags, n.CreatedBy)) {
+			visible[n.ID] = n.Name
 		}
 	}
 	j := updateRunJSON{ID: run.ID, State: run.State, StartedBy: run.StartedBy, StartedAt: run.StartedAt, EndedAt: run.EndedAt, Nodes: []updateNodeJSON{}}
 	for _, n := range run.Nodes {
-		j.Nodes = append(j.Nodes, updateNodeJSON{ID: n.ID, Name: names[n.ID], Status: n.Status, Reason: n.Reason})
+		if name, ok := visible[n.ID]; ok {
+			j.Nodes = append(j.Nodes, updateNodeJSON{ID: n.ID, Name: name, Status: n.Status, Reason: n.Reason})
+		}
 	}
 	return j, nil
 }
 
-func (h *api) auditUpdate(r *http.Request, org uuid.UUID, details map[string]any) {
-	e := auditEntry(r, &org, store.ActionNodeUpdate, authz.ObjNodes, store.ResultAllowed)
+func (h *api) auditUpdate(r *http.Request, acc store.Account, details map[string]any) {
+	e := auditEntry(r, &acc.OrgID, store.ActionNodeUpdate, policy.NewID("compute", acc.ID, "node", "-").String(), store.ResultAllowed)
 	e.Details = details
 	if err := h.store.Audit(r.Context(), e); err != nil {
-		slog.Error("audit node update", "org", org, "err", err)
+		slog.Error("audit node update", "org", acc.OrgID, "err", err)
 	}
 }
 
 func (h *api) startNodeUpdate(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -78,7 +81,7 @@ func (h *api) startNodeUpdate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "duplicate node")
 			return
 		}
-		n, err := h.store.Node(r.Context(), m.Org.ID, id)
+		n, err := h.store.AccountNode(r.Context(), acc.ID, id)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
@@ -87,7 +90,7 @@ func (h *api) startNodeUpdate(w http.ResponseWriter, r *http.Request) {
 			serverError(w, "node", err)
 			return
 		}
-		if !h.authorize(w, r, n.OrgID, authz.NodeObject(n.ID), store.ActionNodeUpdate) {
+		if !h.authorize(w, r, acc.ID, "compute:node:update", nodeID(n), resourceContext(n.Tags, n.CreatedBy)) {
 			return
 		}
 		nodes = append(nodes, n)
@@ -95,7 +98,7 @@ func (h *api) startNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		list = append(list, n.Name)
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
-	run, err := h.fleet.StartUpdate(r.Context(), m.Org.ID, p.User.ID, nodes)
+	run, err := h.fleet.StartUpdate(r.Context(), acc.OrgID, p.User.ID, nodes)
 	if errors.Is(err, fleet.ErrUpdateRunning) {
 		writeError(w, http.StatusConflict, "an update is already running")
 		return
@@ -108,8 +111,8 @@ func (h *api) startNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "start node update", err)
 		return
 	}
-	h.auditUpdate(r, m.Org.ID, map[string]any{"update": "started", "nodes": list})
-	j, err := h.updateRunJSON(r, run, names)
+	h.auditUpdate(r, acc, map[string]any{"update": "started", "nodes": list})
+	j, err := h.updateRunJSON(r, acc, run)
 	if err != nil {
 		serverError(w, "node update", err)
 		return
@@ -126,42 +129,62 @@ func notUpdatable(f *fleet.Fleet, nodes []store.Node) string {
 }
 
 func (h *api) currentNodeUpdate(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
-	run, found := h.fleet.CurrentUpdate(m.Org.ID)
+	run, found := h.fleet.CurrentUpdate(acc.OrgID)
 	if !found {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	j, err := h.updateRunJSON(r, run, nil)
+	j, err := h.updateRunJSON(r, acc, run)
 	if err != nil {
 		serverError(w, "node update", err)
+		return
+	}
+	if len(j.Nodes) == 0 {
+		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, j)
 }
 
 func (h *api) cancelNodeUpdate(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
-	run, found := h.fleet.CurrentUpdate(m.Org.ID)
+	run, found := h.fleet.CurrentUpdate(acc.OrgID)
 	if !found || run.State != "running" {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	for _, n := range run.Nodes {
-		if !h.authorize(w, r, m.Org.ID, authz.NodeObject(n.ID), store.ActionNodeUpdate) {
+	var nodes []store.Node
+	for _, rn := range run.Nodes {
+		n, err := h.store.AccountNode(r.Context(), acc.ID, rn.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			serverError(w, "node", err)
 			return
 		}
+		nodes = append(nodes, n)
 	}
-	if !h.fleet.CancelUpdate(m.Org.ID) {
+	if len(nodes) == 0 {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	h.auditUpdate(r, m.Org.ID, map[string]any{"update": "cancelled"})
+	for _, n := range nodes {
+		if !h.authorize(w, r, acc.ID, "compute:node:update", nodeID(n), resourceContext(n.Tags, n.CreatedBy)) {
+			return
+		}
+	}
+	if !h.fleet.CancelUpdate(acc.OrgID) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	h.auditUpdate(r, acc, map[string]any{"update": "cancelled"})
 	w.WriteHeader(http.StatusNoContent)
 }

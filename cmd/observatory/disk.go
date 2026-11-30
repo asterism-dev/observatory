@@ -15,17 +15,14 @@ const (
 )
 
 type diskJSON struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Owner struct {
-		Kind string `json:"kind"`
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	} `json:"owner"`
-	SizeGB         int    `json:"sizeGB"`
-	AllocatedBytes int64  `json:"allocatedBytes"`
-	State          string `json:"state"`
-	ExportError    string `json:"exportError"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	CreatedBy      string            `json:"createdBy"`
+	Tags           map[string]string `json:"tags"`
+	SizeGB         int               `json:"sizeGB"`
+	AllocatedBytes int64             `json:"allocatedBytes"`
+	State          string            `json:"state"`
+	ExportError    string            `json:"exportError"`
 	Attachment     *struct {
 		VM        ref    `json:"vm"`
 		MountPath string `json:"mountPath"`
@@ -47,8 +44,8 @@ func diskCommands() []command {
 	return []command{
 		{"disk list", "", "list disks", cmdDiskList},
 		{"disk show", "<disk>", "show a disk", cmdDiskShow},
-		{"disk create", "<name> --size GB [--team T] [--wait]", "create a disk", cmdDiskCreate},
-		{"disk copy", "<disk> <new> [--team T] [--wait]", "copy a disk", cmdDiskCopy},
+		{"disk create", "<name> --size GB [--tag k=v]... [--wait]", "create a disk", cmdDiskCreate},
+		{"disk copy", "<disk> <new> [--tag k=v]... [--wait]", "copy a disk", cmdDiskCopy},
 		{"disk grow", "<disk> --size GB [--restart]", "grow a disk", cmdDiskGrow},
 		{"disk release", "<disk>", "force-release a disk from its VM", cmdDiskRelease},
 		{"disk delete", "<disk>", "delete a disk", cmdDiskDelete},
@@ -60,7 +57,7 @@ func diskCommands() []command {
 func (c *cli) diskList() (diskList, json.RawMessage, error) {
 	var l diskList
 	var raw json.RawMessage
-	path, err := c.orgPath("/disks")
+	path, err := c.accountPath("/disks")
 	if err != nil {
 		return l, nil, err
 	}
@@ -96,7 +93,7 @@ func (d diskJSON) attached() string {
 	return d.Attachment.VM.Name + ":" + d.Attachment.MountPath
 }
 
-func (c *cli) diskPath(id, rest string) (string, error) { return c.orgPath("/disks/" + id + rest) }
+func (c *cli) diskPath(id, rest string) (string, error) { return c.accountPath("/disks/" + id + rest) }
 
 func cmdDiskList(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("disk list"), args, 0, 0); err != nil {
@@ -108,9 +105,9 @@ func cmdDiskList(c *cli, args []string) error {
 	}
 	rows := make([][]string, len(l.Disks))
 	for i, d := range l.Disks {
-		rows[i] = []string{d.Name, fmt.Sprintf("%d GB", d.SizeGB), humanBytes(d.AllocatedBytes), c.ownerLabel(d.Owner.Kind, d.Owner.ID, d.Owner.Name), d.attached(), d.State}
+		rows[i] = []string{d.Name, fmt.Sprintf("%d GB", d.SizeGB), humanBytes(d.AllocatedBytes), c.userName(d.CreatedBy), d.attached(), d.State}
 	}
-	if err := c.emit(raw, []string{"name", "size", "used", "owner", "attached", "state"}, rows); err != nil {
+	if err := c.emit(raw, []string{"name", "size", "used", "created by", "attached", "state"}, rows); err != nil {
 		return err
 	}
 	if !l.StorageOnline {
@@ -145,7 +142,7 @@ func cmdDiskShow(c *cli, args []string) error {
 	}
 	return c.emitKV(raw, [][2]string{
 		{"ID", d.ID}, {"Name", d.Name}, {"Size", fmt.Sprintf("%d GB", d.SizeGB)}, {"Used", humanBytes(d.AllocatedBytes)},
-		{"Owner", c.ownerLabel(d.Owner.Kind, d.Owner.ID, d.Owner.Name)}, {"State", state}, {"Attached", d.attached()}, {"Created", ago(c.now(), d.CreatedAt)},
+		{"Created by", c.userName(d.CreatedBy)}, {"Tags", tagsLabel(d.Tags)}, {"State", state}, {"Attached", d.attached()}, {"Created", ago(c.now(), d.CreatedAt)},
 	})
 }
 
@@ -173,22 +170,6 @@ func (c *cli) waitDiskReady(id, name string) (json.RawMessage, error) {
 	})
 }
 
-type diskOwner struct {
-	Kind   string  `json:"kind"`
-	TeamID *string `json:"teamId,omitempty"`
-}
-
-func (c *cli) diskOwner(team string) (diskOwner, error) {
-	_, teamID, err := c.resolveScope(scopeFlags{"private", team})
-	if err != nil {
-		return diskOwner{}, err
-	}
-	if teamID != nil {
-		return diskOwner{"team", teamID}, nil
-	}
-	return diskOwner{"user", nil}, nil
-}
-
 func (c *cli) diskCreated(raw json.RawMessage, wait bool) error {
 	var d diskJSON
 	if err := json.Unmarshal(raw, &d); err != nil {
@@ -207,7 +188,7 @@ func (c *cli) diskCreated(raw json.RawMessage, wait bool) error {
 func cmdDiskCreate(c *cli, args []string) error {
 	fs := c.flags("disk create")
 	size := fs.Int("size", 0, "size in GB")
-	team := fs.String("team", "", "team `NAME|ID` to own the disk (default: you)")
+	tags := addTagFlag(fs)
 	wait := fs.Bool("wait", false, "wait until the disk is ready")
 	pos, err := c.parse(fs, args, 1, 1)
 	if err != nil {
@@ -216,20 +197,16 @@ func cmdDiskCreate(c *cli, args []string) error {
 	if *size < 1 {
 		return usagef("--size GB is required")
 	}
-	owner, err := c.diskOwner(*team)
-	if err != nil {
-		return err
-	}
-	path, err := c.orgPath("/disks")
+	path, err := c.accountPath("/disks")
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
 	err = c.call(http.MethodPost, path, struct {
-		Name   string    `json:"name"`
-		Owner  diskOwner `json:"owner"`
-		SizeGB int       `json:"sizeGB"`
-	}{pos[0], owner, *size}, &raw)
+		Name   string            `json:"name"`
+		SizeGB int               `json:"sizeGB"`
+		Tags   map[string]string `json:"tags,omitempty"`
+	}{pos[0], *size, tags}, &raw)
 	if err != nil {
 		return err
 	}
@@ -238,7 +215,7 @@ func cmdDiskCreate(c *cli, args []string) error {
 
 func cmdDiskCopy(c *cli, args []string) error {
 	fs := c.flags("disk copy")
-	team := fs.String("team", "", "team `NAME|ID` to own the copy (default: you)")
+	tags := addTagFlag(fs)
 	wait := fs.Bool("wait", false, "wait until the copy is ready")
 	pos, err := c.parse(fs, args, 2, 2)
 	if err != nil {
@@ -248,19 +225,15 @@ func cmdDiskCopy(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	owner, err := c.diskOwner(*team)
-	if err != nil {
-		return err
-	}
 	path, err := c.diskPath(src.ID, "/copy")
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
 	err = c.call(http.MethodPost, path, struct {
-		Name  string    `json:"name"`
-		Owner diskOwner `json:"owner"`
-	}{pos[1], owner}, &raw)
+		Name string            `json:"name"`
+		Tags map[string]string `json:"tags,omitempty"`
+	}{pos[1], tags}, &raw)
 	if err != nil {
 		return err
 	}

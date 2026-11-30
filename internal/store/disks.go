@@ -17,16 +17,16 @@ import (
 var ErrInvalidSize = errors.New("size must be larger than the current size")
 
 type Disk struct {
-	ID, OrgID      uuid.UUID
-	UserID, TeamID *uuid.UUID
-	Name           string
-	SizeGB         int
-	ReadyGB        int
-	CopyFrom       *uuid.UUID
-	Attachment     *DiskAttachment
-	Releasing      bool
-	CreatedBy      uuid.UUID
-	CreatedAt      time.Time
+	ID, OrgID, AccountID uuid.UUID
+	Tags                 map[string]string
+	Name                 string
+	SizeGB               int
+	ReadyGB              int
+	CopyFrom             *uuid.UUID
+	Attachment           *DiskAttachment
+	Releasing            bool
+	CreatedBy            uuid.UUID
+	CreatedAt            time.Time
 }
 
 type DiskAttachment struct {
@@ -34,17 +34,17 @@ type DiskAttachment struct {
 	VMName, MountPath string
 }
 
-const diskSelect = `SELECT d.id, d.org_id, d.user_id, d.team_id, d.name, d.size_gb, d.ready_gb, d.copy_from,
+const diskSelect = `SELECT d.id, d.org_id, coalesce(d.account_id, '00000000-0000-0000-0000-000000000000'::uuid), d.tags, d.name, d.size_gb, d.ready_gb, d.copy_from,
 	vd.vm_id, v.name, vd.mount_path, coalesce(e.releasing, false),
 	coalesce(d.created_by, '00000000-0000-0000-0000-000000000000'::uuid), d.created_at
 	FROM disks d LEFT JOIN vm_disks vd ON vd.disk_id = d.id LEFT JOIN vms v ON v.id = vd.vm_id
 	LEFT JOIN disk_exports e ON e.disk_id = d.id
-	WHERE d.deleted_at IS NULL AND d.org_id = $1`
+	WHERE d.deleted_at IS NULL`
 
 func scanDisk(row pgx.Row) (d Disk, err error) {
 	var vmID *uuid.UUID
 	var vmName, mountPath *string
-	err = row.Scan(&d.ID, &d.OrgID, &d.UserID, &d.TeamID, &d.Name, &d.SizeGB, &d.ReadyGB, &d.CopyFrom,
+	err = row.Scan(&d.ID, &d.OrgID, &d.AccountID, &d.Tags, &d.Name, &d.SizeGB, &d.ReadyGB, &d.CopyFrom,
 		&vmID, &vmName, &mountPath, &d.Releasing, &d.CreatedBy, &d.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = ErrNotFound
@@ -55,19 +55,39 @@ func scanDisk(row pgx.Row) (d Disk, err error) {
 	return
 }
 
-func (s *Store) Disks(ctx context.Context, org uuid.UUID) ([]Disk, error) {
-	rows, err := s.q.Query(ctx, diskSelect+" ORDER BY d.name", org)
+func (s *Store) Disks(ctx context.Context, account uuid.UUID) ([]Disk, error) {
+	rows, err := s.q.Query(ctx, diskSelect+" AND d.account_id = $1 ORDER BY d.name", account)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Disk, error) { return scanDisk(r) })
 }
 
-func (s *Store) Disk(ctx context.Context, org, id uuid.UUID) (Disk, error) {
-	return scanDisk(s.q.QueryRow(ctx, diskSelect+" AND d.id = $2", org, id))
+// Disk returns ErrNotFound for a disk of another account, so account routes never reach across accounts.
+func (s *Store) Disk(ctx context.Context, account, id uuid.UUID) (Disk, error) {
+	return scanDisk(s.q.QueryRow(ctx, diskSelect+" AND d.account_id = $1 AND d.id = $2", account, id))
 }
 
-// CreateDisk takes the size of the live source disk when d.CopyFrom is set.
+func (s *Store) SetDiskTags(ctx context.Context, account, id uuid.UUID, tags map[string]string) (Disk, error) {
+	tag, err := s.q.Exec(ctx, "UPDATE disks SET tags = $3 WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL", id, account, tags)
+	if err != nil {
+		return Disk{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Disk{}, ErrNotFound
+	}
+	return s.Disk(ctx, account, id)
+}
+
+func (s *Store) accountOrg(ctx context.Context, account uuid.UUID) (org uuid.UUID, err error) {
+	err = s.q.QueryRow(ctx, "SELECT org_id FROM accounts WHERE id = $1", account).Scan(&org)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return
+}
+
+// CreateDisk takes the size of the live source disk, which must be in d.AccountID, when d.CopyFrom is set.
 func (s *Store) CreateDisk(ctx context.Context, d Disk) (Disk, error) {
 	var out Disk
 	err := s.InTx(ctx, func(tx *Store) error {
@@ -75,40 +95,47 @@ func (s *Store) CreateDisk(ctx context.Context, d Disk) (Disk, error) {
 			return err
 		}
 		if d.CopyFrom != nil {
-			err := tx.q.QueryRow(ctx, "SELECT size_gb FROM disks WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
-				*d.CopyFrom, d.OrgID).Scan(&d.SizeGB)
+			err := tx.q.QueryRow(ctx, "SELECT size_gb FROM disks WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL",
+				*d.CopyFrom, d.AccountID).Scan(&d.SizeGB)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			} else if err != nil {
 				return err
 			}
 		}
-		if err := tx.checkLimits(ctx, d.OrgID, d.UserID, d.TeamID, Limits{DiskGB: &d.SizeGB}); err != nil {
+		if err := tx.checkAccountLimits(ctx, d.OrgID, d.AccountID, Limits{DiskGB: &d.SizeGB}); err != nil {
 			return err
+		}
+		if d.Tags == nil {
+			d.Tags = map[string]string{}
 		}
 		var id uuid.UUID
 		err := tx.q.QueryRow(ctx, `
-			INSERT INTO disks (org_id, user_id, team_id, name, size_gb, copy_from, created_by)
+			INSERT INTO disks (org_id, account_id, name, size_gb, copy_from, created_by, tags)
 			VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-			d.OrgID, d.UserID, d.TeamID, d.Name, d.SizeGB, d.CopyFrom, d.CreatedBy).Scan(&id)
+			d.OrgID, d.AccountID, d.Name, d.SizeGB, d.CopyFrom, d.CreatedBy, d.Tags).Scan(&id)
 		if isUniqueViolation(err) {
 			return ErrConflict
 		} else if err != nil {
 			return err
 		}
-		out, err = tx.Disk(ctx, d.OrgID, id)
+		out, err = tx.Disk(ctx, d.AccountID, id)
 		return err
 	})
 	return out, err
 }
 
-func (s *Store) GrowDisk(ctx context.Context, org, id uuid.UUID, sizeGB int, restartAllowed bool) (Disk, error) {
+func (s *Store) GrowDisk(ctx context.Context, account, id uuid.UUID, sizeGB int, restartAllowed bool) (Disk, error) {
 	var out Disk
 	err := s.InTx(ctx, func(tx *Store) error {
+		org, err := tx.accountOrg(ctx, account)
+		if err != nil {
+			return err
+		}
 		if err := tx.LockOrg(ctx, org); err != nil {
 			return err
 		}
-		d, err := tx.Disk(ctx, org, id)
+		d, err := tx.Disk(ctx, account, id)
 		if err != nil {
 			return err
 		}
@@ -128,32 +155,36 @@ func (s *Store) GrowDisk(ctx context.Context, org, id uuid.UUID, sizeGB int, res
 			}
 		}
 		delta := sizeGB - d.SizeGB
-		if err := tx.checkLimits(ctx, org, d.UserID, d.TeamID, Limits{DiskGB: &delta}); err != nil {
+		if err := tx.checkAccountLimits(ctx, org, account, Limits{DiskGB: &delta}); err != nil {
 			return err
 		}
 		if _, err := tx.q.Exec(ctx, "UPDATE disks SET size_gb = $2, grow_restart = grow_restart OR $3 WHERE id = $1", id, sizeGB, restartAllowed); err != nil {
 			return err
 		}
-		out, err = tx.Disk(ctx, org, id)
+		out, err = tx.Disk(ctx, account, id)
 		return err
 	})
 	return out, err
 }
 
 // DeleteDisk soft-deletes; the row is purged once the storage server reports the file gone.
-func (s *Store) DeleteDisk(ctx context.Context, org, id uuid.UUID) error {
+func (s *Store) DeleteDisk(ctx context.Context, account, id uuid.UUID) error {
 	return s.InTx(ctx, func(tx *Store) error {
+		org, err := tx.accountOrg(ctx, account)
+		if err != nil {
+			return err
+		}
 		if err := tx.LockOrg(ctx, org); err != nil {
 			return err
 		}
 		var busy bool
-		err := tx.q.QueryRow(ctx, `
+		err = tx.q.QueryRow(ctx, `
 			SELECT EXISTS (SELECT 1 FROM vm_disks WHERE disk_id = d.id)
 				OR EXISTS (SELECT 1 FROM disk_exports WHERE disk_id = d.id)
 				OR EXISTS (SELECT 1 FROM disks c WHERE c.copy_from = d.id AND c.deleted_at IS NULL)
 				OR EXISTS (SELECT 1 FROM snapshot_disks sd WHERE sd.source_disk_id = d.id AND sd.ready_gb = 0
 					AND sd.deleted_at IS NULL AND sd.snapshot_id IS NOT NULL)
-			FROM disks d WHERE d.id = $1 AND d.org_id = $2 AND d.deleted_at IS NULL`, id, org).Scan(&busy)
+			FROM disks d WHERE d.id = $1 AND d.account_id = $2 AND d.deleted_at IS NULL`, id, account).Scan(&busy)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		} else if err != nil {

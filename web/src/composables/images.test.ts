@@ -3,16 +3,9 @@ import { test } from 'node:test'
 
 import { appendCapped, autoSettingsBody, buildDuration, commitOf, defaultSourceLabel, formatSource, refLabel } from './images.ts'
 
-const teams = { t1: 'backend' }
-
-test('refLabel qualifies org, private and team references like the CLI', () => {
-  assert.equal(refLabel({ kind: 'secret', scope: 'org', name: 'NPM_TOKEN' }, teams), 'secret:org/NPM_TOKEN')
-  assert.equal(refLabel({ kind: 'integration', scope: 'user', name: 'github' }, teams), 'integration:private/github')
-  assert.equal(refLabel({ kind: 'secret', scope: 'team', teamId: 't1', name: 'KEY' }, teams), 'secret:team:backend/KEY')
-})
-
-test('refLabel falls back to the team id for unknown teams', () => {
-  assert.equal(refLabel({ kind: 'secret', scope: 'team', teamId: 't9', name: 'KEY' }, teams), 'secret:team:t9/KEY')
+test('refLabel names the kind and the account entry', () => {
+  assert.equal(refLabel({ kind: 'secret', name: 'NPM_TOKEN' }), 'secret:NPM_TOKEN')
+  assert.equal(refLabel({ kind: 'integration', name: 'github' }), 'integration:github')
 })
 
 const build = (startedAt: string | null, finishedAt: string | null) => ({ startedAt, finishedAt })
@@ -33,7 +26,7 @@ test('buildDuration counts running builds up to now', () => {
 
 test('defaultSourceLabel translates each cascade source', () => {
   const t = (k: string) => `<${k}>`
-  for (const s of ['explicit', 'user-default', 'team-default', 'org-default', 'platform']) {
+  for (const s of ['explicit', 'account-default', 'platform']) {
     assert.equal(defaultSourceLabel(s, t), `<images.source.${s}>`)
   }
 })

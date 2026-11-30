@@ -111,7 +111,7 @@ cannot read it.
 
 The `registry` service stores image versions and publishes no port: Docker clients and nodes reach it through the
 hub's `/v2/` proxy, and the hub issues the registry tokens. The registry reports every push to the hub, which turns it
-into an image version or deletes it (not linux/amd64, over the org's storage limit) and shows the reason on the image.
+into an image version or deletes it (not linux/amd64, over the account's or org's storage limit) and shows the reason on the image.
 The hub's token key lives in the volume `registry-keys`, its certificate (all the registry mounts) in `registry-certs`,
 the images in `registry-data`. Only tagged pushes count: a push by digest alone (`…/i/<id>@sha256:…`) becomes no
 version, and its layers do not count towards the storage limit.
@@ -150,4 +150,21 @@ an older version than the hub are marked on the node pages. `OBSERVATORY_NO_UPDA
 check off (air-gapped hosts). Builds that are not a release tag never check.
 
 The hub migrates its database on start. Data lives in the volumes `postgres-data`, `disks`, `ovn`, `ovs`,
-`registry-data`, `registry-keys`, `registry-certs`, `metrics-data`, `logs-data` and, with TLS, `caddy-data`.
+`registry-data`, `registry-keys`, `registry-certs`, `metrics-data`, `logs-data` and, with TLS, `caddy-data`. Back up
+`postgres-data` (for example with `pg_dump`) before every update: migrations have no way back, so restoring that backup
+together with the previous release is the only rollback.
+
+### Restoring a database backup
+
+Stop the hub before restoring, and keep in mind what the connected nodes do with an older database:
+
+- **They follow the restored VM list.** A node deletes every VM the hub no longer lists, so VMs created after the backup
+  are destroyed on their node as soon as it reconnects, and VMs deleted since the backup are created again.
+- **They ignore older generations.** Every change to a VM (power, size, networks, disks, a restore) raises its
+  generation, and a node applies a VM's desired state only when that generation is higher than the one it last
+  applied. After a restore the database can be behind the nodes, so a node ignores the hub's commands for such a VM
+  until enough changes have raised its generation past what the node applied. Each node keeps that number in its VM
+  files, so stopping or restarting the node does not reset it. Keys, variables, integrations and egress still apply.
+
+Only restore while the nodes are stopped, if the backup is older than the last VM change you want to keep. Then check,
+before starting them, which VMs the restored database lists.

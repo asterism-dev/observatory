@@ -8,7 +8,7 @@ import { api } from '@/api'
 import type { ClaudeAccount, Integration } from '@/composables/integrations'
 import { Meter, ResourceList, ResourceRow, Tag } from '@/ui'
 
-const props = defineProps<{ orgId: string; integration: Integration }>()
+const props = defineProps<{ accountId: string; integration: Integration }>()
 const emit = defineEmits<{
   changed: []
   signIn: [ClaudeAccount]
@@ -28,7 +28,7 @@ watch(
   { immediate: true },
 )
 
-const base = computed(() => `/api/orgs/${props.orgId}/integrations/${props.integration.id}/accounts`)
+const base = computed(() => `/api/accounts/${props.accountId}/integrations/${props.integration.id}/accounts`)
 const label = (a: ClaudeAccount) => a.account || t('integrations.setupToken')
 const lastLeft = computed(() => ordered.value.length === 1)
 const canRemove = computed(() => props.integration.canEdit && (!lastLeft.value || props.integration.canDelete))

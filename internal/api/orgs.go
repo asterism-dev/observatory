@@ -13,9 +13,9 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/egress"
 	"github.com/asterism-dev/observatory/internal/netaddr"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -48,21 +48,6 @@ func (h *api) orgFromPath(w http.ResponseWriter, r *http.Request) (store.Members
 	return store.Membership{}, false
 }
 
-// authorize audits and 403s a denial; it doesn't check membership, so resolve org via orgFromPath first.
-func (h *api) authorize(w http.ResponseWriter, r *http.Request, org uuid.UUID, obj, act string) bool {
-	p, _ := auth.PrincipalFrom(r.Context())
-	allowed := h.z.Enforcer().Allowed(authz.UserSubject(p.User.ID), org, obj, act)
-	if h.shadow != nil {
-		h.shadow.Compare(p.User.ID, org, obj, act, allowed)
-	}
-	if allowed {
-		return true
-	}
-	h.auditDenied(r, org, obj, act)
-	writeError(w, http.StatusForbidden, "forbidden")
-	return false
-}
-
 func (h *api) auditDenied(r *http.Request, org uuid.UUID, obj, act string) {
 	if err := h.store.Audit(r.Context(), auditEntry(r, &org, act, obj, store.ResultDenied)); err != nil {
 		slog.Error("audit denied access", "org", org, "action", act, "err", err)
@@ -93,15 +78,13 @@ var storeErrorStatus = []struct {
 	{errSnapshotBusy, http.StatusConflict},
 	{errForkPending, http.StatusConflict},
 	{store.ErrInvalidParent, http.StatusBadRequest},
-	{errLiftsOwnDeny, http.StatusForbidden},
-	{authz.ErrDenyNotAllowed, http.StatusForbidden},
-	{authz.ErrEscalation, http.StatusForbidden},
-	{authz.ErrInvalidPattern, http.StatusBadRequest},
 	{store.ErrLimitExceedsOrg, http.StatusBadRequest},
 	{store.ErrLastPlatformAdmin, http.StatusConflict},
 	{store.ErrLimitExceeded, http.StatusConflict},
-	{store.ErrOwnsResources, http.StatusConflict},
 	{store.ErrNotEnrolled, http.StatusConflict},
+	{store.ErrDefaultAccount, http.StatusConflict},
+	{store.ErrAccountInUse, http.StatusConflict},
+	{policy.ErrEscalation, http.StatusForbidden},
 	{store.ErrInvalidKey, http.StatusBadRequest},
 	{store.ErrHostsNeedSecret, http.StatusBadRequest},
 	{store.ErrValueTooShort, http.StatusBadRequest},
@@ -118,22 +101,10 @@ var storeErrorStatus = []struct {
 	{store.ErrInvalid, http.StatusBadRequest},
 }
 
-// commit runs fn in a transaction that only commits if the resulting policy still builds, then reloads the enforcer.
+// commit runs fn in a transaction, then reloads iam.
 func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.Store) error) bool {
 	ctx := r.Context()
-	err := h.store.InTx(ctx, func(tx *store.Store) error {
-		if err := fn(tx); err != nil {
-			return err
-		}
-		p, err := tx.PolicySnapshot(ctx)
-		if err != nil {
-			return err
-		}
-		if _, err := authz.New(p); err != nil {
-			return invalidPolicyError{err}
-		}
-		return nil
-	})
+	err := h.store.InTx(ctx, fn)
 	if err != nil {
 		var ce codedError
 		if errors.As(err, &ce) {
@@ -145,17 +116,11 @@ func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.S
 			writeError(w, he.status, he.msg)
 			return false
 		}
-		var invalid invalidPolicyError
-		if errors.As(err, &invalid) {
-			slog.Error("policy validation failed", "err", invalid)
-			writeError(w, http.StatusBadRequest, "invalid policy")
-			return false
-		}
 		for _, se := range storeErrorStatus {
 			if errors.Is(err, se.err) {
 				msg := se.err.Error()
 				// These name the caller's own missing permission or bad input, which they need to fix the request.
-				if se.err == authz.ErrEscalation || se.err == authz.ErrInvalidPattern || se.err == netaddr.ErrInvalidSubnet || se.err == egress.ErrInvalidHost {
+				if se.err == policy.ErrEscalation || se.err == netaddr.ErrInvalidSubnet || se.err == egress.ErrInvalidHost {
 					msg = err.Error()
 				}
 				if errors.Is(err, errDiskMissing) {
@@ -168,9 +133,9 @@ func (h *api) commit(w http.ResponseWriter, r *http.Request, fn func(tx *store.S
 		serverError(w, "commit", err)
 		return false
 	}
-	// Committed: report success so clients don't retry and duplicate; a hang-up must not leave the enforcer stale.
-	if err := h.z.Reload(context.WithoutCancel(ctx)); err != nil {
-		slog.Error("authz reload after commit", "err", err)
+	// Committed: report success so clients don't retry and duplicate; a hang-up must not leave iam stale.
+	if err := h.iam.Reload(context.WithoutCancel(ctx)); err != nil {
+		slog.Error("iam reload after commit", "err", err)
 	}
 	return true
 }
@@ -233,25 +198,15 @@ func (h *api) getOrg(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
-	perms := []string{}
-	for _, c := range authz.Catalog {
-		// Objects like org/teams/* are checked literally: allowed only if the caller's rules cover every team.
-		if e.Allowed(sub, m.Org.ID, c.Object, c.Action) {
-			perms = append(perms, c.Action)
-		}
-	}
-	slices.Sort(perms)
 	writeJSON(w, http.StatusOK, struct {
 		orgJSON
 		Permissions []string `json:"permissions"`
-	}{toOrgJSON(m), slices.Compact(perms)})
+	}{toOrgJSON(m), slices.Sorted(slices.Values(orgActions(m.Role)))})
 }
 
 func (h *api) renameOrg(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjSettings, store.ActionOrgUpdate) {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/settings", store.ActionOrgUpdate) {
 		return
 	}
 	name, ok := readName(w, r)
@@ -274,7 +229,7 @@ func (h *api) renameOrg(w http.ResponseWriter, r *http.Request) {
 
 func (h *api) orgAudit(w http.ResponseWriter, r *http.Request) {
 	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjAudit, store.ActionAuditRead) {
+	if !ok || !h.authorizeOrgRole(w, r, m, "org/audit", store.ActionAuditRead) {
 		return
 	}
 	f, err := auditFilter(r)

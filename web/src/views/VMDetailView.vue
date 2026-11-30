@@ -7,6 +7,8 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { api, ApiError } from '@/api'
 import OpenVMDialog from '@/components/OpenVMDialog.vue'
+import TagList from '@/components/TagList.vue'
+import TagsEditor from '@/components/TagsEditor.vue'
 import TelemetryLogs from '@/components/TelemetryLogs.vue'
 import TelemetryUsage from '@/components/TelemetryUsage.vue'
 import VMDisksDialog from '@/components/VMDisksDialog.vue'
@@ -20,14 +22,14 @@ import { defaultSourceLabel } from '@/composables/images'
 import { kindLabels, type IntegrationKind } from '@/composables/integrations'
 import { deletionLabel, gb, powerActions, relativeTime, vmTones, type VmInfo } from '@/composables/nodes'
 import { useCrumbs } from '@/composables/useCrumbs'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import type { UsageRange } from '@/composables/telemetry'
 import { Card, CommandBox, KeyValue, KeyValueList, PageHeader, Section, Tag } from '@/ui'
 
 const { t, d, locale } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { org, can } = useOrg()
+const { account, can } = useAccount()
 const { setCrumbs } = useCrumbs()
 
 const vmId = computed(() => String(route.params.vmId))
@@ -45,7 +47,7 @@ const networksOpen = ref(false)
 const disksOpen = ref(false)
 const openOpen = ref(false)
 const egress = ref<{ secrets: number; hosts: string[]; caNotAfter: string | null; trustChanged: boolean } | null>(null)
-const integrations = ref<{ kind: IntegrationKind; scope?: string; teamName?: string; mode?: string }[]>([])
+const integrations = ref<{ kind: IntegrationKind; id?: string; mode?: string }[]>([])
 const usageRange = ref<UsageRange | null>(null)
 const hoverAt = ref<number | null>(null)
 watch(tab, (v) => {
@@ -54,35 +56,32 @@ watch(tab, (v) => {
 const vmLogFilter = { key: 'stream' as const, options: ['service', 'console', 'app', 'system', 'egress'] }
 
 watchEffect(() => {
-  if (vm.value && org.value) setCrumbs(route.path, [{ label: vm.value.name, to: route.path }, { label: t(`vms.tabs.${tab.value}`) }])
+  if (vm.value && account.value) setCrumbs(route.path, [{ label: vm.value.name, to: route.path }, { label: t(`vms.tabs.${tab.value}`) }])
 })
 
-const base = () => `/api/orgs/${org.value?.id}/vms/${vmId.value}`
+const base = () => `/api/accounts/${account.value?.id}/vms/${vmId.value}`
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 async function load() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const [res, eg, ig] = await Promise.all([
       api<VmInfo>(base()),
       api<NonNullable<typeof egress.value>>(`${base()}/egress`).catch(() => null),
       api<{ integrations: typeof integrations.value }>(`${base()}/integrations`).then((r) => r.integrations, () => []),
     ])
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     vm.value = res
     egress.value = eg
     integrations.value = ig
   } catch (e) {
-    if (e instanceof ApiError && e.status === 404) return router.replace(`/orgs/${id}/vms`)
+    if (e instanceof ApiError && e.status === 404) return router.replace(`/accounts/${id}/vms`)
     error.value = message(e)
   }
 }
 
-function integrationLine(i: (typeof integrations.value)[number]) {
-  const scope = i.scope === 'team' ? `${t('env.scopeTeam')} ${i.teamName ?? ''}`.trim() : i.scope && t(i.scope === 'org' ? 'env.scopeOrg' : 'env.scopePrivate')
-  return [kindLabels[i.kind], scope, i.mode].filter(Boolean).join(' · ')
-}
+const integrationLine = (i: (typeof integrations.value)[number]) => [kindLabels[i.kind], i.mode].filter(Boolean).join(' · ')
 
 async function run(fn: () => Promise<void>) {
   busy.value = true
@@ -136,14 +135,14 @@ const setDeleteAfter = (value: string | null) =>
 const remove = () =>
   run(async () => {
     await api(base(), { method: 'DELETE' })
-    router.replace(`/orgs/${org.value?.id}/vms`)
+    router.replace(`/accounts/${account.value?.id}/vms`)
   })
 
 const timer = window.setInterval(() => document.visibilityState === 'visible' && !busy.value && load(), 5000)
 onBeforeUnmount(() => window.clearInterval(timer))
 
 watch(
-  () => [org.value?.id, vmId.value],
+  () => [account.value?.id, vmId.value],
   () => {
     vm.value = null
     egress.value = null
@@ -156,20 +155,21 @@ watch(
 </script>
 
 <template>
-  <template v-if="org">
+  <template v-if="account">
     <p v-if="error && !vm" role="alert" class="load-error">{{ error }}</p>
     <template v-if="vm">
       <PageHeader
         :icon="Box"
         :title="vm.name"
         mono
-        :subtitle="`${vm.owner.name} · ${vm.cpus} vCPU · ${gb(vm.memoryMB)} GB · ${vm.diskGB} GB`"
+        :subtitle="`${vm.createdBy.name} · ${vm.cpus} vCPU · ${gb(vm.memoryMB)} GB · ${vm.diskGB} GB`"
       >
         <template #tags>
           <Tag :tone="vmTones[vm.state]">{{ t(`vms.states.${vm.state}`) }}</Tag>
           <Tag strong>{{ vm.node.name }}</Tag>
           <Tag v-if="vm.deleteAt" tone="warning">{{ deletionLabel(vm.deleteAt, t, locale) }}</Tag>
           <Tag v-if="vm.legacyRuntime" tone="warning">{{ t('vms.legacyRuntime') }}</Tag>
+          <TagList :tags="vm.tags" />
         </template>
         <template #actions>
           <Button variant="accent" :icon="ArrowUpRight" @click="openOpen = true">{{ t('nodes.open') }}</Button>
@@ -184,7 +184,7 @@ watch(
       <Tabs v-model="tab" :tabs="tabs" variant="underline" />
 
       <template v-if="tab === 'overview'">
-        <VMUsage v-if="vm.canTelemetry" :org-id="org.id" :vm="vm" />
+        <VMUsage v-if="vm.canTelemetry" :account-id="account.id" :vm="vm" />
         <Section :label="t('vms.connect')">
           <Card>
             <template v-if="vm.dnsName">
@@ -204,8 +204,8 @@ watch(
           <Section :label="t('vms.details')">
             <Card>
               <KeyValueList>
-                <KeyValue :label="t('vms.owner')">{{ vm.owner.name }}</KeyValue>
-                <KeyValue :label="t('vms.node')"><router-link :to="`/orgs/${org.id}/nodes/${vm.node.id}`">{{ vm.node.name }}</router-link></KeyValue>
+                <KeyValue :label="t('vms.createdBy')">{{ vm.createdBy.name }}</KeyValue>
+                <KeyValue :label="t('vms.node')"><router-link :to="`/accounts/${account.id}/nodes/${vm.node.id}`">{{ vm.node.name }}</router-link></KeyValue>
                 <KeyValue :label="t('vms.image')">
                   <code>{{ vm.imageRef || vm.image || '–' }}</code>
                   <span v-if="vm.imageSource" class="muted">{{ defaultSourceLabel(vm.imageSource, t) }}</span>
@@ -229,18 +229,23 @@ watch(
 
       <template v-if="tab === 'metrics'">
         <TelemetryUsage :url="`${base()}/usage`" :no-data="t('telemetry.noDataVm')" :mem-max="vm!.memoryMB * 2 ** 20" @range="(r) => (usageRange = r)" @hover="(at) => (hoverAt = at)" />
-        <VMProcesses :org-id="org.id" :vm-id="vm!.id" :running="vm!.state === 'running'" />
-        <RouterLink v-if="can('logs:read')" class="muted" :to="`/orgs/${org.id}/logs/vm/${vmId}`">{{ t('logs.openIn') }}</RouterLink>
+        <VMProcesses :account-id="account.id" :vm-id="vm!.id" :running="vm!.state === 'running'" />
+        <RouterLink v-if="can('telemetry:logs:read')" class="muted" :to="`/accounts/${account.id}/logs/vm/${vmId}`">{{ t('logs.openIn') }}</RouterLink>
         <TelemetryLogs v-if="usageRange" :url="`${base()}/logs`" :range="usageRange" :hover-at="hoverAt" :filter="vmLogFilter" />
       </template>
       <VMNetworkingTab v-if="tab === 'networking'" :vm="vm!" :egress="egress" :busy="busy" @edit="networksOpen = true" />
       <VMDisksTab v-if="tab === 'disks'" :vm="vm!" :busy="busy" @edit="disksOpen = true" />
 
       <template v-if="tab === 'snapshots'">
-        <VMSnapshots :org-id="org.id" :vm="vm!" @changed="load" />
+        <VMSnapshots :account-id="account.id" :vm="vm!" @changed="load" />
       </template>
 
       <template v-if="tab === 'settings'">
+        <Section :label="t('tags.title')">
+          <Card>
+            <TagsEditor v-model="vm!.tags" :url="`${base()}/tags`" :disabled="!can('compute:vm:tag')" />
+          </Card>
+        </Section>
         <Section v-if="vm!.canPower" :label="t('vms.autoSuspend')" :description="t('vms.autoSuspendHint')">
           <Card>
             <p class="row">
@@ -285,10 +290,10 @@ watch(
 
       </div>
     </template>
-    <template v-if="vm && org">
-    <OpenVMDialog v-model:open="openOpen" :org-id="org.id" :vm="vm" />
-    <VMNetworksDialog v-model:open="networksOpen" :org-id="org.id" :vm="vm" @saved="load" />
-    <VMDisksDialog v-model:open="disksOpen" :org-id="org.id" :vm="vm" @saved="load" />
+    <template v-if="vm && account">
+    <OpenVMDialog v-model:open="openOpen" :vm="vm" />
+    <VMNetworksDialog v-model:open="networksOpen" :account-id="account.id" :vm="vm" @saved="load" />
+    <VMDisksDialog v-model:open="disksOpen" :account-id="account.id" :vm="vm" @saved="load" />
     <Dialog
       :open="confirmDelete"
       :title="t('vms.deleteTitle')"

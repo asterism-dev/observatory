@@ -8,14 +8,14 @@ import (
 )
 
 const (
-	vmDev = `{"id":"v1","name":"dev","owner":{"kind":"user","id":"u1","name":"Ada Lovelace"},"node":{"id":"n1","name":"pve1"},"state":"running","power":"running","ip":"10.0.0.5","dnsName":"dev.internal","networks":[],"cpus":2,"memoryMB":4096,"diskGB":20,"image":"","legacyRuntime":true,"createdAt":"2026-11-19T13:00:00Z","disks":[],"autoSuspendMinutes":0}`
-	vmWeb = `{"id":"v2","name":"web","owner":{"kind":"team","id":"t1","name":"backend"},"node":{"id":"n1","name":"pve1"},"state":"hibernated","power":"hibernated","dnsName":"web.internal","networks":[{"id":"w1","name":"lan","ip":"10.1.0.4","dnsName":"web.lan.internal"}],"cpus":4,"memoryMB":8192,"diskGB":30,"image":"v3","legacyRuntime":false,"createdAt":"2026-11-10T09:30:00Z","disks":[{"id":"d1","name":"data","mountPath":"/data","sizeGB":50,"state":"ready"}],"autoSuspendMinutes":30,"deleteAt":"2026-11-20T09:30:00Z"}`
+	vmDev = `{"id":"v1","name":"dev","createdBy":{"id":"u1","name":"Ada Lovelace"},"tags":{},"node":{"id":"n1","name":"pve1"},"state":"running","power":"running","ip":"10.0.0.5","dnsName":"dev.internal","networks":[],"cpus":2,"memoryMB":4096,"diskGB":20,"image":"","legacyRuntime":true,"createdAt":"2026-11-19T13:00:00Z","disks":[],"autoSuspendMinutes":0}`
+	vmWeb = `{"id":"v2","name":"web","createdBy":{"id":"u2","name":"Grace Hopper"},"tags":{"env":"prod","team":"web"},"node":{"id":"n1","name":"pve1"},"state":"hibernated","power":"hibernated","dnsName":"web.internal","networks":[{"id":"w1","name":"lan","ip":"10.1.0.4","dnsName":"web.lan.internal"}],"cpus":4,"memoryMB":8192,"diskGB":30,"image":"v3","legacyRuntime":false,"createdAt":"2026-11-10T09:30:00Z","disks":[{"id":"d1","name":"data","mountPath":"/data","sizeGB":50,"state":"ready"}],"autoSuspendMinutes":30,"deleteAt":"2026-11-20T09:30:00Z"}`
 )
 
 func vmHub(t *testing.T, nodes string) (*fakeHub, *cli, func() string, func() string) {
 	h := newFakeHub(t)
 	meOneOrg(h)
-	h.on("GET /api/orgs/o1/vms", 200, `{"vms":[`+vmDev+`,`+vmWeb+`],"creatableOwners":[],"nodes":`+nodes+`}`)
+	h.on("GET /api/accounts/a1/vms", 200, `{"vms":[`+vmDev+`,`+vmWeb+`],"creatableOwners":[],"nodes":`+nodes+`}`)
 	c, out, errb := newTestCLI(t, h)
 	return h, c, out.String, errb.String
 }
@@ -32,33 +32,49 @@ func TestVMListGolden(t *testing.T) {
 
 func TestVMShowGolden(t *testing.T) {
 	h, c, out, _ := vmHub(t, oneNode)
-	h.on("GET /api/orgs/o1/vms/v2", 200, vmWeb)
+	h.on("GET /api/accounts/a1/vms/v2", 200, vmWeb)
 	if code := run(c, []string{"vm", "show", "web"}); code != 0 {
 		t.Fatal(code)
 	}
 	golden(t, "vm-show.golden", out())
 }
 
+func TestVMCreatedByUnknownUser(t *testing.T) {
+	h, _, _, _ := vmHub(t, oneNode)
+	gone := strings.Replace(vmWeb, `{"id":"u2","name":"Grace Hopper"}`, `{"id":"u9","name":""}`, 1)
+	h.on("GET /api/accounts/a1/vms", 200, `{"vms":[`+gone+`],"nodes":`+oneNode+`}`)
+	h.on("GET /api/accounts/a1/vms/v2", 200, gone)
+	h.on("GET /api/orgs/o1/members", 200, `[{"id":"u1","name":"Ada Lovelace"}]`)
+	for _, args := range [][]string{{"vm", "list"}, {"vm", "show", "web"}} {
+		c, out, _ := newTestCLI(t, h)
+		if code := run(c, args); code != 0 {
+			t.Fatal(args, code)
+		}
+		if !strings.Contains(out.String(), "u9") {
+			t.Errorf("%v: no creator fallback in %q", args, out.String())
+		}
+	}
+}
+
 func TestVMCreateBody(t *testing.T) {
 	h, c, _, _ := vmHub(t, oneNode)
-	h.on("GET /api/orgs/o1/teams", 200, `[{"id":"t1","name":"backend"}]`)
-	h.on("POST /api/orgs/o1/vms", 201, vmDev)
-	if code := run(c, []string{"vm", "create", "dev", "--team", "backend", "--cpus", "4", "--memory", "8G", "--disk", "30"}); code != 0 {
+	h.on("POST /api/accounts/a1/vms", 201, vmDev)
+	if code := run(c, []string{"vm", "create", "dev", "--tag", "env=dev", "--tag", "team=web", "--cpus", "4", "--memory", "8G", "--disk", "30"}); code != 0 {
 		t.Fatal(code)
 	}
-	want := `{"name":"dev","owner":{"kind":"team","teamId":"t1"},"nodeId":"n1","cpus":4,"memoryMB":8192,"diskGB":30}`
-	if got := h.calls("POST /api/orgs/o1/vms")[0].Body; got != want {
+	want := `{"name":"dev","nodeId":"n1","cpus":4,"memoryMB":8192,"diskGB":30,"tags":{"env":"dev","team":"web"}}`
+	if got := h.calls("POST /api/accounts/a1/vms")[0].Body; got != want {
 		t.Errorf("body %s, want %s", got, want)
 	}
 }
 
 func TestVMCreateImageFlag(t *testing.T) {
 	h, c, _, _ := vmHub(t, oneNode)
-	h.on("POST /api/orgs/o1/vms", 201, vmDev)
+	h.on("POST /api/accounts/a1/vms", 201, vmDev)
 	if code := run(c, []string{"vm", "create", "dev", "--image", "org/base:v2"}); code != 0 {
 		t.Fatal(code)
 	}
-	if b := h.calls("POST /api/orgs/o1/vms")[0].Body; !strings.Contains(b, `"image":"org/base:v2"`) {
+	if b := h.calls("POST /api/accounts/a1/vms")[0].Body; !strings.Contains(b, `"image":"org/base:v2"`) {
 		t.Errorf("body %s", b)
 	}
 }
@@ -68,21 +84,21 @@ func TestVMCreateSeveralNodes(t *testing.T) {
 	if code := run(c, []string{"vm", "create", "dev"}); code != 2 {
 		t.Fatal(code)
 	}
-	if !strings.Contains(errb(), "several nodes; pass --node: pve1, pve2") || len(h.calls("POST /api/orgs/o1/vms")) != 0 {
+	if !strings.Contains(errb(), "several nodes; pass --node: pve1, pve2") || len(h.calls("POST /api/accounts/a1/vms")) != 0 {
 		t.Errorf("stderr %q", errb())
 	}
-	h.on("POST /api/orgs/o1/vms", 201, vmDev)
+	h.on("POST /api/accounts/a1/vms", 201, vmDev)
 	if code := run(c, []string{"vm", "create", "dev", "--node", "pve2", "--memory", "300M"}); code != 0 {
 		t.Fatal(code)
 	}
-	if b := h.calls("POST /api/orgs/o1/vms")[0].Body; !strings.Contains(b, `"nodeId":"n2"`) || !strings.Contains(b, `"memoryMB":300`) || !strings.Contains(b, `"owner":{"kind":"user"}`) {
+	if b := h.calls("POST /api/accounts/a1/vms")[0].Body; !strings.Contains(b, `"nodeId":"n2"`) || !strings.Contains(b, `"memoryMB":300`) || strings.Contains(b, `"tags"`) {
 		t.Errorf("body %s", b)
 	}
 }
 
 func TestVMCreateInvalidSize(t *testing.T) {
 	h, c, _, errb := vmHub(t, oneNode)
-	h.on("POST /api/orgs/o1/vms", 400, `{"error":"invalid size"}`)
+	h.on("POST /api/accounts/a1/vms", 400, `{"error":"invalid size"}`)
 	if code := run(c, []string{"vm", "create", "dev", "--memory", "300M"}); code != 1 || !strings.Contains(errb(), "invalid size") {
 		t.Errorf("code, stderr %q", errb())
 	}
@@ -117,15 +133,15 @@ func vmState(state, errMsg string) string {
 
 func TestVMCreateWait(t *testing.T) {
 	h, c, out, _ := vmHub(t, oneNode)
-	h.on("POST /api/orgs/o1/vms", 201, vmState("starting", ""))
-	stateSeq(h, "/api/orgs/o1/vms/v1", vmState("starting", ""), vmState("running", ""))
+	h.on("POST /api/accounts/a1/vms", 201, vmState("starting", ""))
+	stateSeq(h, "/api/accounts/a1/vms/v1", vmState("starting", ""), vmState("running", ""))
 	if code := run(c, []string{"vm", "create", "dev", "--wait"}); code != 0 || out() != "VM dev is running.\n" {
 		t.Errorf("%d %q", code, out())
 	}
 
 	h2, c2, _, errb := vmHub(t, oneNode)
-	h2.on("POST /api/orgs/o1/vms", 201, vmState("starting", ""))
-	stateSeq(h2, "/api/orgs/o1/vms/v1", vmState("error", "no space"))
+	h2.on("POST /api/accounts/a1/vms", 201, vmState("starting", ""))
+	stateSeq(h2, "/api/accounts/a1/vms/v1", vmState("error", "no space"))
 	if code := run(c2, []string{"vm", "create", "dev", "--wait"}); code != 1 || !strings.Contains(errb(), "no space") {
 		t.Errorf("%d %q", code, errb())
 	}
@@ -137,11 +153,11 @@ func TestVMPowerEndpoints(t *testing.T) {
 		{"hibernate", "hibernate"}, {"resume", "resume"}, {"start", "start"},
 	} {
 		h, c, _, _ := vmHub(t, oneNode)
-		h.on("POST /api/orgs/o1/vms/v1/"+tc.path, 200, vmDev)
+		h.on("POST /api/accounts/a1/vms/v1/"+tc.path, 200, vmDev)
 		if code := run(c, append([]string{"vm"}, append(strings.Fields(tc.args), "dev")...)); code != 0 {
 			t.Errorf("%s: %d", tc.args, code)
 		}
-		if len(h.calls("POST /api/orgs/o1/vms/v1/"+tc.path)) != 1 {
+		if len(h.calls("POST /api/accounts/a1/vms/v1/"+tc.path)) != 1 {
 			t.Errorf("%s: no POST %s", tc.args, tc.path)
 		}
 	}
@@ -149,8 +165,8 @@ func TestVMPowerEndpoints(t *testing.T) {
 
 func TestVMStartWaitsForRunning(t *testing.T) {
 	h, c, out, _ := vmHub(t, oneNode)
-	h.on("POST /api/orgs/o1/vms/v1/resume", 200, vmDev)
-	stateSeq(h, "/api/orgs/o1/vms/v1", vmState("suspended", ""), vmState("running", ""))
+	h.on("POST /api/accounts/a1/vms/v1/resume", 200, vmDev)
+	stateSeq(h, "/api/accounts/a1/vms/v1", vmState("suspended", ""), vmState("running", ""))
 	if code := run(c, []string{"vm", "resume", "dev", "--wait"}); code != 0 || out() != "VM dev is running.\n" {
 		t.Errorf("%d %q", code, out())
 	}
@@ -158,15 +174,15 @@ func TestVMStartWaitsForRunning(t *testing.T) {
 
 func TestVMRestartSequence(t *testing.T) {
 	h, c, _, _ := vmHub(t, oneNode)
-	h.on("POST /api/orgs/o1/vms/v1/shutdown", 200, vmDev)
-	h.on("POST /api/orgs/o1/vms/v1/start", 200, vmDev)
-	stateSeq(h, "/api/orgs/o1/vms/v1", vmState("running", ""), vmState("stopped", ""))
+	h.on("POST /api/accounts/a1/vms/v1/shutdown", 200, vmDev)
+	h.on("POST /api/accounts/a1/vms/v1/start", 200, vmDev)
+	stateSeq(h, "/api/accounts/a1/vms/v1", vmState("running", ""), vmState("stopped", ""))
 	if code := run(c, []string{"vm", "restart", "dev"}); code != 0 {
 		t.Fatal(code)
 	}
 	var order []string
 	for _, r := range h.reqs {
-		if r.Path != "/api/me" && r.Path != "/api/orgs/o1/vms" {
+		if r.Path != "/api/me" && r.Path != "/api/accounts/a1/vms" {
 			order = append(order, r.Method+" "+r.Path[strings.LastIndex(r.Path, "/")+1:])
 		}
 	}
@@ -175,8 +191,8 @@ func TestVMRestartSequence(t *testing.T) {
 	}
 
 	h2, c2, _, _ := vmHub(t, oneNode)
-	h2.on("GET /api/orgs/o1/vms", 200, `{"vms":[`+vmState("stopped", "")+`],"nodes":[]}`)
-	h2.on("POST /api/orgs/o1/vms/v1/start", 200, vmDev)
+	h2.on("GET /api/accounts/a1/vms", 200, `{"vms":[`+vmState("stopped", "")+`],"nodes":[]}`)
+	h2.on("POST /api/accounts/a1/vms/v1/start", 200, vmDev)
 	if code := run(c2, []string{"vm", "restart", "dev"}); code != 0 {
 		t.Fatal(code)
 	}
@@ -189,12 +205,12 @@ func TestVMRestartSequence(t *testing.T) {
 
 func TestVMDeleteConfirmsAndWaits(t *testing.T) {
 	h, c, out, _ := vmHub(t, oneNode)
-	h.on("DELETE /api/orgs/o1/vms/v1", 204, "")
-	if code := run(c, []string{"vm", "delete", "dev"}); code != 2 || len(h.calls("DELETE /api/orgs/o1/vms/v1")) != 0 {
+	h.on("DELETE /api/accounts/a1/vms/v1", 204, "")
+	if code := run(c, []string{"vm", "delete", "dev"}); code != 2 || len(h.calls("DELETE /api/accounts/a1/vms/v1")) != 0 {
 		t.Fatalf("code %d", code)
 	}
 	stateSeq404 := 0
-	h.onFunc("GET /api/orgs/o1/vms/v1", func(w http.ResponseWriter, r *http.Request) {
+	h.onFunc("GET /api/accounts/a1/vms/v1", func(w http.ResponseWriter, r *http.Request) {
 		stateSeq404++
 		if stateSeq404 < 2 {
 			w.Write([]byte(vmDev))
@@ -218,11 +234,11 @@ func TestVMNotFound(t *testing.T) {
 func TestAutoSuspend(t *testing.T) {
 	for arg, want := range map[string]string{"30": `{"minutes":30}`, "off": `{"minutes":0}`} {
 		h, c, _, _ := vmHub(t, oneNode)
-		h.on("PUT /api/orgs/o1/vms/v1/auto-suspend", 200, vmDev)
+		h.on("PUT /api/accounts/a1/vms/v1/auto-suspend", 200, vmDev)
 		if code := run(c, []string{"vm", "auto-suspend", "dev", arg}); code != 0 {
 			t.Fatal(code)
 		}
-		if got := h.calls("PUT /api/orgs/o1/vms/v1/auto-suspend")[0].Body; got != want {
+		if got := h.calls("PUT /api/accounts/a1/vms/v1/auto-suspend")[0].Body; got != want {
 			t.Errorf("%s: %s", arg, got)
 		}
 	}
@@ -235,7 +251,7 @@ func TestAutoSuspend(t *testing.T) {
 
 func TestVMJSON(t *testing.T) {
 	h, c, out, _ := vmHub(t, oneNode)
-	h.on("GET /api/orgs/o1/vms/v1", 200, `{"id":"v1","name":"dev"}`)
+	h.on("GET /api/accounts/a1/vms/v1", 200, `{"id":"v1","name":"dev"}`)
 	if code := run(c, []string{"vm", "show", "dev", "--json"}); code != 0 || out() != "{\n  \"id\": \"v1\",\n  \"name\": \"dev\"\n}\n" {
 		t.Errorf("%d %q", code, out())
 	}
@@ -243,15 +259,15 @@ func TestVMJSON(t *testing.T) {
 
 func TestVMMetricsEgressIntegrations(t *testing.T) {
 	h, c, out, _ := vmHub(t, oneNode)
-	h.on("GET /api/orgs/o1/vms/v1", 200, `{"id":"v1","name":"dev","usage":{"at":"2026-11-19T14:00:00Z","cpuPercent":12.4,"memUsedMB":1536,"memTotalMB":4096,"diskUsedMB":5120,"diskTotalMB":10240}}`)
-	h.on("GET /api/orgs/o1/vms/v1/egress", 200, `{"secrets":2,"hosts":["api.example.com"],"caNotAfter":null,"trustChanged":false}`)
-	h.on("GET /api/orgs/o1/vms/v1/integrations", 200, `{"integrations":[{"kind":"github","scope":"team","teamName":"backend","mode":"proxy"},{"kind":"claude"}]}`)
+	h.on("GET /api/accounts/a1/vms/v1", 200, `{"id":"v1","name":"dev","usage":{"at":"2026-11-19T14:00:00Z","cpuPercent":12.4,"memUsedMB":1536,"memTotalMB":4096,"diskUsedMB":5120,"diskTotalMB":10240}}`)
+	h.on("GET /api/accounts/a1/vms/v1/egress", 200, `{"secrets":2,"hosts":["api.example.com"],"caNotAfter":null,"trustChanged":false}`)
+	h.on("GET /api/accounts/a1/vms/v1/integrations", 200, `{"integrations":[{"kind":"github","id":"g1","mode":"proxy"},{"kind":"claude"}]}`)
 	for _, sub := range []string{"metrics", "egress", "integrations"} {
 		if code := run(c, []string{"vm", sub, "dev"}); code != 0 {
 			t.Fatalf("%s: %d", sub, code)
 		}
 	}
-	for _, want := range []string{"12%", "1.5 GB / 4 GB", "5 GB / 10 GB", "api.example.com", "team backend", "claude"} {
+	for _, want := range []string{"12%", "1.5 GB / 4 GB", "5 GB / 10 GB", "api.example.com", "github  proxy", "claude  –"} {
 		if !strings.Contains(out(), want) {
 			t.Errorf("missing %q in\n%s", want, out())
 		}
@@ -260,7 +276,7 @@ func TestVMMetricsEgressIntegrations(t *testing.T) {
 
 func TestVMShowLegacyRuntimeHint(t *testing.T) {
 	h, c, out, _ := vmHub(t, oneNode)
-	h.on("GET /api/orgs/o1/vms/v1", 200, vmDev)
+	h.on("GET /api/accounts/a1/vms/v1", 200, vmDev)
 	if code := run(c, []string{"vm", "show", "dev"}); code != 0 {
 		t.Fatal(code)
 	}
@@ -271,7 +287,7 @@ func TestVMShowLegacyRuntimeHint(t *testing.T) {
 
 func TestVMShowVersionDigest(t *testing.T) {
 	h, c, out, _ := vmHub(t, oneNode)
-	h.on("GET /api/orgs/o1/vms/v2", 200, strings.Replace(vmWeb, `"image":"v3"`, `"image":"hub/i/x@sha256:child","imageRef":"org/tools","imageDigest":"sha256:index"`, 1))
+	h.on("GET /api/accounts/a1/vms/v2", 200, strings.Replace(vmWeb, `"image":"v3"`, `"image":"hub/i/x@sha256:child","imageRef":"org/tools","imageDigest":"sha256:index"`, 1))
 	if code := run(c, []string{"vm", "show", "web"}); code != 0 {
 		t.Fatal(code)
 	}

@@ -147,8 +147,11 @@ func TestOrgSelectionPrecedence(t *testing.T) {
 	if o, err := c.currentOrg(); err != nil || o.ID != "o1" {
 		t.Errorf("single org: %+v %v", o, err)
 	}
-	if p, err := c.orgPath("/vms"); err != nil || p != "/api/orgs/o1/vms" {
+	if p, err := c.orgPath("/members"); err != nil || p != "/api/orgs/o1/members" {
 		t.Errorf("orgPath %q %v", p, err)
+	}
+	if p, err := c.accountPath("/vms"); err != nil || p != "/api/accounts/a1/vms" {
+		t.Errorf("accountPath %q %v", p, err)
 	}
 	if n := len(h1.calls("GET /api/me")); n != 1 {
 		t.Errorf("/api/me fetched %d times, want cached", n)
@@ -213,5 +216,73 @@ func TestStoredTokenOnlyForItsHub(t *testing.T) {
 	t.Setenv("OBSERVATORY_TOKEN", "env-tok")
 	if code := run(c, []string{"whoami"}); code != 0 || b.calls("GET /api/me")[0].Auth != "Bearer env-tok" {
 		t.Fatalf("OBSERVATORY_TOKEN is not bound to the stored hub: exit %d", code)
+	}
+}
+
+const meAccountsBody = `{"user":{"id":"u1","email":"ada@example.com","name":"Ada Lovelace","platformAdmin":true},"orgs":[` +
+	`{"id":"o1","name":"ada","personal":true,"role":"owner"},{"id":"o2","name":"acme","personal":false,"role":"member"}],"accounts":[` +
+	`{"id":"a1","orgId":"o1","name":"default","platform":false,"role":"admin","permissions":[]},` +
+	`{"id":"a2","orgId":"o2","name":"default","platform":false,"role":"member","permissions":[]},` +
+	`{"id":"a3","orgId":"o2","name":"infra","platform":false,"role":"admin","permissions":[]},` +
+	`{"id":"p1","orgId":null,"name":"platform","platform":true,"role":"admin","permissions":[]}]}`
+
+func TestAccountSelectionPrecedence(t *testing.T) {
+	h := newFakeHub(t)
+	h.on("GET /api/me", 200, meAccountsBody)
+	for _, tc := range []struct {
+		name          string
+		flagOrg, flag string
+		envOrg, env   string
+		cfgOrg, cfg   string
+		want          string
+		code          int
+	}{
+		{name: "personal default", want: "a1"},
+		{name: "config id", cfg: "a3", want: "a3"},
+		{name: "config name in config org", cfgOrg: "o2", cfg: "infra", want: "a3"},
+		{name: "config org default", cfgOrg: "o2", want: "a2"},
+		{name: "env beats config", env: "default", cfgOrg: "o2", cfg: "a3", want: "a2"},
+		{name: "env name in env org", envOrg: "acme", env: "infra", cfg: "a1", want: "a3"},
+		{name: "flag beats env", flag: "a1", env: "a3", want: "a1"},
+		{name: "flag name in flag org", flagOrg: "acme", flag: "infra", want: "a3"},
+		{name: "flag org overrides config account", flagOrg: "acme", cfg: "a1", want: "a2"},
+		{name: "id implies its org", flag: "a3", cfgOrg: "o1", want: "a3"},
+		{name: "platform account by id", flag: "p1", want: "p1"},
+		{name: "platform account with an org", flagOrg: "acme", flag: "p1", want: "p1"},
+		{name: "unknown account", flag: "nope", code: 5},
+		{name: "id outside the flag org", flagOrg: "ada", flag: "a3", code: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, _ := newTestCLI(t, h)
+			t.Setenv("OBSERVATORY_ORG", tc.envOrg)
+			t.Setenv("OBSERVATORY_ACCOUNT", tc.env)
+			c.cfg.Org, c.cfg.Account = tc.cfgOrg, tc.cfg
+			c.g.org, c.g.account = tc.flagOrg, tc.flag
+			p, err := c.accountPath("/vms")
+			if tc.code != 0 {
+				if exitCode(err) != tc.code {
+					t.Fatalf("path %q err %v, want exit %d", p, err, tc.code)
+				}
+				return
+			}
+			if err != nil || p != "/api/accounts/"+tc.want+"/vms" {
+				t.Fatalf("path %q err %v, want account %s", p, err, tc.want)
+			}
+		})
+	}
+
+	c, _, _ := newTestCLI(t, h)
+	c.cfg.Account = "gone"
+	if _, err := c.accountPath("/vms"); exitCode(err) != 5 || !strings.Contains(err.Error(), `run "observatory account use <account>" or "observatory org use <org>"`) {
+		t.Fatalf("stale config account: %v", err)
+	}
+
+	h.on("GET /api/accounts/a3/vms", 200, `{"vms":[],"nodes":[]}`)
+	c, _, _ = newTestCLI(t, h)
+	if code := run(c, []string{"vm", "list", "--account", "infra", "--org", "acme"}); code != 0 || len(h.calls("GET /api/accounts/a3/vms")) != 1 {
+		t.Fatalf("--account flag: exit %d", code)
+	}
+	if o, err := c.currentOrg(); err != nil || o.ID != "o2" {
+		t.Fatalf("org of the account: %+v %v", o, err)
 	}
 }

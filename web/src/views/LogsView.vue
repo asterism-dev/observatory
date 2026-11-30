@@ -9,11 +9,11 @@ import { api } from '@/api'
 import LogQueryResult from '@/components/LogQueryResult.vue'
 import { filterGroups, groupKey, groupKinds, groupName, groupPath, queryBody, logRange, rangeOptions, retentionSpan, type GroupKind, type LogGroup, type LogGroupList, type LogQueryResult as QueryResult } from '@/composables/logs'
 import { presets, rangeFor } from '@/composables/telemetry'
-import { useOrg } from '@/composables/useOrg'
+import { useAccount } from '@/composables/useAccount'
 import { Card, EmptyState, FilterBar, Page, ResourceList, ResourceRow, Section, Tag } from '@/ui'
 
 const { t, d } = useI18n()
-const { org, can } = useOrg()
+const { account, can } = useAccount()
 const route = useRoute()
 const router = useRouter()
 
@@ -56,12 +56,12 @@ function toggle(g: LogGroup) {
 }
 
 async function run() {
-  if (!org.value) return
+  if (!account.value) return
   running.value = true
   queryError.value = ''
   try {
     const chosen = groups.value.filter((g) => picked.value.has(groupKey(g)))
-    result.value = await api<QueryResult>(`/api/orgs/${org.value.id}/logs/query`, {
+    result.value = await api<QueryResult>(`/api/accounts/${account.value.id}/logs/query`, {
       method: 'POST',
       body: JSON.stringify(queryBody(query.value, chosen, logRange(preset.value, retention.value, new Date(), rangeFor))),
     })
@@ -74,20 +74,20 @@ async function run() {
 }
 
 watch(
-  () => org.value?.id,
+  () => account.value?.id,
   async (id) => {
     groups.value = []
     loaded.value = false
     error.value = ''
-    if (!id || !can('logs:read')) return
+    if (!id || !can('telemetry:logs:read')) return
     try {
-      const list = await api<LogGroupList>(`/api/orgs/${id}/logs/groups`)
-      if (id === org.value?.id) {
+      const list = await api<LogGroupList>(`/api/accounts/${id}/logs/groups`)
+      if (id === account.value?.id) {
         groups.value = list.groups
         retention.value = list.retentionSeconds
       }
     } catch (e) {
-      if (id === org.value?.id) error.value = e instanceof Error ? e.message : String(e)
+      if (id === account.value?.id) error.value = e instanceof Error ? e.message : String(e)
     }
     loaded.value = true
   },
@@ -96,8 +96,8 @@ watch(
 </script>
 
 <template>
-  <Page v-if="org" :icon="ScrollText" :title="t('nav.logs')" :subtitle="t('logs.subtitle')">
-    <EmptyState v-if="!can('logs:read')" :label="t('nav.logs')" :title="t('logs.forbidden')" :text="t('logs.forbiddenText')" />
+  <Page v-if="account" :icon="ScrollText" :title="t('nav.logs')" :subtitle="t('logs.subtitle')">
+    <EmptyState v-if="!can('telemetry:logs:read')" :label="t('nav.logs')" :title="t('logs.forbidden')" :text="t('logs.forbiddenText')" />
     <template v-else>
       <Tabs v-model="tab" :tabs="tabs" variant="underline" />
       <p v-if="error" role="alert">{{ error }}</p>
@@ -111,7 +111,7 @@ watch(
             </template>
           </FilterBar>
           <ResourceList :count="rows.length" :empty="t('logs.noMatch')">
-            <ResourceRow v-for="g in rows" :key="groupKey(g)" :title="groupName(g)" :to="groupPath(org.id, g)">
+            <ResourceRow v-for="g in rows" :key="groupKey(g)" :title="groupName(g)" :to="groupPath(account.id, g)">
               <template #tags>
                 <Tag>{{ t(`logs.kind.${g.kind}`) }}</Tag>
                 <Tag v-if="g.deleted" tone="warning">{{ t('logs.deleted') }}</Tag>

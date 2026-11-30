@@ -17,7 +17,7 @@ interface Process {
   rssBytes: number
 }
 
-const props = defineProps<{ orgId: string; vmId: string; running: boolean }>()
+const props = defineProps<{ accountId: string; vmId: string; running: boolean }>()
 
 const { t } = useI18n()
 const processes = ref<Process[]>([])
@@ -37,7 +37,7 @@ const columns = computed<TableColumn[]>(() => [
 async function load() {
   const gen = ++generation
   try {
-    const res = await api<{ processes: Process[] }>(`/api/orgs/${props.orgId}/vms/${props.vmId}/processes`)
+    const res = await api<{ processes: Process[] }>(`/api/accounts/${props.accountId}/vms/${props.vmId}/processes`)
     if (gen !== generation) return
     processes.value = res.processes
     notRunning.value = false
@@ -59,13 +59,13 @@ onBeforeUnmount(() => {
 })
 
 watch(
-  () => [props.orgId, props.vmId],
+  () => [props.accountId, props.vmId],
   () => {
     processes.value = []
     error.value = ''
   },
 )
-watch([() => props.orgId, () => props.vmId, () => props.running, paused], refresh, { immediate: true })
+watch([() => props.accountId, () => props.vmId, () => props.running, paused], refresh, { immediate: true })
 </script>
 
 <template>

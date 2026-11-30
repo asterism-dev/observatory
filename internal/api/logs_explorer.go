@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -12,7 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/telemetry"
 )
@@ -90,22 +91,22 @@ func (c *logGroupCache) get(org uuid.UUID, now time.Time, load func() ([]telemet
 	return groups, nil
 }
 
-// logsRequest checks telemetry, membership, logs:read and the caller's rate limit; it writes errors itself.
-func (h *api) logsRequest(w http.ResponseWriter, r *http.Request) (org, user uuid.UUID, ok bool) {
+// logsRequest checks telemetry, the account, logs:read and the caller's rate limit; it writes errors itself.
+func (h *api) logsRequest(w http.ResponseWriter, r *http.Request) (acc store.Account, user uuid.UUID, ok bool) {
 	if h.telemetry == nil {
 		writeError(w, http.StatusNotFound, "not found")
-		return org, user, false
+		return acc, user, false
 	}
-	m, ok := h.orgFromPath(w, r)
-	if !ok || !h.authorize(w, r, m.Org.ID, authz.ObjLogs, store.ActionLogsRead) {
-		return org, user, false
+	acc, ok = h.accountFromPath(w, r)
+	if !ok || !h.authorize(w, r, acc.ID, "telemetry:logs:read", policy.NewID("telemetry", acc.ID, "logs", "-"), nil) {
+		return acc, user, false
 	}
 	p, _ := auth.PrincipalFrom(r.Context())
 	if !h.logsLimit.allow(p.User.ID, h.now()) {
 		writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
-		return org, user, false
+		return acc, user, false
 	}
-	return m.Org.ID, p.User.ID, true
+	return acc, p.User.ID, true
 }
 
 // logsSlot takes one of user's query slots and one of the hub's, waiting up to logsHubWait for the latter; the caller calls done.
@@ -157,8 +158,26 @@ func groupFromPath(w http.ResponseWriter, r *http.Request) (telemetry.GroupRef, 
 	return telemetry.GroupRef{Kind: kind, ID: id}, true
 }
 
+// groupInAccount parses {kind}/{id} and resolves the account's groups the caller may read; another group is not found.
+func (h *api) groupInAccount(w http.ResponseWriter, r *http.Request, acc store.Account) (telemetry.GroupRef, bool) {
+	g, ok := groupFromPath(w, r)
+	if !ok {
+		return g, false
+	}
+	groups, err := h.accountLogGroups(r, acc)
+	if err != nil {
+		serverError(w, "log groups", err)
+		return g, false
+	}
+	if _, ok := groups[g]; !ok {
+		writeError(w, http.StatusNotFound, "not found")
+		return g, false
+	}
+	return g, true
+}
+
 func (h *api) listLogGroups(w http.ResponseWriter, r *http.Request) {
-	org, user, ok := h.logsRequest(w, r)
+	acc, user, ok := h.logsRequest(w, r)
 	if !ok {
 		return
 	}
@@ -169,7 +188,7 @@ func (h *api) listLogGroups(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	groups, err := h.logGroups.get(org, h.now(), func() ([]telemetry.LogGroup, error) {
+	groups, err := h.logGroups.get(acc.OrgID, h.now(), func() ([]telemetry.LogGroup, error) {
 		done, err := h.logsSlot(r.Context(), user)
 		if err != nil {
 			return nil, err
@@ -177,68 +196,85 @@ func (h *api) listLogGroups(w http.ResponseWriter, r *http.Request) {
 		defer done()
 		ctx, cancel := context.WithTimeout(r.Context(), logsTimeout)
 		defer cancel()
-		return h.telemetry.LogGroups(ctx, org, h.now().Add(-h.logsRetention))
+		return h.telemetry.LogGroups(ctx, acc.OrgID, h.now().Add(-h.logsRetention))
 	})
 	if err != nil {
 		logsError(w, err)
 		return
 	}
-	names, err := h.liveLogGroupNames(r.Context(), org)
+	names, err := h.accountLogGroups(r, acc)
 	if err != nil {
-		serverError(w, "log group names", err)
+		serverError(w, "log groups", err)
 		return
 	}
 	out := []logGroupJSON{}
 	for _, g := range groups {
-		if kind != "" && g.Kind != kind {
+		n, ok := names[telemetry.GroupRef{Kind: g.Kind, ID: g.ID}]
+		if !ok || (kind != "" && g.Kind != kind) {
 			continue
 		}
-		name, live := names[telemetry.GroupRef{Kind: g.Kind, ID: g.ID}]
-		if !live {
-			name = g.Name
-		}
-		out = append(out, logGroupJSON{Kind: g.Kind, ID: g.ID, Name: name, Deleted: !live, Streams: g.Streams, LastAt: g.LastAt})
+		out = append(out, logGroupJSON{Kind: g.Kind, ID: g.ID, Name: n.name, Deleted: !n.live, Streams: g.Streams, LastAt: g.LastAt})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"retentionSeconds": int64(h.logsRetention.Seconds()), "groups": out})
 }
 
-// liveLogGroupNames maps the org's VMs (builders included), nodes and images in Postgres to their current names.
-func (h *api) liveLogGroupNames(ctx context.Context, org uuid.UUID) (map[telemetry.GroupRef]string, error) {
-	names := map[telemetry.GroupRef]string{}
-	vms, err := h.store.VMs(ctx, org)
+type logGroupName struct {
+	name string
+	live bool
+}
+
+// accountLogGroups names the account's VMs (builders and deleted ones included), nodes and images whose logs the caller may read.
+func (h *api) accountLogGroups(r *http.Request, acc store.Account) (map[telemetry.GroupRef]logGroupName, error) {
+	ctx := r.Context()
+	out := map[telemetry.GroupRef]logGroupName{}
+	add := func(kind telemetry.GroupKind, id uuid.UUID, name string, live bool, action string, pid policy.ID, rc policy.Context) {
+		if h.can(r, acc.ID, action, pid, rc) {
+			out[telemetry.GroupRef{Kind: kind, ID: id}] = logGroupName{name, live}
+		}
+	}
+	history, err := h.store.VMHistory(ctx, acc.ID)
 	if err != nil {
 		return nil, err
 	}
-	builders, err := h.store.BuilderVMs(ctx, org)
+	for _, v := range history {
+		add(telemetry.KindVM, v.ID, v.Name, false, "compute:vm:metrics", policy.NewID("compute", acc.ID, "vm", v.ID.String()), nil)
+	}
+	vms, err := h.store.AccountVMs(ctx, acc.ID)
+	if err != nil {
+		return nil, err
+	}
+	builders, err := h.store.BuilderVMs(ctx, acc.OrgID)
 	if err != nil {
 		return nil, err
 	}
 	for _, v := range append(vms, builders...) {
-		names[telemetry.GroupRef{Kind: telemetry.KindVM, ID: v.ID}] = v.Name
+		if v.AccountID == acc.ID {
+			add(telemetry.KindVM, v.ID, v.Name, true, "compute:vm:metrics", vmID(v), resourceContext(v.Tags, v.CreatedBy))
+		}
 	}
-	nodes, err := h.store.Nodes(ctx, org)
+	nodes, err := h.store.AccountNodes(ctx, acc.ID)
 	if err != nil {
 		return nil, err
 	}
 	for _, n := range nodes {
-		names[telemetry.GroupRef{Kind: telemetry.KindNode, ID: n.ID}] = n.Name
+		add(telemetry.KindNode, n.ID, n.Name, true, "compute:node:metrics", nodeID(n), resourceContext(n.Tags, n.CreatedBy))
 	}
-	images, err := h.store.ListImages(ctx, org)
+	images, err := h.store.AccountImages(ctx, acc.ID)
 	if err != nil {
 		return nil, err
 	}
 	for _, img := range images {
-		names[telemetry.GroupRef{Kind: telemetry.KindImage, ID: img.ID}] = img.Name
+		add(telemetry.KindImage, img.ID, img.Name, true, "images:image:read", imageID(img), resourceContext(img.Tags, img.CreatedBy))
 	}
-	return names, nil
+	return out, nil
 }
 
 func (h *api) listLogStreams(w http.ResponseWriter, r *http.Request) {
-	org, user, ok := h.logsRequest(w, r)
+	acc, user, ok := h.logsRequest(w, r)
 	if !ok {
 		return
 	}
-	g, ok := groupFromPath(w, r)
+	g, ok := h.groupInAccount(w, r, acc)
 	if !ok {
 		return
 	}
@@ -250,25 +286,20 @@ func (h *api) listLogStreams(w http.ResponseWriter, r *http.Request) {
 	defer done()
 	ctx, cancel := context.WithTimeout(r.Context(), logsTimeout)
 	defer cancel()
-	streams, err := h.telemetry.LogGroupStreams(ctx, org, g, h.now().Add(-h.logsRetention))
+	streams, err := h.telemetry.LogGroupStreams(ctx, acc.OrgID, g, h.now().Add(-h.logsRetention))
 	if err != nil {
 		logsError(w, err)
 		return
 	}
 	builds := map[string]store.ImageBuild{}
 	if g.Kind == telemetry.KindImage {
-		if _, err := h.store.Image(r.Context(), org, g.ID); err == nil {
-			bs, err := h.store.ImageBuilds(r.Context(), g.ID)
-			if err != nil {
-				serverError(w, "image builds", err)
-				return
-			}
-			for _, b := range bs {
-				builds[b.ID.String()] = b
-			}
-		} else if !errors.Is(err, store.ErrNotFound) {
-			serverError(w, "image", err)
+		bs, err := h.store.ImageBuilds(r.Context(), g.ID)
+		if err != nil {
+			serverError(w, "image builds", err)
 			return
+		}
+		for _, b := range bs {
+			builds[b.ID.String()] = b
 		}
 	}
 	out := make([]logStreamJSON, 0, len(streams))
@@ -284,7 +315,7 @@ func (h *api) listLogStreams(w http.ResponseWriter, r *http.Request) {
 
 // logEntriesQuery parses the detail-page log filters plus the group's stream; it writes errors itself.
 func (h *api) logEntriesQuery(w http.ResponseWriter, r *http.Request) (q telemetry.LogQuery, user uuid.UUID, ok bool) {
-	org, user, ok := h.logsRequest(w, r)
+	acc, user, ok := h.logsRequest(w, r)
 	if !ok {
 		return q, user, false
 	}
@@ -306,7 +337,10 @@ func (h *api) logEntriesQuery(w http.ResponseWriter, r *http.Request) (q telemet
 		writeError(w, http.StatusBadRequest, "invalid stream")
 		return q, user, false
 	}
-	q = h.telemetry.GroupLogQuery(org, g, stream)
+	if _, ok := h.groupInAccount(w, r, acc); !ok {
+		return q, user, false
+	}
+	q = h.telemetry.GroupLogQuery(acc.OrgID, g, stream)
 	q.Text, q.Level, q.Fields = f.Text, f.Level, f.Fields
 	return q, user, true
 }
@@ -372,7 +406,7 @@ func (h *api) tailLogEntries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *api) queryLogs(w http.ResponseWriter, r *http.Request) {
-	org, user, ok := h.logsRequest(w, r)
+	acc, user, ok := h.logsRequest(w, r)
 	if !ok {
 		return
 	}
@@ -402,6 +436,20 @@ func (h *api) queryLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		refs = append(refs, telemetry.GroupRef{Kind: kind, ID: g.ID})
 	}
+	allowed, err := h.accountLogGroups(r, acc)
+	if err != nil {
+		serverError(w, "log groups", err)
+		return
+	}
+	for _, g := range refs {
+		if _, ok := allowed[g]; !ok {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+	}
+	if len(refs) == 0 {
+		refs = slices.Collect(maps.Keys(allowed))
+	}
 	to := h.now()
 	if body.To != nil {
 		to = *body.To
@@ -424,7 +472,7 @@ func (h *api) queryLogs(w http.ResponseWriter, r *http.Request) {
 	defer done()
 	ctx, cancel := context.WithTimeout(r.Context(), logsTimeout)
 	defer cancel()
-	res, err := h.telemetry.ExplorerQuery(ctx, org, refs, body.Query, from, to, body.Limit)
+	res, err := h.telemetry.ExplorerQuery(ctx, acc.OrgID, refs, body.Query, from, to, body.Limit)
 	if err != nil {
 		logsError(w, err)
 		return

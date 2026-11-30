@@ -32,7 +32,7 @@ type copiedBuild struct {
 	partial       string
 }
 
-// buildLogCopier copies the log chunks of org and team image builds to the log store; Postgres stays the record.
+// buildLogCopier copies the log chunks of image builds to the log store; Postgres stays the record.
 type buildLogCopier struct {
 	w     *telemetry.LogWriter
 	store *store.Store
@@ -112,12 +112,12 @@ func (c *buildLogCopier) state(ctx context.Context, b store.ImageBuild) *copiedB
 	case err != nil:
 		slog.Warn("build log copy: image lookup", "build", b.ID, "err", err)
 		return nil
-	case img.Scope == store.EnvScopeOrg || img.Scope == store.EnvScopeTeam:
+	default:
 		resource = []*commonpb.KeyValue{
 			attr("observatory.org", img.OrgID.String()),
+			attr("observatory.account", img.AccountID.String()),
 			attr("observatory.image", img.ID.String()),
 			attr("observatory.image_name", img.Name),
-			attr("observatory.image_scope", string(img.Scope)),
 			attr("observatory.build", b.ID.String()),
 			attr("observatory.stream", "build"),
 			attr("service.name", "observatory-builder"),

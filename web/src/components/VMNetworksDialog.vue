@@ -13,7 +13,7 @@ interface Network {
   canUse: boolean
 }
 
-const props = defineProps<{ open: boolean; orgId: string; vm: VmInfo }>()
+const props = defineProps<{ open: boolean; accountId: string; vm: VmInfo }>()
 const emit = defineEmits<{ 'update:open': [boolean]; saved: [] }>()
 
 const { t } = useI18n()
@@ -31,7 +31,7 @@ watch(
     error.value = ''
     selected.value = props.vm.networks.map((n) => n.id)
     try {
-      networks.value = await api<Network[]>(`/api/orgs/${props.orgId}/networks`)
+      networks.value = await api<Network[]>(`/api/accounts/${props.accountId}/networks`)
     } catch (e) {
       error.value = e instanceof Error ? e.message : String(e)
     }
@@ -49,7 +49,7 @@ async function save(restartAllowed: boolean) {
   busy.value = true
   error.value = ''
   try {
-    await api(`/api/orgs/${props.orgId}/vms/${props.vm.id}/networks`, {
+    await api(`/api/accounts/${props.accountId}/vms/${props.vm.id}/networks`, {
       method: 'PUT',
       body: JSON.stringify({ networkIds: selected.value, restartAllowed }),
     })

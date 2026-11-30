@@ -4,13 +4,14 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
 import { api } from '@/api'
+import { accountPath } from '@/composables/account'
 import { useMe } from '@/composables/useMe'
 import { Card } from '@/ui'
 
 const { t } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { load, selectOrg } = useMe()
+const { me, load, selectOrg, selectAccount } = useMe()
 
 const error = ref('')
 
@@ -22,7 +23,9 @@ onMounted(async () => {
     })
     await load()
     selectOrg(orgId)
-    await router.replace(`/orgs/${orgId}/dashboard`)
+    const joined = me.value?.accounts.find((a) => a.orgId === orgId)
+    if (joined) selectAccount(joined.id)
+    await router.replace(joined ? accountPath(joined.id, 'dashboard') : `/orgs/${orgId}/settings`)
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
   }

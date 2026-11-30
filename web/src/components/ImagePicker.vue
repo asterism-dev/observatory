@@ -7,7 +7,7 @@ import { api } from '@/api'
 import type { Image } from '@/composables/images'
 
 const model = defineModel<string>({ required: true })
-const props = defineProps<{ orgId: string; defaultLabel?: string; disabled?: boolean }>()
+const props = defineProps<{ accountId: string; defaultLabel?: string; disabled?: boolean }>()
 
 const { t } = useI18n()
 const images = ref<Image[]>([])
@@ -18,16 +18,16 @@ const options = computed(() => [
   ...images.value.flatMap((img) =>
     img.platform
       ? [{ value: img.ref, label: img.ref }]
-      : Object.keys(img.tags)
+      : Object.keys(img.versionTags)
           .sort((a, b) => (a === 'latest' ? -1 : b === 'latest' ? 1 : a.localeCompare(b)))
           .map((tag) => (tag === 'latest' ? { value: img.ref, label: `${img.ref}:latest` } : { value: `${img.ref}:${tag}`, label: `${img.ref}:${tag}` })),
   ),
 ])
 
 watch(
-  () => props.orgId,
+  () => props.accountId,
   async (id) => {
-    images.value = await api<Image[]>(`/api/orgs/${id}/images`).catch(() => [])
+    images.value = await api<Image[]>(`/api/accounts/${id}/images`).catch(() => [])
   },
   { immediate: true },
 )

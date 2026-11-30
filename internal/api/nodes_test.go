@@ -14,7 +14,7 @@ import (
 	"github.com/asterism-dev/observatory/internal/version"
 )
 
-func nodesPath(org uuid.UUID) string { return "/api/orgs/" + org.String() + "/nodes" }
+func (e *env) nodesPath(org uuid.UUID) string { return accNodesPath(e.orgAccount(org)) }
 
 type nodeCreated struct {
 	Node           struct{ ID, Name, State string }
@@ -23,7 +23,7 @@ type nodeCreated struct {
 
 func (e *env) createNode(tok string, org uuid.UUID, name string) nodeCreated {
 	e.t.Helper()
-	rec := e.send("POST", nodesPath(org), tok, `{"name":"`+name+`"}`)
+	rec := e.send("POST", e.nodesPath(org), tok, `{"name":"`+name+`"}`)
 	if rec.Code != 201 {
 		e.t.Fatalf("create node: %d %s", rec.Code, rec.Body.String())
 	}
@@ -61,7 +61,7 @@ func TestNodeLifecycleAndAudit(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 	token := tokenOf(c.InstallCommand)
-	if rec := e.send("POST", nodesPath(org), tok, `{"name":"n1"}`); rec.Code != 409 {
+	if rec := e.send("POST", e.nodesPath(org), tok, `{"name":"n1"}`); rec.Code != 409 {
 		t.Fatalf("duplicate name: %d", rec.Code)
 	}
 
@@ -82,14 +82,14 @@ func TestNodeLifecycleAndAudit(t *testing.T) {
 		ID, Name, State      string
 		CanUpdate, CanDelete bool
 	}
-	decode(t, e.do("GET", nodesPath(org), tok), &list)
+	decode(t, e.do("GET", e.nodesPath(org), tok), &list)
 	if len(list) != 1 || list[0].State != "offline" || !list[0].CanUpdate || !list[0].CanDelete {
 		t.Fatalf("%+v", list)
 	}
-	if rec := e.send("PATCH", nodesPath(org)+"/"+c.Node.ID, tok, `{"name":"n2"}`); rec.Code != 204 {
+	if rec := e.send("PATCH", e.nodesPath(org)+"/"+c.Node.ID, tok, `{"name":"n2"}`); rec.Code != 204 {
 		t.Fatalf("rename: %d", rec.Code)
 	}
-	rec = e.do("POST", nodesPath(org)+"/"+c.Node.ID+"/credential", tok)
+	rec = e.do("POST", e.nodesPath(org)+"/"+c.Node.ID+"/credential", tok)
 	if rec.Code != 200 {
 		t.Fatalf("credential: %d %s", rec.Code, rec.Body.String())
 	}
@@ -98,7 +98,7 @@ func TestNodeLifecycleAndAudit(t *testing.T) {
 	if e.enroll(tokenOf(regen.InstallCommand)).Code != 200 {
 		t.Fatal("re-enroll after revoke")
 	}
-	if rec := e.do("DELETE", nodesPath(org)+"/"+c.Node.ID, tok); rec.Code != 204 {
+	if rec := e.do("DELETE", e.nodesPath(org)+"/"+c.Node.ID, tok); rec.Code != 204 {
 		t.Fatalf("delete: %d", rec.Code)
 	}
 
@@ -125,7 +125,7 @@ func TestRegeneratePendingNodeAuditedAsUpdate(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	c := e.createNode(tok, org, "n1")
-	if rec := e.do("POST", nodesPath(org)+"/"+c.Node.ID+"/credential", tok); rec.Code != 200 {
+	if rec := e.do("POST", e.nodesPath(org)+"/"+c.Node.ID+"/credential", tok); rec.Code != 200 {
 		t.Fatalf("credential: %d %s", rec.Code, rec.Body.String())
 	}
 	if es := e.audit("node:revoke"); len(es) != 0 {
@@ -154,29 +154,30 @@ func TestNodePermissionsAndIsolation(t *testing.T) {
 	org := e.createOrg(ownerTok, "Acme")
 	other := e.createOrg(eveTok, "Other")
 	e.addMember(org, bob, store.RoleMember)
+	e.bindAccount(e.orgAccount(org), bob, "member")
 	n := e.createNode(ownerTok, org, "n1")
 	id := n.Node.ID
 
-	if rec := e.send("POST", nodesPath(org), bobTok, `{"name":"x"}`); rec.Code != 403 {
+	if rec := e.send("POST", e.nodesPath(org), bobTok, `{"name":"x"}`); rec.Code != 403 {
 		t.Fatalf("member create: %d", rec.Code)
 	}
-	if len(e.audit("node:create")) == 0 || e.audit("node:create")[0].Result != store.ResultDenied {
-		t.Fatalf("denied create not audited first: %+v", e.audit("node:create"))
+	if es := e.audit("compute:node:create"); len(es) != 1 || es[0].Result != store.ResultDenied {
+		t.Fatalf("denied create not audited: %+v", es)
 	}
 	for _, c := range [][2]string{{"PATCH", ""}, {"POST", "/credential"}, {"DELETE", ""}} {
-		if rec := e.send(c[0], nodesPath(org)+"/"+id+c[1], bobTok, `{"name":"x"}`); rec.Code != 403 {
+		if rec := e.send(c[0], e.nodesPath(org)+"/"+id+c[1], bobTok, `{"name":"x"}`); rec.Code != 403 {
 			t.Fatalf("member %s%s: %d", c[0], c[1], rec.Code)
 		}
 	}
-	if rec := e.do("GET", nodesPath(org)+"/"+id, bobTok); rec.Code != 200 {
+	if rec := e.do("GET", e.nodesPath(org)+"/"+id, bobTok); rec.Code != 200 {
 		t.Fatalf("member read: %d", rec.Code)
 	}
 
-	if rec := e.do("GET", nodesPath(org), eveTok); rec.Code != 404 {
+	if rec := e.do("GET", e.nodesPath(org), eveTok); rec.Code != 404 {
 		t.Fatalf("outsider list: %d", rec.Code)
 	}
 	for _, c := range [][2]string{{"GET", ""}, {"PATCH", ""}, {"POST", "/credential"}, {"DELETE", ""}} {
-		if rec := e.send(c[0], nodesPath(other)+"/"+id+c[1], eveTok, `{"name":"x"}`); rec.Code != 404 {
+		if rec := e.send(c[0], e.nodesPath(other)+"/"+id+c[1], eveTok, `{"name":"x"}`); rec.Code != 404 {
 			t.Fatalf("other org node %s%s: %d", c[0], c[1], rec.Code)
 		}
 	}
@@ -188,7 +189,7 @@ func TestNodeJSONShowsUnderlay(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	id := e.enrolledNode(tok, org, "n1")
 	read := func() (n struct{ Underlay *underlayJSON }) {
-		decode(t, e.do("GET", nodesPath(org)+"/"+id, tok), &n)
+		decode(t, e.do("GET", e.nodesPath(org)+"/"+id, tok), &n)
 		return
 	}
 	if read().Underlay != nil {
@@ -213,7 +214,7 @@ func TestNodeJSONShowsQuarantine(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	id := e.enrolledNode(tok, org, "n1")
 	read := func() (n struct{ Quarantined bool }) {
-		decode(t, e.do("GET", nodesPath(org)+"/"+id, tok), &n)
+		decode(t, e.do("GET", e.nodesPath(org)+"/"+id, tok), &n)
 		return
 	}
 	if read().Quarantined {
@@ -233,9 +234,10 @@ func TestNodeJSONImage(t *testing.T) {
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(tok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
+	e.bindAccount(e.orgAccount(org), bob, "member")
 	id := e.enrolledNode(tok, org, "n1")
 	read := func() (n struct{ Image *proto.ImageStatus }) {
-		decode(t, e.do("GET", nodesPath(org)+"/"+id, bobTok), &n)
+		decode(t, e.do("GET", e.nodesPath(org)+"/"+id, bobTok), &n)
 		return
 	}
 	if read().Image != nil {
@@ -256,7 +258,7 @@ func TestNodeJSONHypervisor(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	id := e.enrolledNode(tok, org, "n1")
 	read := func() (n struct{ Hypervisor *proto.Hypervisor }) {
-		decode(t, e.do("GET", nodesPath(org)+"/"+id, tok), &n)
+		decode(t, e.do("GET", e.nodesPath(org)+"/"+id, tok), &n)
 		return
 	}
 	if read().Hypervisor != nil {
@@ -285,7 +287,7 @@ func TestNodeJSONOutdated(t *testing.T) {
 			t.Fatal(err)
 		}
 		var n struct{ Outdated bool }
-		decode(t, e.do("GET", nodesPath(org)+"/"+id, tok), &n)
+		decode(t, e.do("GET", e.nodesPath(org)+"/"+id, tok), &n)
 		if n.Outdated != want {
 			t.Errorf("node version %q: outdated %v, want %v", v, n.Outdated, want)
 		}

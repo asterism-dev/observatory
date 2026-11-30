@@ -1,6 +1,7 @@
 name:         web
 state:        hibernated
-owner:        team backend
+created by:   Grace Hopper
+tags:         env=prod, team=web
 node:         pve1
 size:         4 vCPU · 8 GB · 30 GB
 dns:          web.internal

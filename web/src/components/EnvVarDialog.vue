@@ -1,30 +1,35 @@
 <script setup lang="ts">
-import { Button, Checkbox, Dialog, Select, Textarea, TextInput } from '@asterism-dev/lumen'
+import { Button, Checkbox, Dialog, Textarea, TextInput } from '@asterism-dev/lumen'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { api, ApiError } from '@/api'
-import { invalidHost, parseHosts, scopeKey, scopeLabel, scopeRef, type EnvVar, type WritableScope } from '@/composables/envScopes'
+import TagsEditor from '@/components/TagsEditor.vue'
+import { invalidHost, parseHosts, type EnvVar } from '@/composables/env'
+import { useAccount } from '@/composables/useAccount'
+import { userTags, type Tags } from '@/composables/tags'
 
-const props = defineProps<{ open: boolean; orgId: string; scopes: WritableScope[]; editing: EnvVar | null }>()
+const props = defineProps<{ open: boolean; accountId: string; editing: EnvVar | null }>()
 const emit = defineEmits<{ 'update:open': [boolean]; saved: []; conflict: [] }>()
 
 const { t } = useI18n()
 const name = ref('')
 const value = ref('')
 const secret = ref(false)
-const scope = ref('')
+const tags = ref<Tags>({})
+const tagsValid = ref(true)
 const busy = ref(false)
 const error = ref('')
 const hostsText = ref('')
 const confirmUnbind = ref(false)
 
-const options = computed(() => props.scopes.map((s) => ({ value: scopeKey(s), label: scopeLabel(s, t) })))
 const lockedSecret = computed(() => props.editing?.kind === 'secret')
 const hosts = computed(() => parseHosts(hostsText.value))
 const wasBound = computed(() => (props.editing?.hosts.length ?? 0) > 0)
 const hostsChanged = computed(() => !props.editing || hosts.value.join('\n') !== [...props.editing.hosts].sort().join('\n'))
 const tooMany = computed(() => secret.value && hosts.value.length > 10)
+const { can } = useAccount()
+const canTag = computed(() => can('secrets:env:tag'))
 const badHost = computed(() => (secret.value ? invalidHost(hosts.value) : undefined))
 const unbinding = computed(() => secret.value && wasBound.value && hosts.value.length === 0)
 const firstBinding = computed(() => secret.value && !wasBound.value && hosts.value.length > 0)
@@ -39,7 +44,7 @@ watch(
     name.value = props.editing?.name ?? ''
     value.value = props.editing?.value ?? ''
     secret.value = props.editing ? props.editing.kind === 'secret' : false
-    scope.value = options.value[0]?.value ?? ''
+    tags.value = userTags(props.editing?.tags)
   },
 )
 
@@ -56,13 +61,13 @@ async function save() {
       const body: Record<string, unknown> = { name: name.value.trim(), kind }
       if (value.value !== '' || !lockedSecret.value) body.value = value.value
       if (secret.value && hostsChanged.value) body.hosts = hosts.value
-      await api(`/api/orgs/${props.orgId}/env/${props.editing.id}`, { method: 'PATCH', body: JSON.stringify(body) })
+      await api(`/api/accounts/${props.accountId}/env/${props.editing.id}`, { method: 'PATCH', body: JSON.stringify(body) })
+      if (canTag.value && JSON.stringify(tags.value) !== JSON.stringify(userTags(props.editing.tags)))
+        await api(`/api/accounts/${props.accountId}/env/${props.editing.id}/tags`, { method: 'PUT', body: JSON.stringify({ tags: tags.value }) })
     } else {
-      const target = props.scopes.find((s) => scopeKey(s) === scope.value)
-      if (!target) return
-      await api(`/api/orgs/${props.orgId}/env`, {
+      await api(`/api/accounts/${props.accountId}/env`, {
         method: 'POST',
-        body: JSON.stringify({ name: name.value.trim(), value: value.value, kind, ...(secret.value ? { hosts: hosts.value } : {}), ...scopeRef(target) }),
+        body: JSON.stringify({ name: name.value.trim(), value: value.value, kind, ...(secret.value ? { hosts: hosts.value } : {}), tags: tags.value }),
       })
     }
     emit('saved')
@@ -86,7 +91,6 @@ async function save() {
       :aria-label="t('env.value')"
       :placeholder="lockedSecret ? t('env.unchanged') : t('env.value')"
     />
-    <Select v-if="!editing" v-model="scope" :options="options" :aria-label="t('env.scope')" />
     <Checkbox :model-value="secret" :disabled="lockedSecret" @update:model-value="(v) => (secret = v === true)">
       {{ t('env.makeSecret') }}
     </Checkbox>
@@ -104,10 +108,12 @@ async function save() {
       <p v-if="firstBinding && editing">{{ t('env.restartNote') }}</p>
       <p v-if="confirmUnbind" role="alert">{{ t('env.unbindBody') }}</p>
     </template>
+    <span>{{ t('tags.title') }}</span>
+    <TagsEditor v-model="tags" v-model:valid="tagsValid" :disabled="!canTag" />
     <p v-if="error" role="alert">{{ error }}</p>
     <template #actions>
       <Button :disabled="busy" @click="emit('update:open', false)">{{ t('profile.cancel') }}</Button>
-      <Button variant="accent" :disabled="busy || !name.trim() || (!editing && !scope) || !!badHost || tooMany" @click="save">{{ confirmUnbind ? t('env.unbindConfirm') : t('env.save') }}</Button>
+      <Button variant="accent" :disabled="busy || !name.trim() || !tagsValid || !!badHost || tooMany" @click="save">{{ confirmUnbind ? t('env.unbindConfirm') : t('env.save') }}</Button>
     </template>
   </Dialog>
 </template>

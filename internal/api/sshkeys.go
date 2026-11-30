@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -25,12 +24,12 @@ func toSSHKeyJSON(k store.SSHKey) sshKeyJSON {
 }
 
 func sshKeyAudit(r *http.Request, action string, k store.SSHKey) store.AuditEntry {
-	e := auditEntry(r, nil, action, authz.UserSubject(k.UserID)+"/ssh-keys/"+k.ID.String(), store.ResultAllowed)
+	e := auditEntry(r, nil, action, "user:"+k.UserID.String()+"/ssh-keys/"+k.ID.String(), store.ResultAllowed)
 	e.Details = map[string]any{"name": k.Name, "fingerprint": k.Fingerprint}
 	return e
 }
 
-// notifyUserOrgs re-pushes every org of user, since its keys reach the VMs it owns or shares through teams.
+// notifyUserOrgs re-pushes every org of user, since its keys reach the VMs of every account it is bound in.
 func (h *api) notifyUserOrgs(r *http.Request, user uuid.UUID) {
 	ms, err := h.store.Memberships(r.Context(), user)
 	if err != nil {

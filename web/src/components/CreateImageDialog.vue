@@ -1,23 +1,24 @@
 <script setup lang="ts">
-import { Button, Dialog, Select, Textarea, TextInput } from '@asterism-dev/lumen'
+import { Button, Dialog, Textarea, TextInput } from '@asterism-dev/lumen'
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { api } from '@/api'
-import { scopeKey, scopeLabel, scopeRef, type WritableScope } from '@/composables/envScopes'
+import TagsEditor from '@/components/TagsEditor.vue'
+import type { Tags } from '@/composables/tags'
 
-const props = defineProps<{ open: boolean; orgId: string; scopes: WritableScope[] }>()
+const props = defineProps<{ open: boolean; accountId: string }>()
 const emit = defineEmits<{ 'update:open': [boolean]; created: [string] }>()
 
 const { t } = useI18n()
 const namePattern = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
 const name = ref('')
 const description = ref('')
-const scope = ref('')
+const tags = ref<Tags>({})
+const tagsValid = ref(true)
 const busy = ref(false)
 const error = ref('')
 
-const options = computed(() => props.scopes.map((s) => ({ value: scopeKey(s), label: scopeLabel(s, t) })))
 const nameValid = computed(() => namePattern.test(name.value))
 
 watch(
@@ -26,20 +27,18 @@ watch(
     if (!o) return
     name.value = ''
     description.value = ''
-    scope.value = options.value[0]?.value ?? ''
+    tags.value = {}
     error.value = ''
   },
 )
 
 async function create() {
-  const target = props.scopes.find((s) => scopeKey(s) === scope.value)
-  if (!target) return
   busy.value = true
   error.value = ''
   try {
-    const res = await api<{ id: string }>(`/api/orgs/${props.orgId}/images`, {
+    const res = await api<{ id: string }>(`/api/accounts/${props.accountId}/images`, {
       method: 'POST',
-      body: JSON.stringify({ name: name.value, description: description.value.trim(), ...scopeRef(target) }),
+      body: JSON.stringify({ name: name.value, description: description.value.trim(), tags: tags.value }),
     })
     emit('update:open', false)
     emit('created', res.id)
@@ -63,15 +62,13 @@ async function create() {
         {{ t('images.description') }}
         <Textarea v-model="description" :aria-label="t('images.description')" />
       </label>
-      <label>
-        {{ t('images.visibility') }}
-        <Select v-model="scope" :options="options" :aria-label="t('images.visibility')" />
-      </label>
+      <span>{{ t('tags.title') }}</span>
+      <TagsEditor v-model="tags" v-model:valid="tagsValid" />
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <template #actions>
       <Button :disabled="busy" @click="emit('update:open', false)">{{ t('profile.cancel') }}</Button>
-      <Button variant="accent" :disabled="busy || !nameValid || !scope" @click="create">{{ t('images.create') }}</Button>
+      <Button variant="accent" :disabled="busy || !nameValid || !tagsValid" @click="create">{{ t('images.create') }}</Button>
     </template>
   </Dialog>
 </template>

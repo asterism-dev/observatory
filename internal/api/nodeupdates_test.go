@@ -16,7 +16,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashicorp/yamux"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/version"
@@ -29,7 +28,9 @@ func hubVersion(t *testing.T, v string) {
 	t.Cleanup(func() { version.Version = old })
 }
 
-func updatesPath(org uuid.UUID) string { return "/api/orgs/" + org.String() + "/node-updates" }
+func (e *env) updatesPath(org uuid.UUID) string {
+	return "/api/accounts/" + e.orgAccount(org).String() + "/node-updates"
+}
 
 // onlineNode enrolls a node and keeps it connected with the given version and hypervisor.
 func (e *env) onlineNode(by store.User, org uuid.UUID, name, ver string, hv *proto.Hypervisor) store.Node {
@@ -113,10 +114,10 @@ func TestNodeUpdateStartShowCancel(t *testing.T) {
 	a := e.onlineNode(alice, org, "a", "v0.1.0", fcV)
 	b := e.onlineNode(alice, org, "b", "v0.1.0", fcV)
 
-	if rec := e.do("GET", updatesPath(org)+"/current", tok); rec.Code != 404 {
+	if rec := e.do("GET", e.updatesPath(org)+"/current", tok); rec.Code != 404 {
 		t.Fatalf("current before start: %d", rec.Code)
 	}
-	rec := e.send("POST", updatesPath(org), tok, startBody(a.ID, b.ID))
+	rec := e.send("POST", e.updatesPath(org), tok, startBody(a.ID, b.ID))
 	if rec.Code != 201 {
 		t.Fatalf("start: %d %s", rec.Code, rec.Body.String())
 	}
@@ -125,20 +126,20 @@ func TestNodeUpdateStartShowCancel(t *testing.T) {
 	if run.State != "running" || len(run.Nodes) != 2 || run.Nodes[0].Name != "a" || run.Nodes[1].Name != "b" {
 		t.Fatalf("%+v", run)
 	}
-	if rec := e.send("POST", updatesPath(org), tok, startBody(b.ID)); rec.Code != 409 || !strings.Contains(rec.Body.String(), "an update is already running") {
+	if rec := e.send("POST", e.updatesPath(org), tok, startBody(b.ID)); rec.Code != 409 || !strings.Contains(rec.Body.String(), "an update is already running") {
 		t.Fatalf("second start: %d %s", rec.Code, rec.Body.String())
 	}
 	var cur runTest
-	decode(t, e.do("GET", updatesPath(org)+"/current", tok), &cur)
+	decode(t, e.do("GET", e.updatesPath(org)+"/current", tok), &cur)
 	if cur.ID != run.ID || len(cur.Nodes) != 2 {
 		t.Fatalf("%+v", cur)
 	}
-	if rec := e.do("POST", updatesPath(org)+"/current/cancel", tok); rec.Code != 204 {
+	if rec := e.do("POST", e.updatesPath(org)+"/current/cancel", tok); rec.Code != 204 {
 		t.Fatalf("cancel: %d %s", rec.Code, rec.Body.String())
 	}
 	var details []string
 	for _, a := range e.audit(store.ActionNodeUpdate) {
-		if u, ok := a.Details["update"].(string); ok && a.Resource == authz.ObjNodes {
+		if u, ok := a.Details["update"].(string); ok && a.Resource == "obs:compute:"+e.orgAccount(org).String()+":node/-" {
 			details = append(details, u)
 		}
 	}
@@ -156,6 +157,7 @@ func TestNodeUpdateRejections(t *testing.T) {
 	bob, bobTok := e.user("bob")
 	_, carolTok := e.user("carol")
 	e.addMember(org, bob, store.RoleMember)
+	e.bindAccount(e.orgAccount(org), bob, "member")
 	good := e.onlineNode(alice, org, "good", "v0.1.0", fcV)
 	noHV := e.onlineNode(alice, org, "nohv", "v0.1.0", nil)
 	current := e.onlineNode(alice, org, "current", "v0.5.0", fcV)
@@ -176,17 +178,17 @@ func TestNodeUpdateRejections(t *testing.T) {
 		"duplicate":      {tok, startBody(good.ID, good.ID), 400},
 		"bad id":         {tok, `{"nodes":["x"]}`, 400},
 	} {
-		if rec := e.send("POST", updatesPath(org), tc.tok, tc.body); rec.Code != tc.code {
+		if rec := e.send("POST", e.updatesPath(org), tc.tok, tc.body); rec.Code != tc.code {
 			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
 		}
 	}
-	if rec := e.send("POST", updatesPath(org), tok, startBody(noHV.ID)); !strings.Contains(rec.Body.String(), "node nohv cannot be updated") {
+	if rec := e.send("POST", e.updatesPath(org), tok, startBody(noHV.ID)); !strings.Contains(rec.Body.String(), "node nohv cannot be updated") {
 		t.Errorf("%s", rec.Body.String())
 	}
-	if rec := e.do("GET", updatesPath(org)+"/current", carolTok); rec.Code != 404 {
+	if rec := e.do("GET", e.updatesPath(org)+"/current", carolTok); rec.Code != 404 {
 		t.Errorf("non-member current: %d", rec.Code)
 	}
-	if rec := e.do("POST", updatesPath(org)+"/current/cancel", tok); rec.Code != 404 {
+	if rec := e.do("POST", e.updatesPath(org)+"/current/cancel", tok); rec.Code != 404 {
 		t.Errorf("cancel without run: %d", rec.Code)
 	}
 }
@@ -205,16 +207,17 @@ func TestNodeUpdateCancelNeedsNodeUpdate(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	bob, bobTok := e.user("bob")
 	e.addMember(org, bob, store.RoleMember)
+	e.bindAccount(e.orgAccount(org), bob, "member")
 	n := e.onlineNode(alice, org, "a", "v0.1.0", fcV)
-	if rec := e.send("POST", updatesPath(org), tok, startBody(n.ID)); rec.Code != 201 {
+	if rec := e.send("POST", e.updatesPath(org), tok, startBody(n.ID)); rec.Code != 201 {
 		t.Fatal(rec.Body.String())
 	}
 	var cur runTest
-	decode(t, e.do("GET", updatesPath(org)+"/current", bobTok), &cur)
+	decode(t, e.do("GET", e.updatesPath(org)+"/current", bobTok), &cur)
 	if cur.State != "running" {
 		t.Fatalf("member cannot see run: %+v", cur)
 	}
-	if rec := e.do("POST", updatesPath(org)+"/current/cancel", bobTok); rec.Code != 403 {
+	if rec := e.do("POST", e.updatesPath(org)+"/current/cancel", bobTok); rec.Code != 403 {
 		t.Fatalf("cancel by member: %d", rec.Code)
 	}
 }
@@ -228,17 +231,67 @@ func TestNodeJSONUpdatable(t *testing.T) {
 	older := e.onlineNode(alice, org, "older", "v0.1.0", &proto.Hypervisor{Type: "firecracker", Version: "v1.17.0"})
 	for id, want := range map[uuid.UUID]bool{same.ID: true, older.ID: false} {
 		var n struct{ Updatable, Updating, UpdatePausesOnly bool }
-		decode(t, e.do("GET", nodesPath(org)+"/"+id.String(), tok), &n)
+		decode(t, e.do("GET", e.nodesPath(org)+"/"+id.String(), tok), &n)
 		if !n.Updatable || n.Updating || n.UpdatePausesOnly != want {
 			t.Errorf("%s: %+v", id, n)
 		}
 	}
-	if rec := e.send("POST", updatesPath(org), tok, startBody(same.ID)); rec.Code != 201 {
+	if rec := e.send("POST", e.updatesPath(org), tok, startBody(same.ID)); rec.Code != 201 {
 		t.Fatal(rec.Body.String())
 	}
 	var n struct{ Updatable bool }
-	decode(t, e.do("GET", nodesPath(org)+"/"+older.ID.String(), tok), &n)
+	decode(t, e.do("GET", e.nodesPath(org)+"/"+older.ID.String(), tok), &n)
 	if n.Updatable {
 		t.Error("updatable during a run")
+	}
+}
+
+func TestNodeUpdateRunScopedToAccount(t *testing.T) {
+	hubVersion(t, "v0.5.0")
+	e := newEnv(t)
+	alice, tok := e.user("alice")
+	carol, carolTok := e.user("carol")
+	org := e.createOrg(tok, "Acme")
+	a, b := e.orgAccount(org), e.newAccount(org, "other")
+	e.bindAccount(b, carol, "viewer")
+	na := e.onlineNode(alice, org, "na", "v0.1.0", fcV)
+	nb := e.onlineNode(alice, org, "nb", "v0.1.0", fcV)
+	e.moveNode(nb.ID.String(), b)
+	path := func(acc uuid.UUID) string { return "/api/accounts/" + acc.String() + "/node-updates" }
+
+	if rec := e.send("POST", path(a), tok, startBody(nb.ID)); rec.Code != 404 {
+		t.Fatalf("start on a node of another account: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.send("POST", path(a), tok, startBody(na.ID)); rec.Code != 201 {
+		t.Fatalf("start: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.do("GET", path(b)+"/current", carolTok); rec.Code != 404 {
+		t.Fatalf("run of another account: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.do("GET", path(a)+"/current", tok); rec.Code != 200 {
+		t.Fatalf("own run: %d", rec.Code)
+	}
+}
+
+func TestNodeUpdateCancelScope(t *testing.T) {
+	hubVersion(t, "v0.5.0")
+	e := newEnv(t)
+	alice, tok := e.user("alice")
+	org := e.createOrg(tok, "Acme")
+	a, b := e.orgAccount(org), e.newAccount(org, "other")
+	path := func(acc uuid.UUID) string { return "/api/accounts/" + acc.String() + "/node-updates" }
+	n := e.onlineNode(alice, org, "n", "v0.1.0", fcV)
+	if rec := e.send("POST", path(a), tok, startBody(n.ID)); rec.Code != 201 {
+		t.Fatal(rec.Body.String())
+	}
+	if rec := e.do("POST", path(b)+"/current/cancel", tok); rec.Code != 404 {
+		t.Fatalf("cancel from another account: %d", rec.Code)
+	}
+	e.exec(`DELETE FROM nodes WHERE id = $1`, n.ID)
+	if rec := e.do("POST", path(a)+"/current/cancel", tok); rec.Code != 404 {
+		t.Fatalf("cancel with no node left: %d", rec.Code)
+	}
+	if run, ok := e.api.fleet.CurrentUpdate(org); !ok || run.State != "running" {
+		t.Fatalf("run was cancelled: %+v %v", run, ok)
 	}
 }

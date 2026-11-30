@@ -20,6 +20,17 @@ const envURL = "OBSERVATORY_TEST_DATABASE_URL"
 // New creates a migrated throwaway database and drops it when the test ends.
 func New(t testing.TB) *pgxpool.Pool {
 	t.Helper()
+	return create(t, func(ctx context.Context, url string) error { return db.Migrate(ctx, url) })
+}
+
+// NewAt is New with the schema migrated only up to version.
+func NewAt(t testing.TB, version int64) *pgxpool.Pool {
+	t.Helper()
+	return create(t, func(ctx context.Context, url string) error { return db.MigrateTo(ctx, url, version) })
+}
+
+func create(t testing.TB, migrate func(ctx context.Context, url string) error) *pgxpool.Pool {
+	t.Helper()
 	ctx := context.Background()
 
 	adminURL := os.Getenv(envURL)
@@ -71,7 +82,7 @@ func New(t testing.TB) *pgxpool.Pool {
 		}
 	})
 
-	if err := db.Migrate(ctx, testURL); err != nil {
+	if err := migrate(ctx, testURL); err != nil {
 		t.Fatal(err)
 	}
 	pool, err = db.Open(ctx, testURL)

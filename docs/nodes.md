@@ -1,6 +1,6 @@
 # Nodes
 
-A node is a Linux host that runs an org's VMs with Firecracker. It belongs to one org, holds its own credential and
+A node is a Linux host that runs an org's VMs with Firecracker. It belongs to one account of an org, holds its own credential and
 keeps a WebSocket connection to the hub, which pushes the desired VMs.
 
 ## Requirements
@@ -19,7 +19,8 @@ keeps a WebSocket connection to the hub, which pushes the desired VMs.
 
 ## Install
 
-An org admin adds the node in the GUI (Nodes → Add node) or with `POST /api/orgs/{org}/nodes`. The hub returns a
+An account admin adds the node in the GUI (Nodes → Add node) or with `POST /api/accounts/{account}/nodes`; the node
+belongs to that account. VMs of other accounts of the org can run on it where the account shares `compute:node:use`. The hub returns a
 one-line command with a single-use enrollment token that expires after 24 hours:
 
 ```sh
@@ -100,7 +101,7 @@ the hub together with the node binary, so they always match the node.
   without a partition table (`images/<digest>.raw`) and pins the reference to the digest. The digest is stored as the
   VM's image. Layers are cached by digest. Images VMs still to be created and templates need are kept; of the others
   the node keeps the 10 most recently used, fewer while less than 20% of its images filesystem is free.
-- **Own images:** a VM created from an image of the org pulls it by digest through the hub's registry proxy
+- **Own images:** a VM created from an observatory image (not the platform image) pulls it by digest through the hub's registry proxy
   (`<hub host>/i/<image id>`), with a 15-minute pull token the hub sends with the VM and the node keeps only in
   memory. A failed pull shows `image pull failed: …` on the VM; the hub sends the VM again with a fresh token after
   30 s, doubling up to 5 minutes, until the node reports the image. An image deleted meanwhile shows
@@ -164,7 +165,7 @@ The node ships host metrics and logs to the hub ([telemetry.md](telemetry.md)); 
 
 ## Updating
 
-A node whose version is older than the hub's shows as outdated. An org admin updates it from the hub: one node from
+A node whose version is older than the hub's shows as outdated. An account admin updates it from the hub: one node from
 its page, or several as a rolling update, one node after the other. The hub sends the node an update; the node
 downloads the hub's installer and runs `install.sh --update` in its own systemd unit
 (`observatory-node-update`). The node keeps its credential and `node.json`, stays enrolled and never goes through
@@ -212,7 +213,7 @@ On its first start the new node removes the old runtime's guest and base images 
 
 Running the installer again is safe: it updates packages, Firecracker and the binary, and keeps `node.json` settings,
 the VMs and the images. It needs a fresh enrollment token, because tokens are single use: regenerate the credential
-on the node's page (`POST /api/orgs/{org}/nodes/{id}/credential`) and run the returned command. For an enrolled node
+on the node's page (`POST /api/accounts/{account}/nodes/{id}/credential`) and run the returned command. For an enrolled node
 this revokes the old credential at once and disconnects it; it shows `offline` until the command has run. The node
 keeps its id and its VMs, which are reconciled when it reconnects.
 

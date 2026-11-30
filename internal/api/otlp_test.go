@@ -275,7 +275,7 @@ func TestIngestStoreRejectedLogged(t *testing.T) {
 
 func (o *otlpEnv) createVM(org uuid.UUID, node, name string) string {
 	o.t.Helper()
-	v, err := o.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: uuid.MustParse(node), UserID: &o.alice.ID, Name: name, CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: o.alice.ID})
+	v, err := o.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: uuid.MustParse(node), Name: name, CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: o.alice.ID})
 	if err != nil {
 		o.t.Fatal(err)
 	}
@@ -380,7 +380,7 @@ func TestIngestVMBadStream(t *testing.T) {
 
 func TestIngestVMBuilder(t *testing.T) {
 	o := newOTLPEnv(t)
-	v, err := o.store.CreateVM(context.Background(), store.VM{OrgID: o.org, NodeID: uuid.MustParse(o.node), UserID: &o.alice.ID, Name: "builder", Kind: store.VMKindBuilder,
+	v, err := o.store.CreateVM(context.Background(), store.VM{OrgID: o.org, NodeID: uuid.MustParse(o.node), Name: "builder", Kind: store.VMKindBuilder,
 		CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: o.alice.ID})
 	if err != nil {
 		t.Fatal(err)

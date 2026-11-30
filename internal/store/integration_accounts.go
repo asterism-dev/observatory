@@ -46,8 +46,8 @@ func (a ResolvedAccount) String() string             { return fmt.Sprintf("Resol
 func (a ResolvedAccount) GoString() string           { return a.String() }
 func (ResolvedAccount) MarshalJSON() ([]byte, error) { return []byte(`"redacted"`), nil }
 
-const accountCols = `id, integration_id, org_id, position, active, activated_manually, account, source, access_expires_at, status, last_error,
-	five_hour_pct, week_pct, five_hour_resets_at, week_resets_at, usage_source, usage_at, limited_until, created_by, updated_by, created_at, updated_at`
+const accountCols = `a.id, a.integration_id, a.org_id, a.position, a.active, a.activated_manually, a.account, a.source, a.access_expires_at, a.status, a.last_error,
+	a.five_hour_pct, a.week_pct, a.five_hour_resets_at, a.week_resets_at, a.usage_source, a.usage_at, a.limited_until, a.created_by, a.updated_by, a.created_at, a.updated_at`
 
 func scanAccount(r pgx.CollectableRow) (a IntegrationAccount, err error) {
 	u := &a.Usage
@@ -57,18 +57,20 @@ func scanAccount(r pgx.CollectableRow) (a IntegrationAccount, err error) {
 	return a, err
 }
 
-// IntegrationAccounts lists integration's accounts in position order.
-func (s *Store) IntegrationAccounts(ctx context.Context, org, integration uuid.UUID) ([]IntegrationAccount, error) {
-	rows, err := s.q.Query(ctx, "SELECT "+accountCols+" FROM integration_accounts WHERE org_id = $1 AND integration_id = $2 ORDER BY position", org, integration)
+const accountFrom = " FROM integration_accounts a JOIN integrations i ON i.id = a.integration_id AND i.account_id = $1 "
+
+// IntegrationAccounts lists the accounts of account's integration in position order.
+func (s *Store) IntegrationAccounts(ctx context.Context, account, integration uuid.UUID) ([]IntegrationAccount, error) {
+	rows, err := s.q.Query(ctx, "SELECT "+accountCols+accountFrom+"WHERE a.integration_id = $2 ORDER BY a.position", account, integration)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, scanAccount)
 }
 
-// OrgIntegrationAccounts lists the accounts of all of org's integrations by integration id, each in position order.
-func (s *Store) OrgIntegrationAccounts(ctx context.Context, org uuid.UUID) (map[uuid.UUID][]IntegrationAccount, error) {
-	rows, err := s.q.Query(ctx, "SELECT "+accountCols+" FROM integration_accounts WHERE org_id = $1 ORDER BY integration_id, position", org)
+// AccountIntegrationAccounts lists the accounts of all of account's integrations by integration id, each in position order.
+func (s *Store) AccountIntegrationAccounts(ctx context.Context, account uuid.UUID) (map[uuid.UUID][]IntegrationAccount, error) {
+	rows, err := s.q.Query(ctx, "SELECT "+accountCols+accountFrom+"ORDER BY a.integration_id, a.position", account)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +126,7 @@ func (s *Store) resolvedAccounts(ctx context.Context, key seal.Key, org, integra
 }
 
 var (
-	ErrMultiAccountNotAllowed = errors.New("several accounts need a private integration in proxy mode")
+	ErrMultiAccountNotAllowed = errors.New("several accounts need an owned integration in proxy mode")
 	ErrInvalid                = errors.New("invalid input")
 )
 
@@ -165,15 +167,15 @@ func (s *Store) AddIntegrationAccount(ctx context.Context, v Integration, a Inte
 		if err != nil {
 			return err
 		}
-		var scope EnvScope
+		var owned bool
 		var mode integrations.Mode
 		var kind integrations.Kind
 		var position int
-		if err := tx.q.QueryRow(ctx, `SELECT i.scope, i.mode, i.kind, coalesce((SELECT max(position) + 1 FROM integration_accounts WHERE integration_id = i.id), 0)
-			FROM integrations i WHERE i.id = $1`, v.ID).Scan(&scope, &mode, &kind, &position); err != nil {
+		if err := tx.q.QueryRow(ctx, `SELECT i.tags ? $2, i.mode, i.kind, coalesce((SELECT max(position) + 1 FROM integration_accounts WHERE integration_id = i.id), 0)
+			FROM integrations i WHERE i.id = $1`, v.ID, OwnerTag).Scan(&owned, &mode, &kind, &position); err != nil {
 			return err
 		}
-		if kind != integrations.Claude || scope != EnvScopeUser || mode != integrations.ModeProxy {
+		if kind != integrations.Claude || !owned || mode != integrations.ModeProxy {
 			return ErrMultiAccountNotAllowed
 		}
 		v.Source, v.Account, v.CreatedBy = a.Source, a.Account, a.CreatedBy
@@ -187,7 +189,7 @@ func (s *Store) AddIntegrationAccount(ctx context.Context, v Integration, a Inte
 	if err != nil {
 		return IntegrationAccount{}, err
 	}
-	list, err := s.IntegrationAccounts(ctx, v.OrgID, v.ID)
+	list, err := s.IntegrationAccounts(ctx, v.AccountID, v.ID)
 	if err != nil {
 		return IntegrationAccount{}, err
 	}

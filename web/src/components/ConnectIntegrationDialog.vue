@@ -5,15 +5,19 @@ import { useI18n } from 'vue-i18n'
 
 import { api, ApiError } from '@/api'
 import GcloudCommands from '@/components/GcloudCommands.vue'
-import { scopeKey, scopeLabel, scopeRef } from '@/composables/envScopes'
-import { defaultSource, kindLabels, type ClaudeAccount, type Integration, type IntegrationKind, type IntegrationMode, type IntegrationScope } from '@/composables/integrations'
+import TagsEditor from '@/components/TagsEditor.vue'
+import { connectable, defaultSource, kindLabels, ownedKind, type ClaudeAccount, type Integration, type IntegrationKind, type IntegrationMode } from '@/composables/integrations'
+import type { Tags } from '@/composables/tags'
+import { useMe } from '@/composables/useMe'
 
-const props = defineProps<{ open: boolean; orgId: string; scopes: IntegrationScope[]; replacing: Integration | null; addTo?: Integration | null; replaceAccount?: ClaudeAccount | null; initialKind?: IntegrationKind }>()
+const props = defineProps<{ open: boolean; accountId: string; items: Integration[]; replacing: Integration | null; addTo?: Integration | null; replaceAccount?: ClaudeAccount | null; initialKind?: IntegrationKind }>()
 const emit = defineEmits<{ 'update:open': [boolean]; saved: []; conflict: [] }>()
 
 const { t } = useI18n()
+const { me } = useMe()
 const kind = ref<IntegrationKind>('github')
-const scope = ref('')
+const tags = ref<Tags>({})
+const tagsValid = ref(true)
 const claudeSource = ref<'oauth' | 'setup-token'>('oauth')
 const mode = ref<IntegrationMode>('proxy')
 const token = ref('')
@@ -25,9 +29,7 @@ const error = ref('')
 
 const kindOptions = (Object.keys(kindLabels) as IntegrationKind[]).map((k) => ({ value: k, label: kindLabels[k] }))
 const isGcloud = computed(() => kind.value === 'gcloud')
-const freeScopes = computed(() => props.scopes.filter((s) => !s.connected.includes(kind.value) && (!isGcloud.value || s.scope === 'user')))
-const scopeOptions = computed(() => freeScopes.value.map((s) => ({ value: scopeKey(s), label: scopeLabel(s, t) })))
-const target = computed(() => freeScopes.value.find((s) => scopeKey(s) === scope.value))
+const free = computed(() => connectable(props.items, kind.value, me.value?.user.id ?? ''))
 const signingIn = computed(() => kind.value === 'claude' && claudeSource.value === 'oauth')
 const source = computed(() => (kind.value === 'claude' ? claudeSource.value : defaultSource[kind.value]))
 const modeOptions = computed(() => [
@@ -38,8 +40,8 @@ const sourceOptions = computed(() => [
   { value: 'oauth' as const, label: t('integrations.sourceSignIn') },
   { value: 'setup-token' as const, label: t('integrations.sourceToken') },
 ])
-const teamVmWarning = computed(() => !props.replacing && !isGcloud.value && mode.value === 'vm' && target.value?.scope === 'team')
-const ready = computed(() => (props.replacing || props.addTo || !!target.value) && !busy.value)
+const sharedVmWarning = computed(() => !props.replacing && !ownedKind(kind.value) && mode.value === 'vm')
+const ready = computed(() => (props.replacing || props.addTo || (free.value && tagsValid.value)) && !busy.value)
 
 watch(
   () => props.open,
@@ -51,15 +53,11 @@ watch(
     mode.value = 'proxy'
     claudeSource.value = (props.replaceAccount?.source ?? props.replacing?.source) === 'setup-token' ? 'setup-token' : 'oauth'
     kind.value = props.replacing?.kind ?? props.addTo?.kind ?? props.initialKind ?? 'github'
-    scope.value = scopeOptions.value[0]?.value ?? ''
+    tags.value = {}
   },
 )
 
-watch(kind, () => {
-  scope.value = scopeOptions.value[0]?.value ?? ''
-})
-
-watch([kind, scope, token, claudeSource], () => {
+watch([kind, token, claudeSource], () => {
   checked.value = ''
   error.value = ''
 })
@@ -77,18 +75,16 @@ async function call<T>(fn: () => Promise<T>): Promise<T | undefined> {
   }
 }
 
-const base = () => `/api/orgs/${props.orgId}/integrations`
+const base = () => `/api/accounts/${props.accountId}/integrations`
 
 async function check() {
-  if (!target.value) return
-  const body = { kind: kind.value, source: source.value, ...scopeRef(target.value), token: token.value, dryRun: true }
+  const body = { kind: kind.value, source: source.value, token: token.value, dryRun: true }
   const res = await call(() => api<{ account: string }>(base(), { method: 'POST', body: JSON.stringify(body) }))
   if (res) checked.value = res.account
 }
 
 async function connect() {
-  if (!target.value) return
-  const body = { kind: kind.value, source: source.value, ...scopeRef(target.value), mode: mode.value, token: token.value }
+  const body = { kind: kind.value, source: source.value, tags: tags.value, mode: mode.value, token: token.value }
   const res = await call(() => api(base(), { method: 'POST', body: JSON.stringify(body) }))
   token.value = ''
   if (res !== undefined) done()
@@ -118,7 +114,7 @@ async function startSignIn() {
       ? { addToId: props.addTo.id }
       : props.replacing
         ? { replaceId: props.replacing.id }
-        : { ...(target.value ? scopeRef(target.value) : {}), mode: mode.value }
+        : { tags: tags.value, mode: mode.value }
   const res = await call(() => api<{ url: string; state: string }>(`${base()}/claude/sign-in`, { method: 'POST', body: JSON.stringify(body) }))
   if (!res) return
   signIn.value = res
@@ -144,8 +140,7 @@ function done() {
   <Dialog :open="open" :title="addTo ? t('integrations.addAccountTitle') : replacing ? t('integrations.replaceTitle', { kind: kindLabels[replacing.kind] }) : t('integrations.connectTitle')" @update:open="(o) => !busy && emit('update:open', o)">
     <template v-if="!replacing && !addTo">
       <Select v-model="kind" :options="kindOptions" :aria-label="t('integrations.kind')" />
-      <Select v-if="scopeOptions.length" v-model="scope" :options="scopeOptions" :aria-label="t('integrations.scope')" />
-      <p v-else role="status">{{ t('integrations.noScope') }}</p>
+      <p v-if="!free" role="status">{{ t('integrations.alreadyConnected') }}</p>
     </template>
     <RadioGroup v-if="kind === 'claude' && !replaceAccount" v-model="claudeSource" :options="sourceOptions" :aria-label="t('integrations.source')" />
     <template v-if="signingIn">
@@ -167,7 +162,11 @@ function done() {
     </template>
     <template v-if="!replacing && !addTo && !isGcloud">
       <RadioGroup v-model="mode" :options="modeOptions" :aria-label="t('integrations.delivery')" />
-      <p v-if="teamVmWarning" role="alert">{{ t('integrations.teamVmWarning') }}</p>
+      <p v-if="sharedVmWarning" role="alert">{{ t('integrations.sharedVmWarning') }}</p>
+    </template>
+    <template v-if="!replacing && !addTo">
+      <span>{{ t('tags.title') }}</span>
+      <TagsEditor v-model="tags" v-model:valid="tagsValid" />
     </template>
     <p v-if="error" role="alert">{{ error }}</p>
     <template #actions>

@@ -2,14 +2,10 @@ package store_test
 
 import (
 	"context"
-	"slices"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-
-	"github.com/asterism-dev/observatory/internal/integrations"
-	"github.com/asterism-dev/observatory/internal/store"
 )
 
 func accountID(t *testing.T, pool *pgxpool.Pool, org uuid.UUID, name string) uuid.UUID {
@@ -30,7 +26,7 @@ func accountOf(t *testing.T, pool *pgxpool.Pool, table string, id uuid.UUID) uui
 	return acc
 }
 
-func TestAccountTriggers(t *testing.T) {
+func TestResourceAccounts(t *testing.T) {
 	ctx := context.Background()
 	e := newVMEnv(t)
 	def, teamAcc := accountID(t, e.pool, e.org.ID, "default"), accountID(t, e.pool, e.org.ID, "core")
@@ -66,49 +62,8 @@ func TestAccountTriggers(t *testing.T) {
 		t.Errorf("platform image account = %v, want platform %v", got, platform)
 	}
 
-	if _, err := e.pool.Exec(ctx, "UPDATE teams SET name = 'core2' WHERE id = $1", team); err != nil {
-		t.Fatal(err)
-	}
-	if accountID(t, e.pool, e.org.ID, "core2") != teamAcc {
-		t.Error("renaming the team must rename its account")
-	}
 	var tags string
 	if err := e.pool.QueryRow(ctx, "SELECT tags::text FROM vms WHERE id = $1", userVM.ID).Scan(&tags); err != nil || tags != "{}" {
 		t.Errorf("tags = %q, %v", tags, err)
-	}
-}
-
-func TestAccountSnapshot(t *testing.T) {
-	ctx := context.Background()
-	e := newVMEnv(t)
-	def, teamAcc := accountID(t, e.pool, e.org.ID, "default"), accountID(t, e.pool, e.org.ID, "core")
-	team := e.team.ID
-	teamVM, err := e.s.CreateVM(ctx, e.vm("t", &team, 1, 1, 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sub := newClaude(t, e.s.WithMasterKey(testKey(1)), e.org, e.user, store.EnvScopeUser, integrations.ModeProxy)
-
-	snap, err := e.s.AccountSnapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := snap.Default(e.org.ID); !ok || got != def {
-		t.Errorf("Default = %v, %v", got, ok)
-	}
-	if got, ok := snap.OfTeam(team); !ok || got != teamAcc {
-		t.Errorf("OfTeam = %v, %v", got, ok)
-	}
-	if in := snap.InOrg(e.org.ID); len(in) != 2 || !slices.Contains(in, def) || !slices.Contains(in, teamAcc) {
-		t.Errorf("InOrg = %v", in)
-	}
-	if got := snap.Resources["vm/"+teamVM.ID.String()]; got != teamAcc {
-		t.Errorf("team VM resource account = %v", got)
-	}
-	if got := snap.Resources["node/"+e.node.ID.String()]; got != def {
-		t.Errorf("node resource account = %v", got)
-	}
-	if !slices.Contains(snap.Subscriptions, store.Subscription{ID: sub.ID, Account: def, Owner: e.user}) {
-		t.Errorf("Subscriptions = %+v", snap.Subscriptions)
 	}
 }

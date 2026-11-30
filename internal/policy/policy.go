@@ -106,6 +106,11 @@ func Decide(r Rights, q Request) Decision {
 	if id, err := ParseID(q.Resource.String()); err != nil || id != q.Resource {
 		return Decision{Reason: "invalid-resource"}
 	}
+	// Changing a subscription could route its token elsewhere (vm mode, another account), so set is the owner's too.
+	if owners, tagged := q.Context["obs:ResourceTag/obs:owner"]; tagged && (q.Action == "integrations:integration:use" || q.Action == "integrations:integration:set") &&
+		strings.HasPrefix(q.Resource.Path, "integration/") && (r.UserID == "" || len(owners) != 1 || owners[0] != r.UserID) {
+		return Decision{Reason: "owner-only"}
+	}
 	a, b := q.Acting, q.Resource.Account
 	ctx := maps.Clone(q.Context)
 	if ctx == nil {
@@ -160,4 +165,13 @@ func Decide(r Rights, q Request) Decision {
 	default:
 		return Decision{Allowed: true, Reason: "cross-account-allow"}
 	}
+}
+
+// ResourceContext holds the condition keys of an existing resource.
+func ResourceContext(tags map[string]string, createdBy uuid.UUID) Context {
+	ctx := Context{"obs:CreatedBy": {createdBy.String()}}
+	for k, v := range tags {
+		ctx["obs:ResourceTag/"+k] = []string{v}
+	}
+	return ctx
 }

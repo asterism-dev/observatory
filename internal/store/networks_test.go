@@ -142,16 +142,34 @@ func TestDeleteNetworkWithMembers(t *testing.T) {
 	if _, err := e.s.SetVMNetworks(ctx, e.org.ID, vm.ID, []uuid.UUID{n.ID}, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.DeleteNetwork(ctx, e.org.ID, n.ID); !errors.Is(err, store.ErrConflict) {
+	if err := e.s.DeleteNetwork(ctx, n.AccountID, n.ID); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("attached: %v", err)
 	}
 	if _, err := e.s.SetVMNetworks(ctx, e.org.ID, vm.ID, nil, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.DeleteNetwork(ctx, e.org.ID, n.ID); err != nil {
+	if err := e.s.DeleteNetwork(ctx, n.AccountID, n.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.s.DeleteNetwork(ctx, e.org.ID, n.ID); !errors.Is(err, store.ErrNotFound) {
+	if err := e.s.DeleteNetwork(ctx, n.AccountID, n.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("second delete: %v", err)
+	}
+}
+
+func TestNetworkAccountScope(t *testing.T) {
+	ctx := context.Background()
+	e := newVMEnv(t)
+	n := mustCreateNetwork(t, e.s, e.org.ID, e.user, "net", "")
+	if n.AccountID == uuid.Nil {
+		t.Fatal("no account")
+	}
+	if _, err := e.s.AccountNetwork(ctx, uuid.New(), n.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("network of another account: %v", err)
+	}
+	if got, err := e.s.SetNetworkTags(ctx, n.AccountID, n.ID, map[string]string{"env": "dev"}); err != nil || got.Tags["env"] != "dev" {
+		t.Fatalf("tags: %+v %v", got, err)
+	}
+	if got, err := e.s.AccountNetworks(ctx, n.AccountID); err != nil || len(got) != 1 {
+		t.Fatalf("list: %+v %v", got, err)
 	}
 }

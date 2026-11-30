@@ -12,20 +12,21 @@ import (
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
-func disksPath(org uuid.UUID) string { return "/api/orgs/" + org.String() + "/disks" }
+func disksPath(acc uuid.UUID) string { return "/api/accounts/" + acc.String() + "/disks" }
 
 type diskTest struct {
 	ID, Name, State, Warning string
 	SizeGB                   int
-	Owner                    struct{ Kind, ID, Name string }
+	AccountID, CreatedBy     string
+	Tags                     map[string]string
 	Attachment               *struct{ MountPath string }
 	CanUpdate, CanDelete     bool
 	CanUse                   bool
 }
 
-func (e *env) createDisk(tok string, org uuid.UUID, body string) diskTest {
+func (e *env) createDisk(tok string, acc uuid.UUID, body string) diskTest {
 	e.t.Helper()
-	rec := e.send("POST", disksPath(org), tok, body)
+	rec := e.send("POST", disksPath(acc), tok, body)
 	if rec.Code != 201 {
 		e.t.Fatalf("create disk %s: %d %s", body, rec.Code, rec.Body.String())
 	}
@@ -34,9 +35,9 @@ func (e *env) createDisk(tok string, org uuid.UUID, body string) diskTest {
 	return got
 }
 
-func (e *env) listDisks(tok string, org uuid.UUID) []diskTest {
+func (e *env) listDisks(tok string, acc uuid.UUID) []diskTest {
 	e.t.Helper()
-	rec := e.do("GET", disksPath(org), tok)
+	rec := e.do("GET", disksPath(acc), tok)
 	if rec.Code != 200 {
 		e.t.Fatalf("list disks: %d %s", rec.Code, rec.Body.String())
 	}
@@ -45,9 +46,9 @@ func (e *env) listDisks(tok string, org uuid.UUID) []diskTest {
 	return got.Disks
 }
 
-func diskBody(name string, owner string, size int) string {
+func diskBody(name string, size int) string {
 	b, _ := json.Marshal(size)
-	return `{"name":"` + name + `","owner":` + owner + `,"sizeGB":` + string(b) + `}`
+	return `{"name":"` + name + `","sizeGB":` + string(b) + `}`
 }
 
 func (e *env) markReady() {
@@ -70,54 +71,58 @@ func TestCreateDisk(t *testing.T) {
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
-	team := e.createTeam(ownerTok, org, "core")
+	e.bindAccount(acc, bob, "member")
 
-	d := e.createDisk(bobTok, org, diskBody("data", userOwner(), 10))
-	if d.State != "creating" || d.SizeGB != 10 || d.Owner.Kind != "user" || d.Owner.Name != "bob" || !d.CanUse || !d.CanDelete {
+	d := e.createDisk(bobTok, acc, diskBody("data", 10))
+	if d.State != "creating" || d.SizeGB != 10 || d.AccountID != acc.String() || d.CreatedBy != bob.ID.String() || !d.CanUse || !d.CanDelete {
 		t.Fatalf("%+v", d)
 	}
-	for _, body := range []string{diskBody("Data", userOwner(), 1), diskBody("d", userOwner(), 0), diskBody("d", userOwner(), 4097), diskBody("d", `{"kind":"x"}`, 1)} {
-		if rec := e.send("POST", disksPath(org), bobTok, body); rec.Code != 400 {
+	for _, body := range []string{diskBody("Data", 1), diskBody("d", 0), diskBody("d", 4097)} {
+		if rec := e.send("POST", disksPath(acc), bobTok, body); rec.Code != 400 {
 			t.Fatalf("%s: %d", body, rec.Code)
 		}
 	}
-	if rec := e.send("POST", disksPath(org), bobTok, diskBody("t", teamOwner(team), 1)); rec.Code != 403 {
-		t.Fatalf("team without create: %d", rec.Code)
-	}
-	if rec := e.send("POST", disksPath(org), bobTok, diskBody("data", userOwner(), 1)); rec.Code != 409 {
+	if rec := e.send("POST", disksPath(acc), bobTok, diskBody("data", 1)); rec.Code != 409 {
 		t.Fatalf("duplicate: %d", rec.Code)
 	}
-	if es := e.audit("disk:create"); len(es) != 2 || es[0].Result != store.ResultDenied || es[1].Details["name"] != "data" || es[1].Details["sizeGB"] != float64(10) {
+	if es := e.audit("disk:create"); len(es) != 1 || es[0].Details["name"] != "data" || es[0].Details["sizeGB"] != float64(10) {
 		t.Fatalf("audit: %+v", es)
 	}
 }
 
-func TestAdminCannotCopyOrAttachMemberDisk(t *testing.T) {
+func TestViewerCannotCopyDisk(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
-	admin, adminTok := e.user("carol")
+	viewer, viewerTok := e.user("carol")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
-	e.addMember(org, admin, store.RoleAdmin)
+	e.addMember(org, viewer, store.RoleMember)
+	e.bindAccount(acc, bob, "member")
+	e.bindAccount(acc, viewer, "viewer")
 	node := e.enrolledNode(ownerTok, org, "n1")
-	d := e.createDisk(bobTok, org, diskBody("data", userOwner(), 1))
+	d := e.createDisk(bobTok, acc, diskBody("data", 1))
 
-	copyPath := disksPath(org) + "/" + d.ID + "/copy"
-	if rec := e.send("POST", copyPath, adminTok, `{"name":"c","owner":{"kind":"user"}}`); rec.Code != 403 {
-		t.Fatalf("admin copy: %d", rec.Code)
+	copyPath := disksPath(acc) + "/" + d.ID + "/copy"
+	if rec := e.send("POST", copyPath, viewerTok, `{"name":"c"}`); rec.Code != 403 {
+		t.Fatalf("viewer copy: %d", rec.Code)
+	}
+	if e.deniedRows("compute:disk:use") != 1 {
+		t.Fatal("no denied row for viewer copy")
 	}
 	e.markReady()
-	if rec := e.send("POST", copyPath, bobTok, `{"name":"c1","owner":{"kind":"user"}}`); rec.Code != 201 || strings.Contains(rec.Body.String(), `"warning"`) {
+	if rec := e.send("POST", copyPath, bobTok, `{"name":"c1"}`); rec.Code != 201 || strings.Contains(rec.Body.String(), `"warning"`) {
 		t.Fatalf("idle copy: %d %s", rec.Code, rec.Body.String())
 	}
-	v := e.createVM(bobTok, org, vmBody("dev", userOwner(), node))
+	v := e.createVM(bobTok, acc, vmBody("dev", node))
 	e.attach(org, v.ID, d.ID)
-	rec := e.send("POST", copyPath, bobTok, `{"name":"c2","owner":{"kind":"user"}}`)
+	rec := e.send("POST", copyPath, bobTok, `{"name":"c2"}`)
 	var got diskTest
 	decode(t, rec, &got)
-	if rec.Code != 201 || got.Warning == "" || got.Name != "c2" {
+	if rec.Code != 201 || got.Warning == "" || got.Name != "c2" || got.AccountID != acc.String() {
 		t.Fatalf("attached copy: %d %s", rec.Code, rec.Body.String())
 	}
 	if es := e.audit("disk:copy"); len(es) != 2 || es[0].Details["source"] != d.ID {
@@ -129,12 +134,13 @@ func TestCopyMissingSource(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
+	acc := e.orgAccount(org)
+	d := e.createDisk(tok, acc, diskBody("data", 1))
 	e.markReady()
 	if err := e.disks.SetStatus(context.Background(), statusWithFiles()); err != nil {
 		t.Fatal(err)
 	}
-	if rec := e.send("POST", disksPath(org)+"/"+d.ID+"/copy", tok, `{"name":"c","owner":{"kind":"user"}}`); rec.Code != 409 {
+	if rec := e.send("POST", disksPath(acc)+"/"+d.ID+"/copy", tok, `{"name":"c"}`); rec.Code != 409 {
 		t.Fatalf("missing source: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -143,15 +149,16 @@ func TestGrowDiskAPI(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
+	acc := e.orgAccount(org)
 	node := e.enrolledNode(tok, org, "n1")
-	d := e.createDisk(tok, org, diskBody("data", userOwner(), 2))
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	d := e.createDisk(tok, acc, diskBody("data", 2))
+	v := e.createVM(tok, acc, vmBody("dev", node))
 	e.attach(org, v.ID, d.ID)
-	if rec := e.do("POST", vmsPath(org)+"/"+v.ID+"/start", tok); rec.Code != 200 {
+	if rec := e.do("POST", vmsPath(acc)+"/"+v.ID+"/start", tok); rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
 	e.markReady()
-	path := disksPath(org) + "/" + d.ID + "/grow"
+	path := disksPath(acc) + "/" + d.ID + "/grow"
 	if rec := e.send("POST", path, tok, `{"sizeGB":4}`); rec.Code != 409 {
 		t.Fatalf("no restart flag: %d %s", rec.Code, rec.Body.String())
 	}
@@ -175,10 +182,11 @@ func TestForceReleaseAPI(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
+	acc := e.orgAccount(org)
 	node := e.enrolledNode(tok, org, "n1")
-	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
-	path := disksPath(org) + "/" + d.ID + "/release"
+	d := e.createDisk(tok, acc, diskBody("data", 1))
+	v := e.createVM(tok, acc, vmBody("dev", node))
+	path := disksPath(acc) + "/" + d.ID + "/release"
 	if rec := e.do("POST", path, tok); rec.Code != 409 {
 		t.Fatalf("idle: %d", rec.Code)
 	}
@@ -195,7 +203,7 @@ func TestForceReleaseAPI(t *testing.T) {
 	if es := e.audit("disk:release"); len(es) != 1 {
 		t.Fatalf("audit: %+v", es)
 	}
-	if rec := e.do("DELETE", disksPath(org)+"/"+d.ID, tok); rec.Code != 204 {
+	if rec := e.do("DELETE", disksPath(acc)+"/"+d.ID, tok); rec.Code != 204 {
 		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
 	}
 	if es := e.audit("disk:delete"); len(es) != 1 {
@@ -203,46 +211,30 @@ func TestForceReleaseAPI(t *testing.T) {
 	}
 }
 
-func TestDiskListFiltered(t *testing.T) {
+func TestDiskListByRole(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	carol, carolTok := e.user("carol")
-	admin, adminTok := e.user("dave")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	for _, u := range []store.User{bob, carol} {
 		e.addMember(org, u, store.RoleMember)
 	}
-	e.addMember(org, admin, store.RoleAdmin)
-	team := e.createTeam(ownerTok, org, "core")
-	if rec := e.send("PUT", teamMemberPath(org, team, bob), ownerTok, `{"admin":false}`); rec.Code != 204 {
-		t.Fatal(rec.Code)
-	}
-	e.makeTeamAdmin(ownerTok, org, team, carol)
-	e.createDisk(bobTok, org, diskBody("mine", userOwner(), 1))
-	e.createDisk(carolTok, org, diskBody("hers", userOwner(), 1))
-	e.createDisk(carolTok, org, diskBody("shared", teamOwner(team), 1))
+	e.bindAccount(acc, bob, "member")
+	e.bindAccount(acc, carol, "viewer")
+	e.createDisk(bobTok, acc, diskBody("one", 1))
+	e.createDisk(bobTok, acc, diskBody("two", 1))
 
-	got := e.listDisks(bobTok, org)
-	names := []string{}
-	for _, d := range got {
-		names = append(names, d.Name)
-	}
-	if strings.Join(names, ",") != "mine,shared" {
-		t.Fatalf("bob sees %v", names)
-	}
-	for _, d := range got {
-		if d.Name == "shared" && (d.CanDelete || d.CanUpdate || !d.CanUse) {
-			t.Fatalf("shared perms: %+v", d)
+	for tok, member := range map[string]bool{bobTok: true, carolTok: false} {
+		got := e.listDisks(tok, acc)
+		if len(got) != 2 {
+			t.Fatalf("sees %d", len(got))
 		}
-	}
-	all := e.listDisks(adminTok, org)
-	if len(all) != 3 {
-		t.Fatalf("admin sees %d", len(all))
-	}
-	for _, d := range all {
-		if d.CanUse {
-			t.Fatalf("admin canUse: %+v", d)
+		for _, d := range got {
+			if d.CanUse != member || d.CanUpdate != member || d.CanDelete != member {
+				t.Fatalf("member %v perms: %+v", member, d)
+			}
 		}
 	}
 }
@@ -251,9 +243,10 @@ func TestDiskResponsesHaveNoKeys(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
+	acc := e.orgAccount(org)
 	node := e.enrolledNode(tok, org, "n1")
-	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	d := e.createDisk(tok, acc, diskBody("data", 1))
+	v := e.createVM(tok, acc, vmBody("dev", node))
 	e.attach(org, v.ID, d.ID)
 	e.markReady()
 	st, err := e.store.StorageState(context.Background())
@@ -262,12 +255,12 @@ func TestDiskResponsesHaveNoKeys(t *testing.T) {
 	}
 	secrets := []string{st.Exports[0].PSK}
 	bodies := []string{
-		e.do("GET", disksPath(org), tok).Body.String(),
-		e.do("GET", disksPath(org)+"/"+d.ID, tok).Body.String(),
-		e.send("POST", disksPath(org)+"/"+d.ID+"/copy", tok, `{"name":"c","owner":{"kind":"user"}}`).Body.String(),
-		e.send("POST", disksPath(org)+"/"+d.ID+"/grow", tok, `{"sizeGB":3,"restartAllowed":true}`).Body.String(),
-		e.do("GET", vmsPath(org), tok).Body.String(),
-		e.do("GET", vmsPath(org)+"/"+v.ID, tok).Body.String(),
+		e.do("GET", disksPath(acc), tok).Body.String(),
+		e.do("GET", disksPath(acc)+"/"+d.ID, tok).Body.String(),
+		e.send("POST", disksPath(acc)+"/"+d.ID+"/copy", tok, `{"name":"c"}`).Body.String(),
+		e.send("POST", disksPath(acc)+"/"+d.ID+"/grow", tok, `{"sizeGB":3,"restartAllowed":true}`).Body.String(),
+		e.do("GET", vmsPath(acc), tok).Body.String(),
+		e.do("GET", vmsPath(acc)+"/"+v.ID, tok).Body.String(),
 	}
 	es, err := e.store.AuditEntries(context.Background(), store.AuditFilter{Limit: 200})
 	if err != nil {
@@ -304,37 +297,25 @@ func TestDiskAuthorizationDenied(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
-	carol, carolTok := e.user("carol")
-	admin, adminTok := e.user("dave")
+	viewer, viewerTok := e.user("carol")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
-	e.addMember(org, carol, store.RoleMember)
-	e.addMember(org, admin, store.RoleAdmin)
-	team := e.createTeam(ownerTok, org, "core")
-	d := e.createDisk(bobTok, org, diskBody("data", userOwner(), 1))
-	base := disksPath(org) + "/" + d.ID
-
-	if rec := e.send("POST", base+"/copy", adminTok, `{"name":"c","owner":{"kind":"user"}}`); rec.Code != 403 {
-		t.Fatalf("admin copy: %d", rec.Code)
-	}
-	if e.deniedRows("disk:use") != 1 {
-		t.Fatal("no denied row for admin copy")
-	}
-	if rec := e.send("POST", base+"/copy", bobTok, `{"name":"c","owner":`+teamOwner(team)+`}`); rec.Code != 403 {
-		t.Fatalf("team copy without create: %d", rec.Code)
-	}
-	if e.deniedRows("disk:create") != 1 {
-		t.Fatal("no denied row for team copy")
-	}
+	e.addMember(org, viewer, store.RoleMember)
+	e.bindAccount(acc, bob, "member")
+	e.bindAccount(acc, viewer, "viewer")
+	d := e.createDisk(bobTok, acc, diskBody("data", 1))
+	base := disksPath(acc) + "/" + d.ID
 
 	for _, c := range []struct{ method, path, body, action string }{
-		{"POST", base + "/grow", `{"sizeGB":2}`, "disk:update"},
-		{"POST", base + "/release", "", "disk:update"},
-		{"DELETE", base, "", "disk:delete"},
+		{"POST", base + "/copy", `{"name":"c"}`, "compute:disk:use"},
+		{"POST", base + "/grow", `{"sizeGB":2}`, "compute:disk:update"},
+		{"POST", base + "/release", "", "compute:disk:update"},
+		{"DELETE", base, "", "compute:disk:delete"},
 	} {
 		before := e.deniedRows(c.action)
-		if rec := e.send(c.method, c.path, carolTok, c.body); rec.Code != 403 {
-			t.Fatalf("other member %s %s: %d", c.method, c.path, rec.Code)
+		if rec := e.send(c.method, c.path, viewerTok, c.body); rec.Code != 403 {
+			t.Fatalf("viewer %s %s: %d", c.method, c.path, rec.Code)
 		}
 		if e.deniedRows(c.action) != before+1 {
 			t.Fatalf("no denied row for %s", c.path)
@@ -346,14 +327,15 @@ func TestDiskForeignOrgNotFound(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	_, otherTok := e.user("bob")
-	org := e.createOrg(tok, "Acme")
+	e.createOrg(tok, "Acme")
 	other := e.createOrg(otherTok, "Other")
-	d := e.createDisk(otherTok, other, diskBody("data", userOwner(), 1))
-	base := disksPath(org) + "/" + d.ID
+	otherAcc := e.orgAccount(other)
+	d := e.createDisk(otherTok, otherAcc, diskBody("data", 1))
+	base := disksPath(otherAcc) + "/" + d.ID
 
 	for _, c := range []struct{ method, path, body string }{
 		{"GET", base, ""},
-		{"POST", base + "/copy", `{"name":"c","owner":{"kind":"user"}}`},
+		{"POST", base + "/copy", `{"name":"c"}`},
 		{"POST", base + "/grow", `{"sizeGB":2}`},
 		{"POST", base + "/release", ""},
 		{"DELETE", base, ""},
@@ -368,16 +350,17 @@ func TestCopyWarnsWhileSourceSettles(t *testing.T) {
 	e := newEnv(t)
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
-	d := e.createDisk(tok, org, diskBody("data", userOwner(), 1))
-	path := disksPath(org) + "/" + d.ID + "/copy"
+	acc := e.orgAccount(org)
+	d := e.createDisk(tok, acc, diskBody("data", 1))
+	path := disksPath(acc) + "/" + d.ID + "/copy"
 	var got diskTest
-	rec := e.send("POST", path, tok, `{"name":"c1","owner":{"kind":"user"}}`)
+	rec := e.send("POST", path, tok, `{"name":"c1"}`)
 	decode(t, rec, &got)
 	if rec.Code != 201 || got.Warning == "" {
 		t.Fatalf("creating source: %d %s", rec.Code, rec.Body.String())
 	}
 	e.markReady()
-	rec = e.send("POST", path, tok, `{"name":"c2","owner":{"kind":"user"}}`)
+	rec = e.send("POST", path, tok, `{"name":"c2"}`)
 	if rec.Code != 201 || strings.Contains(rec.Body.String(), `"warning"`) {
 		t.Fatalf("ready source: %d %s", rec.Code, rec.Body.String())
 	}

@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	ErrOwnerMismatch = errors.New("disk has another owner")
+	ErrOwnerMismatch = errors.New("disk belongs to another account")
 	ErrNoStoragePort = errors.New("no free storage port")
 )
 
@@ -88,12 +88,12 @@ func (s *Store) SetVMDisks(ctx context.Context, org, vm uuid.UUID, disks []VMDis
 			distinct[d.DiskID] = true
 		}
 		rows, err = tx.q.Query(ctx, `
-			SELECT d.id, d.user_id IS NOT DISTINCT FROM $3 AND d.team_id IS NOT DISTINCT FROM $4,
-				vd.vm_id IS NOT NULL AND vd.vm_id <> $5, e.disk_id IS NOT NULL AND (e.releasing OR vd.vm_id IS NULL),
+			SELECT d.id, d.account_id IS NOT DISTINCT FROM $3,
+				vd.vm_id IS NOT NULL AND vd.vm_id <> $4, e.disk_id IS NOT NULL AND (e.releasing OR vd.vm_id IS NULL),
 				d.restore_token IS NOT NULL
 			FROM disks d LEFT JOIN vm_disks vd ON vd.disk_id = d.id LEFT JOIN disk_exports e ON e.disk_id = d.id
 			WHERE d.org_id = $1 AND d.id = ANY($2) AND d.deleted_at IS NULL FOR UPDATE OF d`,
-			org, ids, v.UserID, v.TeamID, vm)
+			org, ids, v.AccountID, vm)
 		if err != nil {
 			return err
 		}
@@ -276,15 +276,15 @@ func (s *Store) ConfirmReleases(ctx context.Context, node uuid.UUID, inUse []uui
 }
 
 // ForceRelease drops a releasing export without the node's confirmation; the old key and port die with it.
-func (s *Store) ForceRelease(ctx context.Context, org, disk uuid.UUID) error {
+func (s *Store) ForceRelease(ctx context.Context, account, disk uuid.UUID) error {
 	tag, err := s.q.Exec(ctx, `
 		DELETE FROM disk_exports e USING disks d
-		WHERE e.disk_id = d.id AND d.id = $2 AND d.org_id = $1 AND e.releasing`, org, disk)
+		WHERE e.disk_id = d.id AND d.id = $2 AND d.account_id = $1 AND e.releasing`, account, disk)
 	if err != nil || tag.RowsAffected() > 0 {
 		return err
 	}
 	var exists bool
-	if err := s.q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM disks WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL)", disk, org).Scan(&exists); err != nil {
+	if err := s.q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM disks WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL)", disk, account).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {

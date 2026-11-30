@@ -8,7 +8,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api, ApiError } from '@/api'
 import BuildLog from '@/components/BuildLog.vue'
 import RecipeEditor from '@/components/RecipeEditor.vue'
-import { scopeKey, scopeLabel, scopeRef } from '@/composables/envScopes'
+import TagsEditor from '@/components/TagsEditor.vue'
 import {
   buildActive,
   buildDuration,
@@ -16,8 +16,6 @@ import {
   buildTones,
   commitOf,
   formatBytes,
-  imageScope,
-  imageScopes,
   shortDigest,
   type Build,
   type Image,
@@ -25,13 +23,13 @@ import {
 } from '@/composables/images'
 import { useCrumbs } from '@/composables/useCrumbs'
 import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
+import { memberNames, useAccount } from '@/composables/useAccount'
 import { Card, CommandBox, CopyButton, DataTable, KeyValue, KeyValueList, PageHeader, Section, Tag } from '@/ui'
 
 const { t, d } = useI18n()
 const route = useRoute()
 const router = useRouter()
-const { org } = useOrg()
+const { account, can } = useAccount()
 const { me } = useMe()
 const { setCrumbs } = useCrumbs()
 
@@ -48,35 +46,30 @@ const image = ref<Image | null>(null)
 const builds = ref<Build[]>([])
 const versions = ref<ImageVersion[]>([])
 const people = ref<Record<string, string>>({})
-const teams = ref<{ id: string; name: string }[]>([])
 const error = ref('')
 const busy = ref(false)
 
 const name = ref('')
 const description = ref('')
-const scope = ref('')
 const autoSchedule = ref('off')
 const autoOnBaseChange = ref(false)
 const sourceMode = ref('files')
 const sourceRepo = ref('')
 const sourceRef = ref('')
 const sourcePath = ref('')
-const confirmWiden = ref('')
 const confirmDelete = ref(false)
 const tagFor = ref<ImageVersion | null>(null)
 const tagName = ref('')
 const versionPending = ref<ImageVersion | null>(null)
 
-const base = () => `/api/orgs/${org.value?.id}/images/${imageId.value}`
+const base = () => `/api/accounts/${account.value?.id}/images/${imageId.value}`
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 const fmt = (v: string) => d(new Date(v), { dateStyle: 'short', timeStyle: 'short' })
 const person = (id: string) => people.value[id] ?? (id === me.value?.user.id ? me.value.user.name : id.slice(0, 8))
 
 const selectedBuild = computed(() => builds.value.find((b) => b.id === buildId.value) ?? null)
-const scopes = computed(() => imageScopes(teams.value))
 const autoOptions = computed(() => ['off', 'daily', 'weekly'].map((v) => ({ value: v, label: t(`images.autoSchedules.${v}`) })))
 const autoChanged = computed(() => !!image.value && (autoSchedule.value !== (image.value.autoSchedule || 'off') || autoOnBaseChange.value !== image.value.autoOnBaseChange))
-const scopeOptions = computed(() => scopes.value.map((s) => ({ value: scopeKey(s), label: scopeLabel(s, t) })))
 const buildColumns = computed<TableColumn[]>(() => [
   { key: 'state', label: t('images.state') },
   { key: 'revision', label: t('images.revisionCol') },
@@ -96,42 +89,35 @@ const versionColumns = computed<TableColumn[]>(() => [
 ])
 
 watchEffect(() => {
-  if (image.value && org.value) setCrumbs(route.path, [{ label: image.value.name, to: route.path }, { label: t(`images.tabs.${tab.value}`) }])
+  if (image.value && account.value) setCrumbs(route.path, [{ label: image.value.name, to: route.path }, { label: t(`images.tabs.${tab.value}`) }])
 })
 
 async function load() {
-  if (!org.value) return
-  const id = org.value.id
+  if (!account.value) return
+  const id = account.value.id
   try {
     const [img, bs, vs] = await Promise.all([api<Image>(base()), api<Build[]>(`${base()}/builds`), api<ImageVersion[]>(`${base()}/versions`)])
-    if (id !== org.value?.id) return
+    if (id !== account.value?.id) return
     const first = !image.value
     image.value = img
     builds.value = bs
     versions.value = vs
     if (first) resetSettings()
   } catch (e) {
-    if (e instanceof ApiError && e.status === 404) return router.replace(`/orgs/${id}/images`)
+    if (e instanceof ApiError && e.status === 404) return router.replace(`/accounts/${id}/images`)
     error.value = message(e)
   }
 }
 
 async function loadPeople() {
-  if (!org.value) return
-  const id = org.value.id
-  const [ms, ts] = await Promise.all([
-    api<{ id: string; name: string; email: string }[]>(`/api/orgs/${id}/members`).catch(() => []),
-    api<{ id: string; name: string }[]>(`/api/orgs/${id}/teams`).catch(() => []),
-  ])
-  people.value = Object.fromEntries(ms.map((m) => [m.id, m.name || m.email]))
-  teams.value = ts
+  if (!account.value) return
+  people.value = await memberNames(account.value.orgId)
 }
 
 function resetSettings() {
   if (!image.value) return
   name.value = image.value.name
   description.value = image.value.description
-  scope.value = scopeKey(imageScope(image.value))
   autoSchedule.value = image.value.autoSchedule || 'off'
   autoOnBaseChange.value = image.value.autoOnBaseChange
   resetSource()
@@ -203,30 +189,11 @@ const approveRevision = () =>
     image.value = await api<Image>(base(), { method: 'PATCH', body: JSON.stringify({ approveRevision: image.value?.recipeRevision }) })
   })
 
-async function saveScope(confirmDeleteVersions = false) {
-  const target = scopes.value.find((s) => scopeKey(s) === scope.value)
-  if (!target) return
-  busy.value = true
-  error.value = ''
-  try {
-    image.value = await api<Image>(base(), { method: 'PATCH', body: JSON.stringify({ ...scopeRef(target), confirmDeleteVersions }) })
-    confirmWiden.value = ''
-  } catch (e) {
-    if (e instanceof ApiError && e.code === 'widen_deletes_versions' && !confirmDeleteVersions) confirmWiden.value = e.message
-    else {
-      error.value = message(e)
-      confirmWiden.value = ''
-    }
-  } finally {
-    busy.value = false
-  }
-  await load()
-}
 
 const remove = () =>
   run(async () => {
     await api(base(), { method: 'DELETE' })
-    router.replace(`/orgs/${org.value?.id}/images`)
+    router.replace(`/accounts/${account.value?.id}/images`)
   })
 
 function openTag(v: ImageVersion) {
@@ -252,7 +219,7 @@ const timer = window.setInterval(() => document.visibilityState === 'visible' &&
 onBeforeUnmount(() => window.clearInterval(timer))
 
 watch(
-  () => [org.value?.id, imageId.value],
+  () => [account.value?.id, imageId.value],
   () => {
     image.value = null
     builds.value = []
@@ -266,12 +233,11 @@ watch(
 </script>
 
 <template>
-  <template v-if="org">
+  <template v-if="account">
     <p v-if="error && !image" role="alert" class="load-error">{{ error }}</p>
     <template v-if="image">
       <PageHeader :icon="Layers" :title="image.name" mono :subtitle="image.description || image.ref">
         <template #tags>
-          <Tag>{{ scopeLabel(imageScope(image), t) }}</Tag>
           <Tag v-if="image.lastBuildState" :tone="buildTones[image.lastBuildState as keyof typeof buildTones]">{{ t(`images.states.${image.lastBuildState}`) }}</Tag>
           <Tag v-if="image.autoError" tone="warning" :title="image.autoError">{{ t('images.autoFailedTag') }}</Tag>
         </template>
@@ -298,7 +264,7 @@ watch(
             </form>
           </Card>
         </Section>
-        <RecipeEditor v-if="tab === 'recipe'" :org-id="org.id" :image="image" :base="base()" @saved="load" />
+        <RecipeEditor v-if="tab === 'recipe'" :account-id="account.id" :image="image" :base="base()" @saved="load" />
 
         <template v-if="tab === 'builds'">
           <Section v-if="selectedBuild" :label="t('images.buildLog', { id: selectedBuild.id.slice(0, 8) })">
@@ -386,17 +352,15 @@ watch(
                 {{ t('images.description') }}
                 <Textarea v-model="description" :disabled="!image.canEdit || busy" :aria-label="t('images.description')" />
               </label>
+              <span class="muted">{{ t('resource.createdBy', { name: person(image.createdBy) }) }}</span>
               <p v-if="image.canEdit">
                 <Button variant="accent" :disabled="busy || (name === image.name && description.trim() === image.description)" @click="saveGeneral">{{ t('env.save') }}</Button>
               </p>
             </Card>
           </Section>
-          <Section :label="t('images.visibility')" :description="t('images.visibilityHint')">
+          <Section :label="t('tags.title')">
             <Card>
-              <p class="tags">
-                <Select v-model="scope" :options="scopeOptions" :disabled="!image.canEdit || busy" :aria-label="t('images.visibility')" />
-                <Button v-if="image.canEdit" :disabled="busy || scope === scopeKey(imageScope(image))" @click="saveScope()">{{ t('env.save') }}</Button>
-              </p>
+              <TagsEditor v-model="image.tags" :url="`${base()}/tags`" :disabled="!image.canEdit || !can('images:image:tag')" />
             </Card>
           </Section>
           <Section :label="t('images.autoTitle')" :description="t('images.autoHint')">
@@ -428,13 +392,6 @@ watch(
         </template>
       </div>
 
-      <Dialog :open="!!confirmWiden" :title="t('images.widenTitle')" :description="t('images.widenBody')" @update:open="(o) => !o && !busy && (confirmWiden = '')">
-        <p role="alert">{{ confirmWiden }}</p>
-        <template #actions>
-          <Button :disabled="busy" @click="confirmWiden = ''">{{ t('profile.cancel') }}</Button>
-          <Button variant="danger" :disabled="busy" @click="saveScope(true)">{{ t('images.widenConfirm') }}</Button>
-        </template>
-      </Dialog>
       <Dialog :open="confirmDelete" :title="t('images.deleteTitle')" :description="t('images.deleteBody', { name: image.ref })" @update:open="(o) => !o && !busy && (confirmDelete = false)">
         <template #actions>
           <Button :disabled="busy" @click="confirmDelete = false">{{ t('profile.cancel') }}</Button>

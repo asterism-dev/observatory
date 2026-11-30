@@ -14,7 +14,7 @@ import (
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
-func newImageEnv(t *testing.T) (*store.Store, store.Org, uuid.UUID, store.Team) {
+func newImageEnv(t *testing.T) (*store.Store, store.Org, uuid.UUID, store.Account) {
 	t.Helper()
 	s, u, org, team := newEnvStore(t)
 	return s, org, u.User.ID, team
@@ -22,50 +22,55 @@ func newImageEnv(t *testing.T) (*store.Store, store.Org, uuid.UUID, store.Team) 
 
 func newImage(t *testing.T, s *store.Store, org store.Org, user uuid.UUID, name string) store.Image {
 	t.Helper()
-	img, err := s.CreateImage(context.Background(), store.Image{OrgID: org.ID, Scope: store.EnvScopeOrg, Name: name, CreatedBy: user})
+	img, err := s.CreateImage(context.Background(), store.Image{OrgID: org.ID, AccountID: defaultAccount(t, s, org.ID), Name: name, CreatedBy: user})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return img
 }
 
-func TestImageNameUniquePerScopeOwner(t *testing.T) {
+func TestImageNameUniquePerAccount(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.New(t)
 	s := store.New(pool).WithMasterKey(testKey(1))
 	a := login(t, s, "a").User.ID
-	b := login(t, s, "b").User.ID
 	org := mustCreateOrg(t, s, "I", a)
-	execSQL(t, pool, `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')`, org.ID, b)
-	team, err := s.CreateTeam(ctx, org.ID, "core")
+	team, err := s.CreateAccount(ctx, org.ID, "core", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []struct {
-		scope store.EnvScope
-		owner *uuid.UUID
-	}{{store.EnvScopeUser, &a}, {store.EnvScopeUser, &b}, {store.EnvScopeTeam, &team.ID}, {store.EnvScopeOrg, nil}} {
-		if _, err := s.CreateImage(ctx, store.Image{OrgID: org.ID, Scope: c.scope, OwnerID: c.owner, Name: "tools", CreatedBy: a}); err != nil {
-			t.Fatalf("%s: %v", c.scope, err)
+	def, core := defaultAccount(t, s, org.ID), team.ID
+	for _, acc := range []uuid.UUID{def, core} {
+		if _, err := s.CreateImage(ctx, store.Image{OrgID: org.ID, AccountID: acc, Name: "tools", Tags: map[string]string{"k": "v"}, CreatedBy: a}); err != nil {
+			t.Fatalf("%s: %v", acc, err)
 		}
 	}
-	_, err = s.CreateImage(ctx, store.Image{OrgID: org.ID, Scope: store.EnvScopeUser, OwnerID: &a, Name: "tools", CreatedBy: a})
-	if !errors.Is(err, store.ErrImageExists) {
+	if _, err := s.CreateImage(ctx, store.Image{OrgID: org.ID, AccountID: def, Name: "tools", CreatedBy: a}); !errors.Is(err, store.ErrImageExists) {
 		t.Fatalf("duplicate: %v", err)
 	}
-	got, err := s.ImageByName(ctx, org.ID, store.EnvScopeTeam, &team.ID, "tools")
-	if err != nil || got.OwnerID == nil || *got.OwnerID != team.ID {
+	if _, err := s.CreateImage(ctx, store.Image{OrgID: org.ID, Name: "x", CreatedBy: a}); !errors.Is(err, store.ErrNoAccount) {
+		t.Fatalf("without account: %v", err)
+	}
+	got, err := s.ImageByName(ctx, core, "tools")
+	if err != nil || got.AccountID != core || got.Tags["k"] != "v" || got.CreatedBy != a {
 		t.Fatalf("by name: %+v %v", got, err)
 	}
-	if _, err := s.ImageByName(ctx, org.ID, store.EnvScopeOrg, nil, "tools"); err != nil {
-		t.Fatalf("org by name: %v", err)
+	if imgs, _ := s.AccountImages(ctx, core); len(imgs) != 1 || imgs[0].ID != got.ID {
+		t.Fatalf("account list: %+v", imgs)
 	}
-	if imgs, _ := s.ListImages(ctx, org.ID); len(imgs) != 4 {
-		t.Fatalf("list: %d", len(imgs))
+	if _, err := s.LockImage(ctx, def, got.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("image of another account: %v", err)
 	}
-	up, err := s.UpdateImage(ctx, store.Image{ID: got.ID, OrgID: org.ID, Scope: store.EnvScopeUser, OwnerID: &a, Name: "tools"})
-	if !errors.Is(err, store.ErrImageExists) {
-		t.Fatalf("move onto taken name: %v %+v", err, up)
+	other, _ := s.CreateImage(ctx, store.Image{OrgID: org.ID, AccountID: core, Name: "other", CreatedBy: a})
+	other.Name = "tools"
+	if _, err := s.UpdateImage(ctx, other); !errors.Is(err, store.ErrImageExists) {
+		t.Fatalf("rename onto taken name: %v", err)
+	}
+	if tagged, err := s.SetImageTags(ctx, core, got.ID, map[string]string{"env": "prod"}); err != nil || len(tagged.Tags) != 1 || tagged.Tags["env"] != "prod" {
+		t.Fatalf("tags: %+v %v", tagged, err)
+	}
+	if _, err := s.SetImageTags(ctx, def, got.ID, map[string]string{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("tags through another account: %v", err)
 	}
 }
 
@@ -76,7 +81,7 @@ func TestRecipeRevisionsIncrement(t *testing.T) {
 	if img.RecipeRevision != nil {
 		t.Fatalf("fresh image has revision %v", *img.RecipeRevision)
 	}
-	refs := []store.RecipeRef{{Kind: "secret", Scope: store.EnvScopeOrg, Name: "TOKEN"}}
+	refs := []store.RecipeRef{{Kind: "secret", Name: "TOKEN"}}
 	for want := 1; want <= 2; want++ {
 		n, err := s.AddRecipeRevision(ctx, store.RecipeRevision{ImageID: img.ID, CreatedBy: user, Refs: refs,
 			Files: []store.RecipeFile{{Path: "Dockerfile", Mode: 0o644, Content: []byte(fmt.Sprintf("FROM x # %d", want))}, {Path: "bin/run.sh", Mode: 0o755, Content: []byte{0, 1}}}})
@@ -84,7 +89,7 @@ func TestRecipeRevisionsIncrement(t *testing.T) {
 			t.Fatalf("revision %d: got %d, %v", want, n, err)
 		}
 	}
-	cur, _ := s.Image(ctx, org.ID, img.ID)
+	cur, _ := s.AnyImage(ctx, img.ID)
 	if cur.RecipeRevision == nil || *cur.RecipeRevision != 2 {
 		t.Fatalf("current: %v", cur.RecipeRevision)
 	}
@@ -171,12 +176,6 @@ func TestDeleteVersionDropsTags(t *testing.T) {
 	if err := s.DeleteImageVersion(ctx, img.ID, "sha256:b"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("delete twice: %v", err)
 	}
-	if err := s.DeleteImageVersions(ctx, img.ID); err != nil {
-		t.Fatal(err)
-	}
-	if tags, _ := s.ImageTags(ctx, img.ID); len(tags) != 0 {
-		t.Fatalf("tags after delete all: %v", tags)
-	}
 }
 
 func TestBuildLogTruncation(t *testing.T) {
@@ -258,46 +257,44 @@ func TestBuildLogLiveCap(t *testing.T) {
 	}
 }
 
-func TestImageDefaultFallsBackWhenImageDeleted(t *testing.T) {
+func TestImageDefaultPerAccount(t *testing.T) {
 	ctx := context.Background()
-	s, org, user, team := newImageEnv(t)
+	s, org, user, _ := newImageEnv(t)
+	acc := defaultAccount(t, s, org.ID)
 	img := newImage(t, s, org, user, "d")
 	keep := newImage(t, s, org, user, "keep")
-	for _, d := range []store.ImageDefault{
-		{OrgID: org.ID, Scope: store.EnvScopeOrg, ImageID: img.ID, Tag: "latest"},
-		{OrgID: org.ID, Scope: store.EnvScopeTeam, OwnerID: &team.ID, ImageID: img.ID, Digest: "sha256:a"},
-		{OrgID: org.ID, Scope: store.EnvScopeUser, OwnerID: &user, ImageID: keep.ID, Tag: "latest"},
-	} {
+	if _, err := s.ImageDefault(ctx, acc); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("no default yet: %v", err)
+	}
+	for _, d := range []store.ImageDefault{{OrgID: org.ID, AccountID: acc, ImageID: keep.ID, Tag: "v1"}, {OrgID: org.ID, AccountID: acc, ImageID: img.ID, Digest: "sha256:a"}} {
 		if err := s.SetImageDefault(ctx, d); err != nil {
-			t.Fatalf("%s: %v", d.Scope, err)
+			t.Fatal(err)
 		}
 	}
-	if err := s.SetImageDefault(ctx, store.ImageDefault{OrgID: org.ID, Scope: store.EnvScopeOrg, ImageID: keep.ID, Tag: "v1"}); err != nil {
+	if d, err := s.ImageDefault(ctx, acc); err != nil || d.ImageID != img.ID || d.Digest != "sha256:a" || d.Tag != "" {
+		t.Fatalf("after upsert: %+v %v", d, err)
+	}
+	if err := s.DeleteImage(ctx, acc, img.ID); err != nil {
 		t.Fatal(err)
 	}
-	ds, _ := s.ImageDefaults(ctx, org.ID)
-	if len(ds) != 3 {
-		t.Fatalf("defaults after upsert: %+v", ds)
+	if _, err := s.ImageDefault(ctx, acc); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("default of a deleted image: %v", err)
 	}
-	if err := s.DeleteImage(ctx, org.ID, img.ID); err != nil {
+	if err := s.SetImageDefault(ctx, store.ImageDefault{OrgID: org.ID, AccountID: acc, ImageID: keep.ID}); err != nil {
 		t.Fatal(err)
 	}
-	ds, _ = s.ImageDefaults(ctx, org.ID)
-	if len(ds) != 2 || ds[0].Scope == store.EnvScopeTeam || ds[1].Scope == store.EnvScopeTeam {
-		t.Fatalf("defaults after delete: %+v", ds)
-	}
-	if err := s.ClearImageDefault(ctx, org.ID, store.EnvScopeUser, &user); err != nil {
+	if err := s.ClearImageDefault(ctx, acc); err != nil {
 		t.Fatal(err)
 	}
-	if ds, _ = s.ImageDefaults(ctx, org.ID); len(ds) != 1 || ds[0].Scope != store.EnvScopeOrg {
-		t.Fatalf("defaults after clear: %+v", ds)
+	if _, err := s.ImageDefault(ctx, acc); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("after clear: %v", err)
 	}
-	if err := s.DeleteImage(ctx, org.ID, img.ID); !errors.Is(err, store.ErrNotFound) {
+	if err := s.DeleteImage(ctx, acc, img.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("delete twice: %v", err)
 	}
 }
 
-func TestOrgImageUsageCountsSharedLayersOnce(t *testing.T) {
+func TestImageStorageCountsSharedLayersOnce(t *testing.T) {
 	ctx := context.Background()
 	pool := dbtest.New(t)
 	s := store.New(pool).WithMasterKey(testKey(1))
@@ -317,19 +314,17 @@ func TestOrgImageUsageCountsSharedLayersOnce(t *testing.T) {
 		execSQL(t, pool, `INSERT INTO image_version_layers (image_id, version_digest, digest, size) VALUES ($1, $2, 'sha256:base', 100), ($1, $2, $3, 10)`,
 			v.img.ID, v.digest, "sha256:own-"+v.digest)
 	}
-	got, err := s.OrgImageUsage(ctx, org.ID)
-	if err != nil || got != 100+3*10 {
-		t.Fatalf("usage: %d %v", got, err)
-	}
-	if got, _ := s.OrgImageUsage(ctx, uuid.New()); got != 0 {
-		t.Fatalf("empty org: %d", got)
+	execSQL(t, pool, `INSERT INTO limits (org_id, image_storage_gb) VALUES ($1, 1)`, org.ID)
+	got, err := s.ImageStorageUse(ctx, a.AccountID)
+	if err != nil || len(got) != 1 || got[0].Used != 100+3*10 {
+		t.Fatalf("usage: %+v %v", got, err)
 	}
 }
 
 func TestLimitsImageStorage(t *testing.T) {
 	ctx := context.Background()
 	s, org, user, team := newImageEnv(t)
-	teamScope := "team:" + team.ID.String()
+	teamScope := store.AccountScope(team.ID)
 	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{ImageStorageGB: ip(10)}); err != nil {
 		t.Fatal(err)
 	}
@@ -347,6 +342,46 @@ func TestLimitsImageStorage(t *testing.T) {
 		t.Fatalf("limits: %+v %v", ls, err)
 	}
 	_ = user
+}
+
+func TestImageStorageUsePerOrgAndAccount(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.New(t)
+	s := store.New(pool).WithMasterKey(testKey(1))
+	u := login(t, s, "usage").User.ID
+	org := mustCreateOrg(t, s, "U", u)
+	def := defaultAccount(t, s, org.ID)
+	var ml uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO accounts (org_id, name) VALUES ($1, 'ml') RETURNING id`, org.ID).Scan(&ml); err != nil {
+		t.Fatal(err)
+	}
+	for i, acc := range []uuid.UUID{def, ml} {
+		img, err := s.CreateImage(ctx, store.Image{OrgID: org.ID, AccountID: acc, Name: "i", CreatedBy: u})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddImageVersion(ctx, store.ImageVersion{ImageID: img.ID, Digest: "sha256:v", Source: store.VersionFromPush,
+			Layers: []store.ImageLayer{{Digest: fmt.Sprint("sha256:l", i), Size: 10}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if uses, err := s.ImageStorageUse(ctx, ml); err != nil || len(uses) != 0 {
+		t.Fatalf("without limits: %+v %v", uses, err)
+	}
+	if err := s.SetLimits(ctx, org.ID, "org", store.Limits{ImageStorageGB: ip(5)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLimits(ctx, org.ID, store.AccountScope(ml), store.Limits{ImageStorageGB: ip(1)}); err != nil {
+		t.Fatal(err)
+	}
+	uses, err := s.ImageStorageUse(ctx, ml, store.ImageLayer{Digest: "sha256:new", Size: 5})
+	if err != nil || len(uses) != 2 || uses[0] != (store.ImageStorage{Scope: "org", LimitGB: 5, Used: 25}) ||
+		uses[1] != (store.ImageStorage{Scope: store.AccountScope(ml), LimitGB: 1, Used: 15}) {
+		t.Fatalf("uses: %+v %v", uses, err)
+	}
+	if uses, err := s.ImageStorageUse(ctx, def); err != nil || len(uses) != 1 || uses[0].Used != 20 {
+		t.Fatalf("default account: %+v %v", uses, err)
+	}
 }
 
 func TestBuildLogFinishOnce(t *testing.T) {
@@ -387,14 +422,14 @@ func TestImageSourceRoundTrip(t *testing.T) {
 	if err := s.SetImageSource(ctx, img.ID, want, user); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := s.Image(ctx, org.ID, img.ID)
+	got, _ := s.AnyImage(ctx, img.ID)
 	if got.Source != want || got.AutoBy == nil || *got.AutoBy != user || got.AutoError != "" {
 		t.Fatalf("got %+v", got)
 	}
 	if err := s.SetImageSource(ctx, img.ID, store.ImageSource{}, user); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.Image(ctx, org.ID, img.ID)
+	got, _ = s.AnyImage(ctx, img.ID)
 	if got.Source != (store.ImageSource{}) {
 		t.Fatalf("not cleared: %+v", got.Source)
 	}
@@ -415,14 +450,14 @@ func TestSetImageSourceDropsForeignApproval(t *testing.T) {
 	if err := s.SetImageSource(ctx, img.ID, src, a); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := s.Image(ctx, org.ID, img.ID)
+	got, _ := s.AnyImage(ctx, img.ID)
 	if got.AutoRevision == nil || got.AutoApprovedAt == nil {
 		t.Fatalf("same user lost approval: %+v", got)
 	}
 	if err := s.SetImageSource(ctx, img.ID, src, b); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.Image(ctx, org.ID, img.ID)
+	got, _ = s.AnyImage(ctx, img.ID)
 	if got.AutoRevision != nil || got.AutoApprovedAt != nil || got.AutoBy == nil || *got.AutoBy != b {
 		t.Fatalf("foreign approval kept: %+v", got)
 	}

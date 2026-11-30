@@ -7,19 +7,17 @@ import (
 )
 
 const (
-	varFoo    = `{"id":"e1","name":"FOO","kind":"env","scope":"org","value":"bar-plain","hosts":[],"updatedAt":"2026-11-19T13:50:00Z","updatedBy":{"id":"u1","name":"Ada Lovelace"},"canEdit":true,"canDelete":true}`
-	varToken  = `{"id":"e2","name":"TOKEN","kind":"secret","scope":"user","hosts":[],"updatedAt":"2026-11-19T11:00:00Z","updatedBy":{"id":"u1","name":"Ada Lovelace"},"canEdit":true,"canDelete":true}`
-	varGH     = `{"id":"e3","name":"GH_TOKEN","kind":"secret","scope":"team","teamId":"t1","teamName":"backend","hosts":["api.github.com","github.com"],"updatedAt":"2026-11-10T09:00:00Z","updatedBy":{"id":"u2","name":"Grace Hopper"},"canEdit":true,"canDelete":true}`
-	varsBody  = `{"vars":[` + varFoo + `,` + varToken + `,` + varGH + `],"writableScopes":[{"scope":"org"},{"scope":"user"}]}`
-	envRoute  = "/api/orgs/o1/env"
-	teamsBody = `[{"id":"t1","name":"backend"}]`
+	varFoo   = `{"id":"e1","name":"FOO","kind":"env","tags":{},"value":"bar-plain","hosts":[],"updatedAt":"2026-11-19T13:50:00Z","updatedBy":{"id":"u1","name":"Ada Lovelace"},"canEdit":true,"canDelete":true}`
+	varToken = `{"id":"e2","name":"TOKEN","kind":"secret","tags":{},"hosts":[],"updatedAt":"2026-11-19T11:00:00Z","updatedBy":{"id":"u1","name":"Ada Lovelace"},"canEdit":true,"canDelete":true}`
+	varGH    = `{"id":"e3","name":"GH_TOKEN","kind":"secret","tags":{"team":"backend"},"hosts":["api.github.com","github.com"],"updatedAt":"2026-11-10T09:00:00Z","updatedBy":{"id":"u2","name":"Grace Hopper"},"canEdit":true,"canDelete":true}`
+	varsBody = `{"vars":[` + varFoo + `,` + varToken + `,` + varGH + `]}`
+	envRoute = "/api/accounts/a1/env"
 )
 
 func varHub(t *testing.T, vars string) (*fakeHub, *cli, func() string, func() string) {
 	h := newFakeHub(t)
 	meOneOrg(h)
 	h.on("GET "+envRoute, 200, vars)
-	h.on("GET /api/orgs/o1/teams", 200, teamsBody)
 	c, out, errb := newTestCLI(t, h)
 	return h, c, out.String, errb.String
 }
@@ -58,18 +56,8 @@ func TestVarListEscapesControlCharacters(t *testing.T) {
 	}
 }
 
-func TestVarListFilter(t *testing.T) {
-	_, c, out, errb := varHub(t, varsBody)
-	if code := run(c, []string{"var", "list", "--team", "backend"}); code != 0 {
-		t.Fatal(code, errb())
-	}
-	if !strings.Contains(out(), "GH_TOKEN") || strings.Contains(out(), "FOO") || strings.Contains(out(), "\nTOKEN ") {
-		t.Errorf("filtered list %q", out())
-	}
-}
-
 func TestVarSetSecretOnlyFromStdin(t *testing.T) {
-	h, c, _, errb := varHub(t, `{"vars":[],"writableScopes":[]}`)
+	h, c, _, errb := varHub(t, `{"vars":[]}`)
 	h.on("POST "+envRoute, 201, `{"id":"e9"}`)
 	if code := run(c, []string{"var", "set", "TOKEN", "--secret", "--value", "x"}); code != 2 {
 		t.Fatal(code, errb())
@@ -82,7 +70,7 @@ func TestVarSetSecretOnlyFromStdin(t *testing.T) {
 		t.Fatal(code, errb())
 	}
 	b := body(t, h.calls("POST " + envRoute)[0])
-	if b["value"] != "s3cret-dummy" || b["kind"] != "secret" || b["scope"] != "user" || b["name"] != "TOKEN" {
+	if b["value"] != "s3cret-dummy" || b["kind"] != "secret" || b["name"] != "TOKEN" || b["tags"] != nil {
 		t.Errorf("body %v", b)
 	}
 }
@@ -90,16 +78,16 @@ func TestVarSetSecretOnlyFromStdin(t *testing.T) {
 func TestVarSetUpsert(t *testing.T) {
 	h, c, out, errb := varHub(t, varsBody)
 	h.on("PATCH "+envRoute+"/e1", 204, "")
-	if code := run(c, []string{"var", "set", "FOO", "--scope", "org", "--value", "baz"}); code != 0 {
+	if code := run(c, []string{"var", "set", "FOO", "--value", "baz"}); code != 0 {
 		t.Fatal(code, errb())
 	}
 	if got, want := h.calls("PATCH " + envRoute + "/e1")[0].Body, `{"value":"baz","kind":"env"}`; got != want {
 		t.Errorf("body %s", got)
 	}
-	if out() != "Set FOO (org).\n" {
+	if out() != "Set FOO.\n" {
 		t.Errorf("stdout %q", out())
 	}
-	if code := run(c, []string{"var", "set", "FOO", "--scope", "org", "--value", "baz", "--host", "a.example", "--host", "b.example"}); code != 0 {
+	if code := run(c, []string{"var", "set", "FOO", "--value", "baz", "--host", "a.example", "--host", "b.example"}); code != 0 {
 		t.Fatal(code, errb())
 	}
 	if got, want := h.calls("PATCH " + envRoute + "/e1")[1].Body, `{"value":"baz","kind":"env","hosts":["a.example","b.example"]}`; got != want {
@@ -118,7 +106,7 @@ func TestVarSetRefusesPlainOverSecret(t *testing.T) {
 }
 
 func TestSecretNeverEchoed(t *testing.T) {
-	h, c, out, errb := varHub(t, `{"vars":[],"writableScopes":[]}`)
+	h, c, out, errb := varHub(t, `{"vars":[]}`)
 	h.on("POST "+envRoute, 201, `{"id":"e9"}`)
 	c.stdin = strings.NewReader("s3cret-dummy\n")
 	if code := run(c, []string{"var", "set", "TOKEN", "--secret"}); code != 0 {
@@ -138,29 +126,6 @@ func TestSecretNeverEchoed(t *testing.T) {
 	}
 }
 
-func TestVarMoveBody(t *testing.T) {
-	h, c, out, errb := varHub(t, varsBody)
-	h.on("POST "+envRoute+"/e1/move", 204, "")
-	if code := run(c, []string{"var", "move", "FOO", "--scope", "org", "--to-team", "backend"}); code != 0 {
-		t.Fatal(code, errb())
-	}
-	if got, want := h.calls("POST " + envRoute + "/e1/move")[0].Body, `{"scope":"team","teamId":"t1"}`; got != want {
-		t.Errorf("body %s", got)
-	}
-	if code := run(c, []string{"var", "move", "FOO", "--scope", "org", "--to", "private"}); code != 0 {
-		t.Fatal(code, errb())
-	}
-	if got, want := h.calls("POST " + envRoute + "/e1/move")[1].Body, `{"scope":"user"}`; got != want {
-		t.Errorf("body %s", got)
-	}
-	if !strings.Contains(out(), "Moved FOO to team backend.") {
-		t.Errorf("stdout %q", out())
-	}
-	if code := run(c, []string{"var", "move", "FOO", "--scope", "org"}); code != 2 {
-		t.Fatal(code, errb())
-	}
-}
-
 func TestVarDeleteConfirms(t *testing.T) {
 	h, c, _, errb := varHub(t, varsBody)
 	h.on("DELETE "+envRoute+"/e2", 204, "")
@@ -176,30 +141,24 @@ func TestVarDeleteConfirms(t *testing.T) {
 	if len(h.calls("DELETE "+envRoute+"/e2")) != 1 {
 		t.Error("no DELETE")
 	}
-	if code := run(c, []string{"var", "delete", "TOKEN", "--scope", "org", "--yes"}); code != 5 {
+	if code := run(c, []string{"var", "delete", "NOPE", "--yes"}); code != 5 {
 		t.Fatal(code, errb())
 	}
 }
 
-func TestVarTeamScope(t *testing.T) {
+func TestVarSetTags(t *testing.T) {
 	h, c, out, errb := varHub(t, varsBody)
 	h.on("POST "+envRoute, 201, `{"id":"e9"}`)
-	if code := run(c, []string{"var", "set", "REGION", "--team", "backend", "--value", "eu"}); code != 0 {
+	if code := run(c, []string{"var", "set", "REGION", "--tag", "team=backend", "--value", "eu"}); code != 0 {
 		t.Fatal(code, errb())
 	}
-	b := body(t, h.calls("POST " + envRoute)[0])
-	if b["scope"] != "team" || b["teamId"] != "t1" || b["kind"] != "env" || b["value"] != "eu" {
-		t.Errorf("body %v", b)
+	if got, want := h.calls("POST " + envRoute)[0].Body, `{"name":"REGION","value":"eu","kind":"env","hosts":[],"tags":{"team":"backend"}}`; got != want {
+		t.Errorf("body %s", got)
 	}
-	if out() != "Set REGION (team backend).\n" {
+	if out() != "Set REGION.\n" {
 		t.Errorf("stdout %q", out())
 	}
-	h.on("PATCH "+envRoute+"/e3", 204, "")
-	c.stdin = strings.NewReader("s3cret-dummy")
-	if code := run(c, []string{"var", "set", "GH_TOKEN", "--team", "backend", "--secret"}); code != 0 {
-		t.Fatal(code, errb())
-	}
-	if len(h.calls("PATCH "+envRoute+"/e3")) != 1 {
-		t.Error("team var not patched")
+	if code := run(c, []string{"var", "set", "FOO", "--tag", "a=b", "--value", "x"}); code != 2 || !strings.Contains(errb(), "tag set var FOO") {
+		t.Errorf("tags on an existing variable: %d %q", code, errb())
 	}
 }

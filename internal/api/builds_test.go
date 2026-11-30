@@ -18,8 +18,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/builds"
+	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/telemetry"
@@ -42,7 +42,7 @@ func (e *env) withBuildLogs(logs *telemetry.LogWriter) *buildEnv {
 	m := e.withManifests()
 	m.manifests = map[string]registry.Manifest{}
 	be := &buildEnv{env: e, manifests: m}
-	sched := builds.New(e.store, "http://hub.internal:8090/", builderRef, nil, e.api.fleet.NotifyOrg, func(uuid.UUID) bool { return true })
+	sched := builds.New(e.store, e.api.iam, "http://hub.internal:8090/", builderRef, nil, e.api.fleet.NotifyOrg, func(uuid.UUID) bool { return true })
 	e.api.builds = sched
 	iss, err := registry.LoadIssuer(e.t.TempDir())
 	if err != nil {
@@ -50,7 +50,7 @@ func (e *env) withBuildLogs(logs *telemetry.LogWriter) *buildEnv {
 	}
 	mux := http.NewServeMux()
 	BuildEndpoints(mux, e.store, sched, m, e.api.tags, logs)
-	RegistryEndpoints(mux, e.store, e.z, Registry{Upstream: &url.URL{Scheme: "http", Host: "registry.invalid"}, PublicURL: &url.URL{Scheme: "https", Host: "hub.test"},
+	RegistryEndpoints(mux, e.store, e.api.iam, Registry{Upstream: &url.URL{Scheme: "http", Host: "registry.invalid"}, PublicURL: &url.URL{Scheme: "https", Host: "hub.test"},
 		Issuer: iss, Builds: e.store, Manifests: m, Tags: e.api.tags, EventsSecret: eventsSecret})
 	be.sched, be.agent = sched, mux
 	return be
@@ -84,11 +84,11 @@ func (e *buildEnv) recipeImage(tok string, org uuid.UUID, name, refs string) uui
 	return id
 }
 
-func buildsPath(org, img uuid.UUID) string { return imagePath(org, img) + "/builds" }
+func (e *env) buildsPath(org, img uuid.UUID) string { return e.imagePath(img) + "/builds" }
 
 func (e *buildEnv) startBuild(tok string, org, img uuid.UUID) uuid.UUID {
 	e.t.Helper()
-	rec := e.do("POST", buildsPath(org, img), tok)
+	rec := e.do("POST", e.buildsPath(org, img), tok)
 	if rec.Code != 202 {
 		e.t.Fatalf("start build: %d %s", rec.Code, rec.Body.String())
 	}
@@ -148,49 +148,52 @@ func TestBuildRequiresRefUse(t *testing.T) {
 	org := e.createOrg(aliceTok, "Acme")
 	e.addMember(org, bob, store.RoleAdmin)
 	e.addMember(org, carol, store.RoleMember)
-	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret","scope":"org"}`)
-	img := e.recipeImage(aliceTok, org, "tools", `[{"kind":"secret","scope":"org","name":"ORG_TOKEN"}]`)
-	bare := e.createImage(aliceTok, org, `{"name":"bare","scope":"org"}`)
-	deny := e.createRole(aliceTok, org, `{"name":"no secrets","rules":[{"effect":"deny","object":"org/env","action":"env:use"}]}`)
-	e.bind(aliceTok, org, authz.UserSubject(bob.ID), deny)
+	e.bindAccount(e.orgAccount(org), carol, "viewer")
+	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret"}`)
+	img := e.recipeImage(aliceTok, org, "tools", `[{"kind":"secret","name":"ORG_TOKEN"}]`)
+	bare := e.createImage(aliceTok, org, `{"name":"bare"}`)
+	e.denyIn(e.orgAccount(org), bob.ID, "secrets:env:use")
 
-	if rec := e.do("POST", buildsPath(org, bare), aliceTok); rec.Code != 422 {
+	if rec := e.do("POST", e.buildsPath(org, bare), aliceTok); rec.Code != 422 {
 		t.Fatalf("no recipe: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.do("POST", buildsPath(org, img), carolTok); rec.Code != 403 {
-		t.Fatalf("member without image:build: %d", rec.Code)
+	if rec := e.do("POST", e.buildsPath(org, img), carolTok); rec.Code != 403 {
+		t.Fatalf("viewer builds: %d", rec.Code)
 	}
-	if rec := e.do("POST", buildsPath(org, img), bobTok); rec.Code != 403 || !strings.Contains(rec.Body.String(), "forbidden") {
+	if rec := e.do("POST", e.buildsPath(org, img), bobTok); rec.Code != 403 || !strings.Contains(rec.Body.String(), "forbidden") {
 		t.Fatalf("builder without use on the reference: %d %s", rec.Code, rec.Body.String())
 	}
-	if es := e.audit("env:use"); len(es) != 1 || es[0].ActorID != bob.ID.String() || es[0].Result != store.ResultDenied {
+	if es := e.audit("secrets:env:use"); len(es) != 1 || es[0].ActorID != bob.ID.String() || es[0].Result != store.ResultDenied {
 		t.Fatalf("denied audit: %+v", es)
 	}
 	id := e.startBuild(aliceTok, org, img)
-	if rec := e.do("POST", buildsPath(org, img), aliceTok); rec.Code != 409 {
+	if rec := e.do("POST", e.buildsPath(org, img), aliceTok); rec.Code != 409 {
 		t.Fatalf("second build: %d", rec.Code)
 	}
-	if es := e.audit(store.ActionImageBuild); len(es) != 2 || es[0].Result != store.ResultAllowed || es[0].Details["buildId"] != id.String() {
+	if es := e.audit(store.ActionImageBuild); len(es) != 1 || es[0].Result != store.ResultAllowed || es[0].Details["buildId"] != id.String() {
 		t.Fatalf("build audit: %+v", es)
+	}
+	if es := e.audit("images:image:build"); len(es) != 1 || es[0].ActorID != carol.ID.String() || es[0].Result != store.ResultDenied {
+		t.Fatalf("denied build audit: %+v", es)
 	}
 	e.exec("DELETE FROM env_vars WHERE name = 'ORG_TOKEN'")
 	if _, err := e.sched.Finish(context.Background(), id, store.BuildCancelled, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if rec := e.do("POST", buildsPath(org, img), aliceTok); rec.Code != 422 || !strings.Contains(rec.Body.String(), "no longer exists") {
+	if rec := e.do("POST", e.buildsPath(org, img), aliceTok); rec.Code != 422 || !strings.Contains(rec.Body.String(), "no longer exists") {
 		t.Fatalf("deleted reference: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
 func TestBootEnvSkipsGcloud(t *testing.T) {
 	e := newEnv(t).withBuilds()
-	alice, aliceTok := e.user("alice")
+	_, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
-	e.connect(aliceTok, org, gcloudBody("user", adcJSON("authorized_user", dummyGRefres, "my-project"), ""))
+	e.connect(aliceTok, org, gcloudBody(adcJSON("authorized_user", dummyGRefres, "my-project"), ""))
 	img := e.recipeImage(aliceTok, org, "tools", "")
 	b, _ := e.running(aliceTok, org, img)
 	// The API refuses such a recipe; a revision stored before that rule must still not hand out the token.
-	e.exec(`UPDATE recipe_revisions SET refs = jsonb_build_array(jsonb_build_object('Kind', 'integration', 'Scope', 'user', 'OwnerID', $1::text, 'Name', 'gcloud')) WHERE image_id = $2`, alice.ID.String(), img)
+	e.exec(`UPDATE recipe_revisions SET refs = '[{"Kind":"integration","Name":"gcloud"}]' WHERE image_id = $1`, img)
 	ctx := context.Background()
 	v, err := e.store.VM(ctx, org, *b.VMID)
 	if err != nil {
@@ -212,31 +215,36 @@ func TestBootEnvSkipsGcloud(t *testing.T) {
 func TestBuildCreatesHiddenBuilderVM(t *testing.T) {
 	e := newEnv(t).withBuilds()
 	alice, aliceTok := e.user("alice")
-	bob, bobTok := e.user("bob")
+	_, bobTok := e.user("bob")
 	org := e.createOrg(aliceTok, "Acme")
-	e.addMember(org, bob, store.RoleMember)
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"real-value-123","kind":"secret","scope":"org","hosts":["api.example.com"]}`)
 	e.createEnv(aliceTok, org, `{"name":"UNUSED","value":"x","kind":"secret","scope":"org"}`)
-	e.createEnv(aliceTok, org, `{"name":"MINE","value":"y","kind":"secret","scope":"user"}`)
-	e.connect(aliceTok, org, githubBody("org", ""))
-	img := e.recipeImage(aliceTok, org, "tools", `[{"kind":"secret","scope":"org","name":"ORG_TOKEN"},{"kind":"integration","scope":"org","name":"github"}]`)
+	e.accountEnv(org, e.orgAccount(org), alice.ID, "MINE")
+	e.connect(aliceTok, org, githubBody(""))
+	img := e.recipeImage(aliceTok, org, "tools", `[{"kind":"secret","name":"ORG_TOKEN"},{"kind":"integration","name":"github"}]`)
 	b, secret := e.running(aliceTok, org, img)
 	ctx := context.Background()
 
 	var list struct{ VMs []vmJSON }
-	decode(t, e.do("GET", "/api/orgs/"+org.String()+"/vms", aliceTok), &list)
+	decode(t, e.do("GET", vmsPath(e.orgAccount(org)), aliceTok), &list)
 	if len(list.VMs) != 0 {
 		t.Fatalf("builder VM listed: %+v", list.VMs)
 	}
-	if rec := e.do("GET", "/api/orgs/"+org.String()+"/vms/"+b.VMID.String(), aliceTok); rec.Code != 404 {
+	if rec := e.do("GET", vmsPath(e.orgAccount(org))+"/"+b.VMID.String(), aliceTok); rec.Code != 404 {
 		t.Fatalf("builder VM by id: %d", rec.Code)
 	}
-	if rec := e.do("GET", "/api/orgs/"+org.String()+"/builder-vms", bobTok); rec.Code != 403 {
-		t.Fatalf("member sees builder VMs: %d", rec.Code)
+	builders := "/api/accounts/" + e.orgAccount(org).String() + "/builder-vms"
+	if rec := e.do("GET", builders, bobTok); rec.Code != 404 {
+		t.Fatalf("outsider sees builder VMs: %d", rec.Code)
 	}
-	decode(t, e.do("GET", "/api/orgs/"+org.String()+"/builder-vms", aliceTok), &list)
+	var account, createdBy uuid.UUID
+	if err := e.pool.QueryRow(context.Background(), `SELECT account_id, created_by FROM vms WHERE id = $1`, b.VMID).
+		Scan(&account, &createdBy); err != nil || account != e.orgAccount(org) || createdBy != alice.ID {
+		t.Fatalf("builder row: account %s createdBy %s %v", account, createdBy, err)
+	}
+	decode(t, e.do("GET", builders, aliceTok), &list)
 	if len(list.VMs) != 1 || list.VMs[0].ID != *b.VMID || list.VMs[0].CPUs != 2 || list.VMs[0].MemoryMB != 4096 || list.VMs[0].DiskGB != 40 ||
-		list.VMs[0].Owner.ID != alice.ID || list.VMs[0].ImageRef != builderRef {
+		list.VMs[0].CreatedBy.ID != alice.ID || list.VMs[0].ImageRef != builderRef {
 		t.Fatalf("admin view: %+v", list.VMs)
 	}
 
@@ -268,11 +276,11 @@ func TestBuildCreatesHiddenBuilderVM(t *testing.T) {
 	}
 
 	device, _ := e.createDevice(aliceTok, org, "laptop")
-	plain, err := e.store.CreateVM(ctx, store.VM{OrgID: org, NodeID: *b.NodeID, UserID: &alice.ID, Name: "plain", CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID})
+	plain, err := e.store.CreateVM(ctx, store.VM{OrgID: org, NodeID: *b.NodeID, Name: "plain", CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.reload()
+	e.reloadIAM()
 	st, err := e.net.State(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -360,7 +368,7 @@ func TestOrphanBuilderVMDeleted(t *testing.T) {
 	e := newEnv(t).withBuilds()
 	alice, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
-	v, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: e.node(org), UserID: &alice.ID, Name: "build-orphan", Kind: store.VMKindBuilder,
+	v, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: e.node(org), Name: "build-orphan", Kind: store.VMKindBuilder,
 		CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -401,7 +409,7 @@ func TestBuildLogFollowSSE(t *testing.T) {
 	}
 	srv := httptest.NewServer(e.h)
 	t.Cleanup(srv.Close)
-	req, _ := http.NewRequest("GET", srv.URL+buildsPath(org, img)+"/"+b.ID.String()+"/log?follow=1", nil)
+	req, _ := http.NewRequest("GET", srv.URL+e.buildsPath(org, img)+"/"+b.ID.String()+"/log?follow=1", nil)
 	req.Header.Set("Authorization", "Bearer "+aliceTok)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -440,12 +448,12 @@ func TestBuildLogFollowSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := e.do("GET", buildsPath(org, img)+"/"+b.ID.String()+"/log", aliceTok)
+	rec := e.do("GET", e.buildsPath(org, img)+"/"+b.ID.String()+"/log", aliceTok)
 	if rec.Code != 200 || rec.Body.String() != "line one\r\nline two\npart" {
 		t.Fatalf("full log: %d %q", rec.Code, rec.Body.String())
 	}
 	var list []buildJSON
-	decode(t, e.do("GET", buildsPath(org, img), aliceTok), &list)
+	decode(t, e.do("GET", e.buildsPath(org, img), aliceTok), &list)
 	if len(list) != 1 || list[0].ID != b.ID || list[0].State != store.BuildFailed || list[0].Error != "boom" {
 		t.Fatalf("builds: %+v", list)
 	}
@@ -455,11 +463,11 @@ func TestAgentEndpointsNeedBuildSecret(t *testing.T) {
 	e := newEnv(t).withBuilds()
 	alice, aliceTok := e.user("alice")
 	org := e.createOrg(aliceTok, "Acme")
-	team := e.createTeam(aliceTok, org, "core")
+	team := e.newAccount(org, "core")
 	img := e.recipeImage(aliceTok, org, "tools", "")
 	base := e.createImage(aliceTok, org, `{"name":"base","scope":"org"}`)
-	teamImg := e.createImage(aliceTok, org, `{"name":"t","scope":"team","teamId":"`+team.String()+`"}`)
-	mine := e.createImage(aliceTok, org, `{"name":"mine","scope":"user"}`)
+	teamImg := e.createImage(aliceTok, org, `{"name":"t","teamId":"`+team.String()+`"}`)
+	mine := e.createImage(aliceTok, org, `{"name":"mine"}`)
 	b, secret := e.running(aliceTok, org, img)
 	path := "/api/builds/" + b.ID.String()
 
@@ -502,27 +510,26 @@ func TestAgentEndpointsNeedBuildSecret(t *testing.T) {
 	}{
 		{"own image", img, "pull,push", []string{"pull", "push"}},
 		{"org base image", base, "pull,push", []string{"pull"}},
-		{"team image below an org image", teamImg, "pull", nil},
-		{"private image below an org image", mine, "pull", nil},
+		{"image of another account without a share", teamImg, "pull", nil},
+		{"another image of the account", mine, "pull", []string{"pull"}},
 	} {
 		code, got := grant(t, e.agent, "observatory", secret, repoScope(c.id, c.actions))
 		if code != 200 || !slices.Equal(got["i/"+c.id.String()], c.want) {
 			t.Fatalf("%s: %d %v", c.name, code, got)
 		}
 	}
-	noUse := e.createRole(aliceTok, org, `{"name":"no images","rules":[{"effect":"deny","object":"org/images","action":"image:use"}]}`)
-	e.bind(aliceTok, org, authz.UserSubject(alice.ID), noUse)
+	e.denyIn(e.orgAccount(org), alice.ID, "images:image:use")
 	if _, got := grant(t, e.agent, "observatory", secret, repoScope(base, "pull")); len(got) != 0 {
 		t.Fatalf("base pull without the starter's image:use: %v", got)
 	}
 
-	rec = e.do("POST", buildsPath(org, img)+"/"+b.ID.String()+"/cancel", aliceTok)
+	rec = e.do("POST", e.buildsPath(org, img)+"/"+b.ID.String()+"/cancel", aliceTok)
 	var cancelled buildJSON
 	decode(t, rec, &cancelled)
 	if rec.Code != 200 || cancelled.State != store.BuildCancelled || cancelled.Error != "cancelled by alice" {
 		t.Fatalf("cancel: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.do("POST", buildsPath(org, img)+"/"+b.ID.String()+"/cancel", aliceTok); rec.Code != 409 {
+	if rec := e.do("POST", e.buildsPath(org, img)+"/"+b.ID.String()+"/cancel", aliceTok); rec.Code != 409 {
 		t.Fatalf("cancel twice: %d", rec.Code)
 	}
 	if rec := e.agentDo("GET", path+"/context", secret, ""); rec.Code != 401 {
@@ -620,7 +627,7 @@ func TestBuildRenamesOnVMNameConflict(t *testing.T) {
 	node := e.node(org)
 	id := e.startBuild(aliceTok, org, img)
 	taken := "build-" + strings.ReplaceAll(id.String(), "-", "")
-	if _, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, UserID: &alice.ID, Name: taken, CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID}); err != nil {
+	if _, err := e.store.CreateVM(context.Background(), store.VM{OrgID: org, NodeID: node, Name: taken, CPUs: 1, MemoryMB: 512, DiskGB: 10, CreatedBy: alice.ID}); err != nil {
 		t.Fatal(err)
 	}
 	e.tick()
@@ -686,7 +693,7 @@ func (e *buildEnv) withGitHub() *fakeGitHub {
 func (e *buildEnv) sourcedImage(tok string, org uuid.UUID, body string) uuid.UUID {
 	e.t.Helper()
 	id := e.createImage(tok, org, body)
-	if rec := e.send("PUT", imagePath(org, id)+"/source", tok, sourceBody); rec.Code != 200 {
+	if rec := e.send("PUT", e.imagePath(id)+"/source", tok, sourceBody); rec.Code != 200 {
 		e.t.Fatalf("source: %d %s", rec.Code, rec.Body.String())
 	}
 	return id
@@ -806,20 +813,20 @@ func TestBuildSourceFailures(t *testing.T) {
 	img := e.sourcedImage(tok, org, `{"name":"base","scope":"org"}`)
 
 	gh.status = http.StatusNotFound
-	rec := e.do("POST", buildsPath(org, img), tok)
+	rec := e.do("POST", e.buildsPath(org, img), tok)
 	if body := rec.Body.String(); rec.Code != 422 || !strings.Contains(body, "not found or no access") || !strings.Contains(body, "connect a GitHub integration") {
 		t.Fatalf("404: %d %s", rec.Code, body)
 	}
 	gh.status = http.StatusServiceUnavailable
-	if rec := e.do("POST", buildsPath(org, img), tok); rec.Code != 502 {
+	if rec := e.do("POST", e.buildsPath(org, img), tok); rec.Code != 502 {
 		t.Fatalf("503: %d %s", rec.Code, rec.Body.String())
 	}
 	gh.status, gh.tarball = 0, makeTarball(t, ghEntry{name: "o-r-x/img/README", body: "hi", mode: 0o644})
-	if rec := e.do("POST", buildsPath(org, img), tok); rec.Code != 422 || !strings.Contains(rec.Body.String(), "the recipe needs a Dockerfile at its root") {
+	if rec := e.do("POST", e.buildsPath(org, img), tok); rec.Code != 422 || !strings.Contains(rec.Body.String(), "the recipe needs a Dockerfile at its root") {
 		t.Fatalf("no Dockerfile: %d %s", rec.Code, rec.Body.String())
 	}
 	gh.tarball = makeTarball(t, ghEntry{name: "o-r-x/other/Dockerfile", body: "FROM x", mode: 0o644})
-	if rec := e.do("POST", buildsPath(org, img), tok); rec.Code != 422 || !strings.Contains(rec.Body.String(), ": path img not found in commit ") {
+	if rec := e.do("POST", e.buildsPath(org, img), tok); rec.Code != 422 || !strings.Contains(rec.Body.String(), ": path img not found in commit ") {
 		t.Fatalf("missing path: %d %s", rec.Code, rec.Body.String())
 	}
 	if bs, _ := e.store.ImageBuilds(context.Background(), img); len(bs) != 0 {
@@ -830,20 +837,34 @@ func TestBuildSourceFailures(t *testing.T) {
 	}
 }
 
-func TestBuildUsesNarrowestGitHubIntegration(t *testing.T) {
+func TestBuildPrefersOwnGitHubIntegration(t *testing.T) {
 	e := newEnv(t).withBuilds()
-	_, tok := e.user("alice")
+	alice, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	gh := e.withGitHub()
-	img := e.sourcedImage(tok, org, `{"name":"base","scope":"user"}`)
+	img := e.sourcedImage(tok, org, `{"name":"base"}`)
 
 	e.cancel(e.startBuild(tok, org, img))
 	if slices.ContainsFunc(gh.auth, func(a string) bool { return a != "" }) {
 		t.Fatalf("anonymous fetch sent %q", gh.auth)
 	}
-	e.connect(tok, org, `{"kind":"github","source":"pat","scope":"org","token":"ghp_org000000000000000"}`)
-	e.connect(tok, org, `{"kind":"github","source":"pat","scope":"user","token":"ghp_private0000000000"}`)
+	e.connect(tok, org, `{"kind":"github","source":"pat","token":"ghp_org000000000000000"}`)
 	gh.auth = nil
+	e.startBuild(tok, org, img)
+	if len(gh.auth) == 0 || slices.ContainsFunc(gh.auth, func(a string) bool { return a != "Bearer ghp_org000000000000000" }) {
+		t.Fatalf("unowned: %q", gh.auth)
+	}
+	if bs, err := e.store.ImageBuilds(context.Background(), img); err != nil || len(bs) == 0 {
+		t.Fatalf("builds: %v", err)
+	} else {
+		e.cancel(bs[0].ID)
+	}
+	_, err := e.store.CreateIntegration(context.Background(), store.Integration{OrgID: org, AccountID: e.orgAccount(org), Kind: integrations.GitHub, Source: integrations.SourcePAT,
+		Tags: map[string]string{store.OwnerTag: alice.ID.String()}, CreatedBy: alice.ID}, store.IntegrationSecret{Token: "ghp_private0000000000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh.sha, gh.auth = strings.Repeat("c", 40), nil
 	e.startBuild(tok, org, img)
 	if len(gh.auth) == 0 || slices.ContainsFunc(gh.auth, func(a string) bool { return a != "Bearer ghp_private0000000000" }) {
 		t.Fatalf("auth: %q", gh.auth)
@@ -857,7 +878,7 @@ func TestBuildJSONSource(t *testing.T) {
 	e.withGitHub()
 	img := e.sourcedImage(tok, org, `{"name":"base","scope":"org"}`)
 	e.startBuild(tok, org, img)
-	if rec := e.do("GET", buildsPath(org, img), tok); !strings.Contains(rec.Body.String(), `"source":"github:o/r@`+testSHA+`:img"`) {
+	if rec := e.do("GET", e.buildsPath(org, img), tok); !strings.Contains(rec.Body.String(), `"source":"github:o/r@`+testSHA+`:img"`) {
 		t.Fatalf("builds: %s", rec.Body.String())
 	}
 }
@@ -872,12 +893,11 @@ func TestRefusedBuildFetchesNothing(t *testing.T) {
 	e.createEnv(aliceTok, org, `{"name":"ORG_TOKEN","value":"v","kind":"secret","scope":"org"}`)
 	img := e.sourcedImage(aliceTok, org, `{"name":"base","scope":"org"}`)
 	e.cancel(e.startBuild(aliceTok, org, img))
-	e.exec(`UPDATE recipe_revisions SET refs = '[{"Kind":"secret","Scope":"org","Name":"ORG_TOKEN"}]' WHERE image_id = $1`, img)
-	deny := e.createRole(aliceTok, org, `{"name":"no secrets","rules":[{"effect":"deny","object":"org/env","action":"env:use"}]}`)
-	e.bind(aliceTok, org, authz.UserSubject(bob.ID), deny)
+	e.exec(`UPDATE recipe_revisions SET refs = '[{"Kind":"secret","Name":"ORG_TOKEN"}]' WHERE image_id = $1`, img)
+	e.denyIn(e.orgAccount(org), bob.ID, "secrets:env:use")
 
 	gh.sha, gh.auth = strings.Repeat("b", 40), nil
-	if rec := e.do("POST", buildsPath(org, img), bobTok); rec.Code != 403 {
+	if rec := e.do("POST", e.buildsPath(org, img), bobTok); rec.Code != 403 {
 		t.Fatalf("refused build: %d %s", rec.Code, rec.Body.String())
 	}
 	if i := e.imageByID(img); *i.RecipeRevision != 1 || len(gh.auth) != 0 {

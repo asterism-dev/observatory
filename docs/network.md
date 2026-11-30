@@ -87,7 +87,7 @@ PersistentKeepalive = 25
 ```
 
 Import it with `wg-quick up <file>` or the WireGuard app, then `ssh dev@<vm>.internal`. Owners see and delete
-their own devices; org admins see and delete every device of the org but never get a config. Removing a member from
+their own devices; org owners and admins see and delete every device of the org but never get a config. Removing a member from
 the org deletes their devices in it; deleting a device cuts its traffic within one gateway poll.
 
 On macOS:
@@ -100,9 +100,9 @@ On macOS:
 
 ## Isolation
 
-- A device reaches only the VMs its person may `vm:connect`: the owner of a user VM, the members of the owning team for
-  a team VM. Org admins and owners do not get `vm:connect`. A user VM admits only its owner's devices whatever the
-  rules say (connect check). Changes to rules, teams or devices take effect on the next gateway poll.
+- A device reaches the VMs, in any account of its org, whose `compute:vm:connect` its person holds in the VM's account:
+  members and admins of that account, and org owners and admins ([permissions.md](permissions.md#devices)). Changes to
+  rules, bindings or devices take effect on the next gateway poll.
 - VMs cannot reach each other on the management network, and cannot open connections to devices.
 - Each org has its own switch (`ls-mgmt-<org>`) and port group; ACLs allow traffic to a VM only from its allowed
   devices and the gateway. Port security pins every port to its MAC and IP.
@@ -113,10 +113,12 @@ On macOS:
 
 ## Networks
 
-An org's members create networks (Networks page) with a name (`^[a-z][a-z0-9-]{0,30}$`) and an optional subnet;
+Members of an account create networks (Networks page) with a name (`^[a-z][a-z0-9-]{0,30}$`) and an optional subnet;
 without one the hub picks a `/24` from `10.210.0.0/16`. On a VM's page, attach or detach networks; a running VM
 restarts for it. VMs on the same network talk freely (DHCP without a router, no ACLs). Networks are not routed and not
-reachable from devices. A network can be deleted only when no VM is attached.
+reachable from devices. A network can be deleted only when no VM is attached. Attaching needs
+`compute:vm:network` on the VM and `compute:network:use` on the network; a network of another account of the org can be
+attached where that account shares `compute:network:use`.
 
 ## Nodes and southbound trust
 
@@ -140,8 +142,10 @@ Nodes join over WireGuard (`wg-underlay`) to the gateway; see [nodes.md](nodes.m
 ## Known limits
 
 - Southbound contents (port and chassis names, MACs, IPs) are readable by every chassis. They contain no secrets.
-- Networks bypass the connect check: any VM of the org may be attached to any network of the org, and VMs on a network
-  reach each other regardless of who may connect to them.
+- DNS names are per org, but VM names are unique per account: two VMs with the same name in different accounts of
+  one org share `<vm>.internal`, and only one of them resolves. Give VMs org-wide unique names.
+- Networks bypass the connect check: VMs on a network reach each other regardless of who may connect to them, also
+  across accounts when a network is shared.
 - A node can hold a foreign port binding for up to two gateway polls (about 4 s) before it is quarantined; each poll
   also reverts the binding. Traffic sent to the port in that window may reach it.
 - VMs never move between nodes. A future move must update the guard, or the old node, still holding the binding, gets

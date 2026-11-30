@@ -6,13 +6,11 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/egress"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/seal"
@@ -33,11 +31,10 @@ type AccountRef struct{ OrgID, ID uuid.UUID }
 
 // Integration is the metadata of a connected provider account; the token and placeholder never leave the store this way.
 type Integration struct {
-	ID, OrgID                          uuid.UUID
+	ID, OrgID, AccountID               uuid.UUID
+	Tags                               map[string]string
 	Kind                               integrations.Kind
 	Source                             integrations.Source
-	Scope                              EnvScope
-	OwnerID                            *uuid.UUID
 	Mode                               integrations.Mode
 	Account, ScopesInfo                string
 	ProviderExpiresAt, AccessExpiresAt *time.Time
@@ -69,20 +66,20 @@ func (IntegrationSecret) String() string               { return "IntegrationSecr
 func (IntegrationSecret) GoString() string             { return "store.IntegrationSecret{redacted}" }
 func (IntegrationSecret) MarshalJSON() ([]byte, error) { return []byte(`"redacted"`), nil }
 func (r ResolvedIntegration) String() string {
-	return fmt.Sprintf("ResolvedIntegration{%s %s %s}", r.ID, r.Kind, r.Scope)
+	return fmt.Sprintf("ResolvedIntegration{%s %s %s}", r.ID, r.Kind, r.AccountID)
 }
 func (r ResolvedIntegration) GoString() string           { return r.String() }
 func (ResolvedIntegration) MarshalJSON() ([]byte, error) { return []byte(`"redacted"`), nil }
 
 // A Claude integration shows its active account's source, account, expiry and status.
-const integrationCols = `i.id, i.org_id, i.kind, coalesce(a.source, i.source), i.scope, coalesce(i.team_id, i.user_id), i.mode, coalesce(a.account, i.account),
+const integrationCols = `i.id, i.org_id, i.account_id, i.tags, i.kind, coalesce(a.source, i.source), i.mode, coalesce(a.account, i.account),
 	i.scopes_info, i.provider_expires_at, coalesce(a.access_expires_at, i.access_expires_at), coalesce(a.status, i.status), coalesce(a.last_error, i.last_error),
 	i.was_in_vm, i.created_by, i.updated_by, i.created_at, i.updated_at, i.last_switch_at, i.last_switch_from, i.last_switch_to, i.auto_switch, i.quota_project`
 
 const integrationFrom = " FROM integrations i LEFT JOIN integration_accounts a ON a.integration_id = i.id AND a.active "
 
 func scanIntegration(r pgx.Row, extra ...any) (v Integration, err error) {
-	dest := append([]any{&v.ID, &v.OrgID, &v.Kind, &v.Source, &v.Scope, &v.OwnerID, &v.Mode, &v.Account, &v.ScopesInfo, &v.ProviderExpiresAt,
+	dest := append([]any{&v.ID, &v.OrgID, &v.AccountID, &v.Tags, &v.Kind, &v.Source, &v.Mode, &v.Account, &v.ScopesInfo, &v.ProviderExpiresAt,
 		&v.AccessExpiresAt, &v.Status, &v.LastError, &v.WasInVM, &v.CreatedBy, &v.UpdatedBy, &v.CreatedAt, &v.UpdatedAt,
 		&v.LastSwitchAt, &v.LastSwitchFrom, &v.LastSwitchTo, &v.AutoSwitch, &v.QuotaProject}, extra...)
 	err = r.Scan(dest...)
@@ -120,20 +117,40 @@ func sealIntegration(key seal.Key, org, id uuid.UUID, sec IntegrationSecret) (no
 	return nonce, ct, rnonce, rct, err
 }
 
-func integrationOwner(v Integration) EnvVar {
-	return EnvVar{OrgID: v.OrgID, Scope: v.Scope, OwnerID: v.OwnerID}
+// OwnerTag is the reserved tag naming the only user who may use an integration.
+const OwnerTag = "obs:owner"
+
+func (s *Store) Integrations(ctx context.Context, account uuid.UUID) ([]Integration, error) {
+	return s.integrations(ctx, "i.account_id = $1", account)
 }
 
-func (s *Store) Integrations(ctx context.Context, org uuid.UUID) ([]Integration, error) {
-	rows, err := s.q.Query(ctx, "SELECT "+integrationCols+integrationFrom+"WHERE i.org_id = $1 ORDER BY i.kind, i.scope, i.id", org)
+// ImageIntegrations lists the integrations of image's account that are not owned by anyone but user, which its recipe may name.
+func (s *Store) ImageIntegrations(ctx context.Context, image, user uuid.UUID) ([]Integration, error) {
+	return s.integrations(ctx, "i.account_id = (SELECT account_id FROM images WHERE id = $1) AND coalesce(i.tags->>'obs:owner', $2::text) = $2::text", image, user)
+}
+
+func (s *Store) integrations(ctx context.Context, where string, args ...any) ([]Integration, error) {
+	rows, err := s.q.Query(ctx, "SELECT "+integrationCols+integrationFrom+"WHERE "+where+" ORDER BY i.kind, i.created_at, i.id", args...)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Integration, error) { return scanIntegration(r) })
 }
 
-func (s *Store) Integration(ctx context.Context, org, id uuid.UUID) (Integration, error) {
-	return scanIntegration(s.q.QueryRow(ctx, "SELECT "+integrationCols+integrationFrom+"WHERE i.org_id = $1 AND i.id = $2", org, id))
+func (s *Store) Integration(ctx context.Context, account, id uuid.UUID) (Integration, error) {
+	return scanIntegration(s.q.QueryRow(ctx, "SELECT "+integrationCols+integrationFrom+"WHERE i.account_id = $1 AND i.id = $2", account, id))
+}
+
+// SetIntegrationTags replaces the tags of account's integration id.
+func (s *Store) SetIntegrationTags(ctx context.Context, account, id uuid.UUID, tags map[string]string) (Integration, error) {
+	tag, err := s.q.Exec(ctx, "UPDATE integrations SET tags = $3 WHERE account_id = $1 AND id = $2", account, id, tags)
+	if err != nil {
+		return Integration{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Integration{}, ErrNotFound
+	}
+	return s.Integration(ctx, account, id)
 }
 
 // IntegrationToken returns the decrypted access token of v, for Claude that of its active account.
@@ -172,9 +189,12 @@ func (s *Store) CreateIntegration(ctx context.Context, v Integration, sec Integr
 	if err != nil {
 		return Integration{}, err
 	}
+	if v.Tags == nil {
+		v.Tags = map[string]string{}
+	}
 	err = s.InTx(ctx, func(tx *Store) error {
-		if err := tx.lockEnvOwner(ctx, integrationOwner(v)); err != nil {
-			return err
+		if v.AccountID == uuid.Nil {
+			return ErrNoAccount
 		}
 		key, err := tx.orgKey(ctx, v.OrgID)
 		if err != nil {
@@ -194,13 +214,12 @@ func (s *Store) CreateIntegration(ctx context.Context, v Integration, sec Integr
 		} else if nonce, ct, rnonce, rct, err = sealIntegration(key, v.OrgID, v.ID, sec); err != nil {
 			return err
 		}
-		teamID, userID := envOwnerColumns(integrationOwner(v))
 		err = tx.q.QueryRow(ctx, `
-			INSERT INTO integrations (id, org_id, kind, source, scope, team_id, user_id, mode, account, scopes_info, provider_expires_at,
+			INSERT INTO integrations (id, org_id, account_id, tags, kind, source, mode, account, scopes_info, provider_expires_at,
 			  nonce, ciphertext, refresh_nonce, refresh_ciphertext, access_expires_at, placeholder, was_in_vm, created_by, updated_by, quota_project)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $8 = 'vm', $18, $18, $19)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $7 = 'vm', $17, $17, $18)
 			RETURNING status, last_error, was_in_vm, created_at, updated_at`,
-			v.ID, v.OrgID, v.Kind, source, v.Scope, teamID, userID, v.Mode, account, v.ScopesInfo, v.ProviderExpiresAt,
+			v.ID, v.OrgID, v.AccountID, v.Tags, v.Kind, source, v.Mode, account, v.ScopesInfo, v.ProviderExpiresAt,
 			nonce, ct, rnonce, rct, accessExpiresAt, placeholder, v.CreatedBy, v.QuotaProject).Scan(&v.Status, &v.LastError, &v.WasInVM, &v.CreatedAt, &v.UpdatedAt)
 		if isUniqueViolation(err) {
 			return ErrConflict
@@ -218,8 +237,7 @@ func (s *Store) CreateIntegration(ctx context.Context, v Integration, sec Integr
 }
 
 func integrationGuardArgs(old Integration, rest ...any) []any {
-	teamID, userID := envOwnerColumns(integrationOwner(old))
-	return append([]any{old.OrgID, old.ID, old.Scope, teamID, userID, old.Kind}, rest...)
+	return append([]any{old.AccountID, old.ID, old.Kind}, rest...)
 }
 
 func (s *Store) integrationWriteResult(ctx context.Context, old Integration, rows int64, err error) error {
@@ -243,11 +261,11 @@ func (s *Store) ReplaceIntegrationToken(ctx context.Context, old, v Integration,
 	if err != nil {
 		return err
 	}
-	// envGuard fits: integrations has the same org, id, scope, owner and kind columns.
+	// envGuard fits: integrations has the same account, id and kind columns.
 	tag, err := s.q.Exec(ctx, `
-		UPDATE integrations SET source = $7, account = $8, scopes_info = $9, provider_expires_at = $10,
-		  nonce = $11, ciphertext = $12, refresh_nonce = $13, refresh_ciphertext = $14, access_expires_at = $15,
-		  status = 'ok', last_error = '', was_in_vm = (mode = 'vm'), updated_by = $16, updated_at = now()
+		UPDATE integrations SET source = $4, account = $5, scopes_info = $6, provider_expires_at = $7,
+		  nonce = $8, ciphertext = $9, refresh_nonce = $10, refresh_ciphertext = $11, access_expires_at = $12,
+		  status = 'ok', last_error = '', was_in_vm = (mode = 'vm'), updated_by = $13, updated_at = now()
 		WHERE `+envGuard, integrationGuardArgs(old, v.Source, v.Account, v.ScopesInfo, v.ProviderExpiresAt,
 		nonce, ct, rnonce, rct, sec.AccessExpiresAt, v.UpdatedBy)...)
 	return s.integrationWriteResult(ctx, old, tag.RowsAffected(), err)
@@ -255,7 +273,7 @@ func (s *Store) ReplaceIntegrationToken(ctx context.Context, old, v Integration,
 
 func (s *Store) replaceActiveAccountToken(ctx context.Context, key seal.Key, old, v Integration, sec IntegrationSecret) error {
 	tag, err := s.q.Exec(ctx, `
-		UPDATE integrations SET scopes_info = $7, provider_expires_at = $8, was_in_vm = (mode = 'vm'), updated_by = $9, updated_at = now()
+		UPDATE integrations SET scopes_info = $4, provider_expires_at = $5, was_in_vm = (mode = 'vm'), updated_by = $6, updated_at = now()
 		WHERE `+envGuard, integrationGuardArgs(old, v.ScopesInfo, v.ProviderExpiresAt, v.UpdatedBy)...)
 	if err := s.integrationWriteResult(ctx, old, tag.RowsAffected(), err); err != nil {
 		return err
@@ -391,7 +409,7 @@ func (s *Store) SetIntegrationMode(ctx context.Context, old Integration, mode in
 			}
 		}
 		tag, err := tx.q.Exec(ctx, `
-			UPDATE integrations SET mode = $7, was_in_vm = was_in_vm OR $7 = 'vm', updated_by = $8, updated_at = now()
+			UPDATE integrations SET mode = $4, was_in_vm = was_in_vm OR $4 = 'vm', updated_by = $5, updated_at = now()
 			WHERE `+envGuard, integrationGuardArgs(old, mode, by)...)
 		return tx.integrationWriteResult(ctx, old, tag.RowsAffected(), err)
 	})
@@ -399,7 +417,7 @@ func (s *Store) SetIntegrationMode(ctx context.Context, old Integration, mode in
 
 // SetIntegrationAutoSwitch turns on or off whether the hub and the proxy switch old's accounts on a limit.
 func (s *Store) SetIntegrationAutoSwitch(ctx context.Context, old Integration, on bool, by uuid.UUID) error {
-	tag, err := s.q.Exec(ctx, "UPDATE integrations SET auto_switch = $7, updated_by = $8, updated_at = now() WHERE "+envGuard,
+	tag, err := s.q.Exec(ctx, "UPDATE integrations SET auto_switch = $4, updated_by = $5, updated_at = now() WHERE "+envGuard,
 		integrationGuardArgs(old, on, by)...)
 	return s.integrationWriteResult(ctx, old, tag.RowsAffected(), err)
 }
@@ -409,7 +427,7 @@ func (s *Store) SetIntegrationQuotaProject(ctx context.Context, old Integration,
 	if !integrations.ValidQuotaProject(project) {
 		return ErrInvalidQuotaProject
 	}
-	tag, err := s.q.Exec(ctx, "UPDATE integrations SET quota_project = $7, updated_by = $8, updated_at = now() WHERE "+envGuard,
+	tag, err := s.q.Exec(ctx, "UPDATE integrations SET quota_project = $4, updated_by = $5, updated_at = now() WHERE "+envGuard,
 		integrationGuardArgs(old, project, by)...)
 	return s.integrationWriteResult(ctx, old, tag.RowsAffected(), err)
 }
@@ -419,32 +437,20 @@ func (s *Store) DeleteIntegration(ctx context.Context, old Integration) error {
 	return s.integrationWriteResult(ctx, old, tag.RowsAffected(), err)
 }
 
-// ResolveVMIntegrations returns, per kind sorted, the integration owner may use with its decrypted access token; owner's own scope beats org.
-func (s *Store) ResolveVMIntegrations(ctx context.Context, e *authz.Enforcer, org uuid.UUID, owner string) ([]ResolvedIntegration, error) {
-	scope, idStr, ok := strings.Cut(owner, ":")
-	id, idErr := uuid.Parse(idStr)
-	if !ok || idErr != nil || (scope != "user" && scope != "team") {
-		return nil, fmt.Errorf("unsupported integration owner %q", owner)
-	}
-	ownScope, ownObj := EnvScopeUser, authz.UserIntegrationsObject(id)
-	if scope == "team" {
-		ownScope, ownObj = EnvScopeTeam, authz.TeamIntegrationsObject(id)
-	}
-	allowed := map[EnvScope]bool{
-		EnvScopeOrg: e.Allowed(owner, org, authz.ObjIntegrations, "integration:use"),
-		ownScope:    e.Allowed(owner, org, ownObj, "integration:use"),
-	}
-	if !allowed[EnvScopeOrg] && !allowed[ownScope] {
-		return nil, nil
-	}
+// ResolveVMIntegrations returns per kind, sorted, with its decrypted token, the integration of v's org that v gets: v's own account
+// before other accounts (which may must allow), then v's creator's own before unowned ones. Without a known creator only v's own account counts.
+func (s *Store) ResolveVMIntegrations(ctx context.Context, v VM, may func(Integration) bool) ([]ResolvedIntegration, error) {
+	// Other accounts follow by account name, then the oldest integration first.
 	rows, err := s.q.Query(ctx, "SELECT "+integrationCols+", i.placeholder, i.nonce, i.ciphertext"+integrationFrom+
-		"WHERE i.org_id = $1 AND (i.scope = 'org' OR (i.scope = $2 AND coalesce(i.team_id, i.user_id) = $3))", org, ownScope, id)
+		"JOIN accounts acc ON acc.id = i.account_id WHERE i.org_id = $2 AND (i.account_id = $1 OR $3 AND EXISTS (SELECT 1 FROM accounts WHERE id = $1 AND org_id = $2)) ORDER BY i.account_id <> $1, acc.name, i.created_at, i.id",
+		v.AccountID, v.OrgID, v.CreatedBy != uuid.Nil)
 	if err != nil {
 		return nil, err
 	}
 	type row struct {
 		ResolvedIntegration
 		nonce, ct []byte
+		rank      [2]bool // foreign account, not the creator's own
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (x row, err error) {
 		x.Integration, err = scanIntegration(r, &x.Placeholder, &x.nonce, &x.ct)
@@ -453,18 +459,23 @@ func (s *Store) ResolveVMIntegrations(ctx context.Context, e *authz.Enforcer, or
 	if err != nil {
 		return nil, err
 	}
+	better := func(a, b [2]bool) bool { return !a[0] && b[0] || a[0] == b[0] && !a[1] && b[1] }
 	winners := map[integrations.Kind]row{}
 	for _, r := range list {
-		if !allowed[r.Scope] {
+		owner, owned := r.Tags[OwnerTag]
+		mine := owned && v.CreatedBy != uuid.Nil && owner == v.CreatedBy.String()
+		if (owned && !mine) || r.AccountID != v.AccountID && !may(r.Integration) {
 			continue
 		}
-		if w, ok := winners[r.Kind]; !ok || w.Scope == EnvScopeOrg {
+		r.rank = [2]bool{r.AccountID != v.AccountID, !mine}
+		if w, ok := winners[r.Kind]; !ok || better(r.rank, w.rank) {
 			winners[r.Kind] = r
 		}
 	}
 	if len(winners) == 0 {
 		return nil, nil
 	}
+	org := v.OrgID
 	key, err := s.orgKey(ctx, org)
 	if err != nil {
 		return nil, err

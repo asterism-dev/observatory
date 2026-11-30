@@ -132,61 +132,6 @@ func TestConcurrentOwnerDemotion(t *testing.T) {
 	}
 }
 
-func TestRemoveMemberCleansTeamsAndBindings(t *testing.T) {
-	ctx := context.Background()
-	pool := dbtest.New(t)
-	s := store.New(pool)
-	a, m := login(t, s, "a"), login(t, s, "m")
-	var orgs [2]uuid.UUID
-	for i, name := range []string{"Acme", "Other"} {
-		org, err := s.CreateOrg(ctx, name, a.User.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		orgs[i] = org.ID
-		execSQL(t, pool, `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')`, org.ID, m.User.ID)
-		var team, role uuid.UUID
-		if err := pool.QueryRow(ctx, `INSERT INTO teams (org_id, name) VALUES ($1, 't') RETURNING id`, org.ID).Scan(&team); err != nil {
-			t.Fatal(err)
-		}
-		if err := pool.QueryRow(ctx, `INSERT INTO roles (org_id, name) VALUES ($1, 'r') RETURNING id`, org.ID).Scan(&role); err != nil {
-			t.Fatal(err)
-		}
-		for _, u := range []uuid.UUID{a.User.ID, m.User.ID} {
-			execSQL(t, pool, `INSERT INTO team_members (team_id, user_id) VALUES ($1, $2)`, team, u)
-			execSQL(t, pool, `INSERT INTO role_bindings (org_id, subject, role_id) VALUES ($1, $2, $3)`, org.ID, "user:"+u.String(), role)
-			execSQL(t, pool, `INSERT INTO limits (org_id, scope, vcpu) VALUES ($1, $2, 1)`, org.ID, "user:"+u.String())
-		}
-	}
-
-	if err := s.RemoveMember(ctx, orgs[0], m.User.ID); err != nil {
-		t.Fatal(err)
-	}
-	count := func(sql string, args ...any) int {
-		t.Helper()
-		var n int
-		if err := pool.QueryRow(ctx, sql, args...).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	teams := `SELECT count(*) FROM team_members tm JOIN teams t ON t.id = tm.team_id WHERE t.org_id = $1 AND tm.user_id = $2`
-	bindings := `SELECT count(*) FROM role_bindings WHERE org_id = $1 AND subject = $2`
-	limits := `SELECT count(*) FROM limits WHERE org_id = $1 AND scope = $2`
-	if count(teams, orgs[0], m.User.ID) != 0 || count(bindings, orgs[0], "user:"+m.User.ID.String()) != 0 || count(limits, orgs[0], "user:"+m.User.ID.String()) != 0 {
-		t.Fatal("team membership, binding or limit left in org")
-	}
-	if count(teams, orgs[0], a.User.ID) != 1 || count(bindings, orgs[0], "user:"+a.User.ID.String()) != 1 || count(limits, orgs[0], "user:"+a.User.ID.String()) != 1 {
-		t.Fatal("other member's rows removed")
-	}
-	if count(teams, orgs[1], m.User.ID) != 1 || count(bindings, orgs[1], "user:"+m.User.ID.String()) != 1 || count(limits, orgs[1], "user:"+m.User.ID.String()) != 1 {
-		t.Fatal("rows in other org removed")
-	}
-	if _, err := s.Membership(ctx, orgs[0], m.User.ID); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("membership: %v", err)
-	}
-}
-
 func execSQL(t *testing.T, pool *pgxpool.Pool, sql string, args ...any) {
 	t.Helper()
 	if _, err := pool.Exec(context.Background(), sql, args...); err != nil {

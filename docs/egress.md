@@ -17,12 +17,12 @@ count toward the 100-host cap and the VM's CA, and the proxy log names them by k
 ## Binding a secret
 
 On the Environment page, check "secret" and fill in "Bind to hosts", or send `hosts` with `POST`/`PATCH
-/api/orgs/{org}/env[/{id}]`:
+/api/accounts/{account}/env[/{id}]`:
 
 - 1–10 exact DNS names, no wildcard (only built-in integration kinds bind one, see below), no IP literal, no port. Input is case-insensitive; names are stored lower-cased. Only secrets can be bound, and the value must
   be at least 12 bytes (shorter values would mask unrelated response bytes).
-- Scopes and resolution are unchanged: a user VM gets its owner's private scope, a team VM never a private one, the
-  narrowest scope wins per name ([permissions.md](permissions.md#environment-variables)).
+- A VM gets all variables and secrets of its own account, and those other accounts share with it that its creator may
+  `secrets:env:use`; on a name clash its own account wins ([permissions.md](permissions.md#what-a-vm-receives)).
 - A VM can have at most 100 bound host names across all its secrets. Above that the hub cannot mint the VM's CA and
   logs an error; the VM runs without a proxy and its bound hosts get the placeholder and fail authentication.
 
@@ -198,8 +198,8 @@ Future VM sharing must not reopen this.
   most.
 - A compromised process in the VM can use a bound secret against its bound hosts while it runs; it cannot take the
   value away.
-- `vm:read` holders (e.g. org admins) see a VM's bound host names and how many of the owner's secrets are bound
-  (`GET /api/orgs/{org}/vms/{id}/egress`), never names, values or placeholders of the secrets.
+- `compute:vm:read` holders (every built-in role) see a VM's bound host names and how many secrets are bound
+  (`GET /api/accounts/{account}/vms/{id}/egress`), never names, values or placeholders of the secrets.
 
 ## Known limits
 

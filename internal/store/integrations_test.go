@@ -16,7 +16,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/db/dbtest"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -29,25 +28,35 @@ const (
 	dummyRefresh = "sk-ant-ort01-dummyrefresh000"
 )
 
-func newIntegrationStore(t *testing.T) (*store.Store, *pgxpool.Pool, uuid.UUID, store.Org, store.Team) {
+func newIntegrationStore(t *testing.T) (*store.Store, *pgxpool.Pool, uuid.UUID, store.Org, store.Account) {
 	t.Helper()
 	pool := dbtest.New(t)
 	s := store.New(pool).WithMasterKey(testKey(1))
 	u := login(t, s, "integ")
 	org := mustCreateOrg(t, s, "I", u.User.ID)
-	team, err := s.CreateTeam(context.Background(), org.ID, "core")
+	team, err := s.CreateAccount(context.Background(), org.ID, "core", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s, pool, u.User.ID, org, team
 }
 
-func integ(org store.Org, by uuid.UUID, kind integrations.Kind, source integrations.Source, scope store.EnvScope, owner *uuid.UUID) store.Integration {
-	return store.Integration{OrgID: org.ID, Kind: kind, Source: source, Scope: scope, OwnerID: owner, CreatedBy: by, UpdatedBy: by}
+// integ is an integration in org's default account.
+func integ(org store.Org, by uuid.UUID, kind integrations.Kind, source integrations.Source) store.Integration {
+	return store.Integration{OrgID: org.ID, Kind: kind, Source: source, CreatedBy: by, UpdatedBy: by}
 }
 
+func ownedBy(v store.Integration, user uuid.UUID) store.Integration {
+	v.Tags = map[string]string{store.OwnerTag: user.String()}
+	return v
+}
+
+// mustCreateIntegration creates v, in its org's default account when it names none.
 func mustCreateIntegration(t *testing.T, s *store.Store, v store.Integration, sec store.IntegrationSecret) store.Integration {
 	t.Helper()
+	if v.AccountID == uuid.Nil {
+		v.AccountID = defaultAccount(t, s, v.OrgID)
+	}
 	got, err := s.CreateIntegration(context.Background(), v, sec)
 	if err != nil {
 		t.Fatal(err)
@@ -55,31 +64,48 @@ func mustCreateIntegration(t *testing.T, s *store.Store, v store.Integration, se
 	return got
 }
 
+// mustIntegration finds id among org's integrations, whatever their account.
 func mustIntegration(t *testing.T, s *store.Store, org, id uuid.UUID) store.Integration {
 	t.Helper()
-	v, err := s.Integration(context.Background(), org, id)
+	accs, err := s.OrgAccounts(context.Background(), org)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return v
+	for _, acc := range accs {
+		if v, err := s.Integration(context.Background(), acc.ID, id); err == nil {
+			return v
+		}
+	}
+	t.Fatalf("integration %s not found", id)
+	return store.Integration{}
 }
 
-func enforcer(t *testing.T, s *store.Store) *authz.Enforcer {
+func allowAll(store.Integration) bool { return true }
+
+// vmIn is a VM of org's default account created by user, as boot resolves for it.
+func vmIn(t *testing.T, s *store.Store, org store.Org, user uuid.UUID) store.VM {
 	t.Helper()
-	policy, err := s.PolicySnapshot(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	e, err := authz.New(policy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return e
+	return store.VM{OrgID: org.ID, AccountID: defaultAccount(t, s, org.ID), CreatedBy: user}
 }
 
-func resolveIntegrations(t *testing.T, s *store.Store, e *authz.Enforcer, org uuid.UUID, owner string) map[integrations.Kind]store.ResolvedIntegration {
+func defaultAccount(t *testing.T, s *store.Store, org uuid.UUID) uuid.UUID {
 	t.Helper()
-	list, err := s.ResolveVMIntegrations(context.Background(), e, org, owner)
+	accs, err := s.OrgAccounts(context.Background(), org)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range accs {
+		if a.Name == "default" {
+			return a.ID
+		}
+	}
+	t.Fatalf("org %s has no default account", org)
+	return uuid.Nil
+}
+
+func resolveIntegrations(t *testing.T, s *store.Store, vm store.VM, may func(store.Integration) bool) map[integrations.Kind]store.ResolvedIntegration {
+	t.Helper()
+	list, err := s.ResolveVMIntegrations(context.Background(), vm, may)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,26 +128,37 @@ func TestIntegrationRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	s, _, uid, org, _ := newIntegrationStore(t)
 	exp := time.Now().Add(30 * 24 * time.Hour).Truncate(time.Second)
-	v := integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeUser, &uid)
-	v.Account, v.ScopesInfo, v.ProviderExpiresAt = "octo", "repo", &exp
+	v := integ(org, uid, integrations.GitHub, integrations.SourcePAT)
+	v.Account, v.ScopesInfo, v.ProviderExpiresAt, v.Tags = "octo", "repo", &exp, map[string]string{"k": "v"}
 	created := mustCreateIntegration(t, s, v, store.IntegrationSecret{Token: dummyGH})
 	got := mustIntegration(t, s, org.ID, created.ID)
-	if got.ID != created.ID || got.OrgID != org.ID || got.Kind != integrations.GitHub || got.Source != integrations.SourcePAT ||
-		got.Scope != store.EnvScopeUser || got.OwnerID == nil || *got.OwnerID != uid || got.Mode != integrations.ModeProxy ||
+	vm := vmIn(t, s, org, uid)
+	if got.ID != created.ID || got.OrgID != org.ID || got.AccountID != vm.AccountID || created.AccountID != vm.AccountID || got.Kind != integrations.GitHub || got.Source != integrations.SourcePAT ||
+		got.Tags["k"] != "v" || got.Mode != integrations.ModeProxy ||
 		got.Account != "octo" || got.ScopesInfo != "repo" || got.ProviderExpiresAt == nil || !got.ProviderExpiresAt.Equal(exp) ||
 		got.AccessExpiresAt != nil || got.Status != store.IntegrationOK || got.LastError != "" || got.WasInVM ||
 		got.CreatedBy != uid || got.UpdatedBy != uid || !got.CreatedAt.Equal(created.CreatedAt) || !got.UpdatedAt.Equal(created.UpdatedAt) ||
 		created.Mode != got.Mode || created.Status != got.Status {
 		t.Fatalf("created %+v got %+v", created, got)
 	}
-	list, err := s.Integrations(ctx, org.ID)
+	list, err := s.Integrations(ctx, vm.AccountID)
 	if err != nil || len(list) != 1 || list[0].ID != created.ID {
 		t.Fatalf("list %+v %v", list, err)
 	}
-	if _, err := s.Integration(ctx, org.ID, uuid.New()); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.Integration(ctx, vm.AccountID, uuid.New()); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing: %v", err)
 	}
-	res := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid))
+	if _, err := s.Integration(ctx, org.ID, created.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("by another id than the account: %v", err)
+	}
+	tagged, err := s.SetIntegrationTags(ctx, vm.AccountID, created.ID, map[string]string{"x": "y"})
+	if err != nil || len(tagged.Tags) != 1 || tagged.Tags["x"] != "y" {
+		t.Fatalf("tags %+v %v", tagged, err)
+	}
+	if _, err := s.SetIntegrationTags(ctx, uuid.New(), created.ID, nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("tags in another account: %v", err)
+	}
+	res := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll)
 	r, ok := res[integrations.GitHub]
 	if !ok || len(res) != 1 || r.Token != dummyGH || !regexp.MustCompile(`^obsph_[a-z2-7]{32}$`).MatchString(r.Placeholder) || r.ID != created.ID {
 		t.Fatalf("resolved %d %v", len(res), ok)
@@ -140,32 +177,27 @@ func TestIntegrationRoundTrip(t *testing.T) {
 	}
 }
 
-func TestIntegrationUnique(t *testing.T) {
-	ctx := context.Background()
-	s, _, uid, org, team := newIntegrationStore(t)
-	mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeUser, &uid), store.IntegrationSecret{Token: dummyGH})
-	if _, err := s.CreateIntegration(ctx, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeUser, &uid), store.IntegrationSecret{Token: dummyGH}); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("duplicate: %v", err)
-	}
+func TestIntegrationSeveralPerKind(t *testing.T) {
+	s, _, uid, org, _ := newIntegrationStore(t)
+	other := login(t, s, "integ-other").User.ID
 	for _, v := range []store.Integration{
-		integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeOrg, nil),
-		integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeTeam, &team.ID),
-		integ(org, uid, integrations.Linear, integrations.SourceAPIKey, store.EnvScopeUser, &uid),
+		integ(org, uid, integrations.GitHub, integrations.SourcePAT),
+		integ(org, uid, integrations.GitHub, integrations.SourcePAT),
+		ownedBy(integ(org, uid, integrations.Claude, integrations.SourceSetupToken), uid),
+		ownedBy(integ(org, other, integrations.Claude, integrations.SourceSetupToken), other),
 	} {
-		if _, err := s.CreateIntegration(ctx, v, store.IntegrationSecret{Token: dummyGH}); err != nil {
-			t.Fatalf("%s %s: %v", v.Kind, v.Scope, err)
-		}
+		mustCreateIntegration(t, s, v, store.IntegrationSecret{Token: dummyGH})
 	}
 }
 
 func TestIntegrationSealed(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	e := enforcer(t, s)
-	gh := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: dummyGH})
-	lin := mustCreateIntegration(t, s, integ(org, uid, integrations.Linear, integrations.SourceAPIKey, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: dummyLinear})
+	vm := vmIn(t, s, org, uid)
+	gh := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH})
+	lin := mustCreateIntegration(t, s, integ(org, uid, integrations.Linear, integrations.SourceAPIKey), store.IntegrationSecret{Token: dummyLinear})
 	accessExp := time.Now().Add(time.Hour).Truncate(time.Second)
-	cl := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceOAuth, store.EnvScopeOrg, nil),
+	cl := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceOAuth),
 		store.IntegrationSecret{Token: dummyAccess, Refresh: dummyRefresh, AccessExpiresAt: &accessExp})
 	if cl.AccessExpiresAt == nil || !mustIntegration(t, s, org.ID, cl.ID).AccessExpiresAt.Equal(accessExp) {
 		t.Fatalf("access expiry %+v", cl)
@@ -187,12 +219,12 @@ func TestIntegrationSealed(t *testing.T) {
 		}
 	}
 	rows.Close()
-	if res := resolveIntegrations(t, s, e, org.ID, authz.UserSubject(uid)); res[integrations.Claude].Token != dummyAccess || len(res) != 3 {
+	if res := resolveIntegrations(t, s, vm, allowAll); res[integrations.Claude].Token != dummyAccess || len(res) != 3 {
 		t.Fatalf("claude resolves to %d integrations", len(res))
 	}
 
 	execSQL(t, pool, "UPDATE integration_accounts SET nonce = refresh_nonce, ciphertext = refresh_ciphertext WHERE id = $1", cl.ID)
-	if _, err := s.ResolveVMIntegrations(ctx, e, org.ID, authz.UserSubject(uid)); err == nil {
+	if _, err := s.ResolveVMIntegrations(ctx, vm, allowAll); err == nil {
 		t.Fatal("refresh token opened with the access AAD")
 	}
 	execSQL(t, pool, "DELETE FROM integrations WHERE id = $1", cl.ID)
@@ -201,7 +233,7 @@ func TestIntegrationSealed(t *testing.T) {
 	execSQL(t, pool, "UPDATE integrations SET id = $1 WHERE id = $2", tmp, gh.ID)
 	execSQL(t, pool, "UPDATE integrations SET id = $1 WHERE id = $2", gh.ID, lin.ID)
 	execSQL(t, pool, "UPDATE integrations SET id = $1 WHERE id = $2", lin.ID, tmp)
-	if _, err := s.ResolveVMIntegrations(ctx, e, org.ID, authz.UserSubject(uid)); err == nil {
+	if _, err := s.ResolveVMIntegrations(ctx, vm, allowAll); err == nil {
 		t.Fatal("swapped rows opened")
 	} else if strings.Contains(err.Error(), dummyGH) || strings.Contains(err.Error(), dummyLinear) {
 		t.Fatalf("token in error %v", err)
@@ -211,7 +243,7 @@ func TestIntegrationSealed(t *testing.T) {
 func TestIntegrationPlaceholderStable(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
-	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: dummyGH})
+	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH})
 	p := placeholderOfIntegration(t, pool, v.ID)
 	same := func(step string) {
 		t.Helper()
@@ -252,111 +284,83 @@ func TestIntegrationPlaceholderStable(t *testing.T) {
 		t.Fatalf("replace in proxy mode keeps WasInVM: %+v", got)
 	}
 	same("replace again")
-	res := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid))
+	res := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll)
 	if res[integrations.GitHub].Token != dummyGH+"2" || res[integrations.GitHub].Placeholder != p {
 		t.Fatal("resolution after replace")
 	}
 }
 
-func TestResolveIntegrationsNarrowest(t *testing.T) {
+func TestResolveIntegrationsOwnerFirst(t *testing.T) {
 	ctx := context.Background()
-	s, pool, uid, org, team := newIntegrationStore(t)
+	s, _, uid, org, team := newIntegrationStore(t)
 	member := login(t, s, "integ-member").User.ID
-	execSQL(t, pool, `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')`, org.ID, member)
-	if err := s.SetTeamMember(ctx, org.ID, team.ID, member, false); err != nil {
-		t.Fatal(err)
+	claude := func(owner *uuid.UUID, tok string) store.Integration {
+		v := integ(org, uid, integrations.Claude, integrations.SourceSetupToken)
+		if owner != nil {
+			v = ownedBy(v, *owner)
+		}
+		return mustCreateIntegration(t, s, v, store.IntegrationSecret{Token: tok})
 	}
-	pat := func(scope store.EnvScope, owner *uuid.UUID, tok string) store.Integration {
-		return mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, scope, owner), store.IntegrationSecret{Token: tok})
-	}
-	pat(store.EnvScopeOrg, nil, "ghp_orgA000000000000")
-	pat(store.EnvScopeUser, &uid, "ghp_privB00000000000")
-	pat(store.EnvScopeUser, &member, "ghp_memberC00000000")
-	mustCreateIntegration(t, s, integ(org, uid, integrations.Linear, integrations.SourceAPIKey, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: dummyLinear})
-	e := enforcer(t, s)
+	shared := claude(nil, "sk-ant-shared")
+	claude(nil, "sk-ant-shared-newer")
+	claude(&member, "sk-ant-member")
+	claude(&uid, "sk-ant-mine")
+	mustCreateIntegration(t, s, integ(org, uid, integrations.Linear, integrations.SourceAPIKey), store.IntegrationSecret{Token: dummyLinear})
 
-	res := resolveIntegrations(t, s, e, org.ID, authz.UserSubject(uid))
-	if res[integrations.GitHub].Token != "ghp_privB00000000000" || res[integrations.Linear].Token != dummyLinear || len(res) != 2 {
-		t.Fatalf("user: %d", len(res))
+	res := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll)
+	if res[integrations.Claude].Token != "sk-ant-mine" || res[integrations.Linear].Token != dummyLinear || len(res) != 2 {
+		t.Fatalf("owner: %d %s", len(res), res[integrations.Claude].ID)
 	}
-	list, err := s.ResolveVMIntegrations(ctx, e, org.ID, authz.UserSubject(uid))
-	if err != nil || list[0].Kind != integrations.GitHub || list[1].Kind != integrations.Linear {
+	list, err := s.ResolveVMIntegrations(ctx, vmIn(t, s, org, uid), allowAll)
+	if err != nil || list[0].Kind != integrations.Claude || list[1].Kind != integrations.Linear {
 		t.Fatalf("order: %v", err)
 	}
-
-	res = resolveIntegrations(t, s, e, org.ID, authz.TeamSubject(team.ID))
-	if res[integrations.GitHub].Token != "ghp_orgA000000000000" {
-		t.Fatal("team without own github must get org's, never a member's private one")
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, login(t, s, "integ-third").User.ID), allowAll); res[integrations.Claude].ID != shared.ID {
+		t.Fatal("without an own subscription the oldest unowned one wins, never another member's")
 	}
-	pat(store.EnvScopeTeam, &team.ID, "ghp_teamD0000000000")
-	res = resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.TeamSubject(team.ID))
-	if res[integrations.GitHub].Token != "ghp_teamD0000000000" || res[integrations.Linear].Token != dummyLinear || len(res) != 2 {
-		t.Fatalf("team: %d", len(res))
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, uuid.Nil), allowAll); res[integrations.Claude].ID != shared.ID {
+		t.Fatal("a VM without a creator gets only unowned integrations")
+	}
+	// may only decides for other accounts' integrations.
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, uid), func(store.Integration) bool { return false }); res[integrations.Claude].Token != "sk-ant-mine" || len(res) != 2 {
+		t.Fatalf("may denied the VM's own account: %d", len(res))
 	}
 
-	if _, err := s.ResolveVMIntegrations(ctx, e, org.ID, "vm:"+uuid.NewString()); err == nil {
-		t.Fatal("vm owner accepted")
+	teamVM := store.VM{OrgID: org.ID, AccountID: team.ID, CreatedBy: uid}
+	ownOnly := func(v store.Integration) bool { return v.AccountID == team.ID }
+	if res := resolveIntegrations(t, s, teamVM, ownOnly); len(res) != 0 {
+		t.Fatalf("another account's VM resolved %d without a share", len(res))
+	}
+	if res := resolveIntegrations(t, s, teamVM, allowAll); res[integrations.Claude].Token != "sk-ant-mine" {
+		t.Fatal("an allowed foreign account's integrations were not resolved")
+	}
+	teamClaude := integ(org, uid, integrations.Claude, integrations.SourceSetupToken)
+	teamClaude.AccountID = team.ID
+	mustCreateIntegration(t, s, teamClaude, store.IntegrationSecret{Token: "sk-ant-team"})
+	if res := resolveIntegrations(t, s, teamVM, allowAll); res[integrations.Claude].Token != "sk-ant-team" {
+		t.Fatal("the VM's own account must win over the creator's subscription in another account")
+	}
+	if res := resolveIntegrations(t, s, store.VM{OrgID: org.ID, AccountID: team.ID}, allowAll); res[integrations.Linear].ID != uuid.Nil {
+		t.Fatal("a VM without a creator got another account's integration")
 	}
 }
 
-func TestResolveIntegrationsUseDenied(t *testing.T) {
+func TestCreateNeedsAccount(t *testing.T) {
 	ctx := context.Background()
 	s, _, uid, org, _ := newIntegrationStore(t)
-	mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: "ghp_orgA000000000000"})
-	mustCreateIntegration(t, s, integ(org, uid, integrations.Linear, integrations.SourceAPIKey, store.EnvScopeUser, &uid), store.IntegrationSecret{Token: dummyLinear})
-	policy, err := s.PolicySnapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := s.CreateEnvVar(ctx, store.EnvVar{OrgID: org.ID, Kind: store.EnvSecret, Name: "A", CreatedBy: uid}, "v"); err == nil {
+		t.Fatal("env without account created")
 	}
-	policy.Roles = []authz.CustomRole{{ID: uuid.New(), OrgID: org.ID, Name: "no-org-integrations",
-		Rules: []authz.Rule{{Effect: authz.Deny, Object: authz.ObjIntegrations, Action: "integration:use"}}}}
-	policy.Bindings = []authz.Binding{{OrgID: org.ID, Subject: authz.UserSubject(uid), RoleID: policy.Roles[0].ID}}
-	e, err := authz.New(policy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res := resolveIntegrations(t, s, e, org.ID, authz.UserSubject(uid))
-	if _, ok := res[integrations.GitHub]; ok || res[integrations.Linear].Token != dummyLinear || len(res) != 1 {
-		t.Fatalf("denied: %d", len(res))
-	}
-}
-
-func TestIntegrationCascade(t *testing.T) {
-	ctx := context.Background()
-	s, pool, uid, org, team := newIntegrationStore(t)
-	member := login(t, s, "integ-member").User.ID
-	execSQL(t, pool, `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'member')`, org.ID, member)
-	teamInt := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeTeam, &team.ID), store.IntegrationSecret{Token: dummyGH})
-	memberInt := mustCreateIntegration(t, s, integ(org, member, integrations.GitHub, integrations.SourcePAT, store.EnvScopeUser, &member), store.IntegrationSecret{Token: dummyGH})
-	keep := []store.Integration{
-		mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: dummyGH}),
-		mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeUser, &uid), store.IntegrationSecret{Token: dummyGH}),
-	}
-	if err := s.DeleteTeam(ctx, org.ID, team.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.RemoveMember(ctx, org.ID, member); err != nil {
-		t.Fatal(err)
-	}
-	for _, gone := range []store.Integration{teamInt, memberInt} {
-		if _, err := s.Integration(ctx, org.ID, gone.ID); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("%s: %v", gone.Scope, err)
-		}
-	}
-	for _, k := range keep {
-		mustIntegration(t, s, org.ID, k.ID)
-	}
-	outsider := login(t, s, "integ-outsider").User.ID
-	if _, err := s.CreateIntegration(ctx, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeUser, &outsider), store.IntegrationSecret{Token: dummyGH}); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("non-member private: %v", err)
+	if _, err := s.CreateIntegration(ctx, integ(org, uid, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH}); err == nil {
+		t.Fatal("integration without account created")
 	}
 }
 
 func TestIntegrationStaleWrite(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, team := newIntegrationStore(t)
-	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: dummyGH})
-	execSQL(t, pool, "UPDATE integrations SET scope = 'team', team_id = $1 WHERE id = $2", team.ID, v.ID)
+	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH})
+	execSQL(t, pool, "UPDATE integrations SET account_id = $1 WHERE id = $2", team.ID, v.ID)
 	if err := s.SetIntegrationMode(ctx, v, integrations.ModeVM, uid); !errors.Is(err, store.ErrStale) {
 		t.Fatalf("stale mode: %v", err)
 	}
@@ -381,15 +385,15 @@ func TestIntegrationStaleWrite(t *testing.T) {
 func TestIntegrationRefreshTokenOnlyForOAuth(t *testing.T) {
 	ctx := context.Background()
 	s, _, uid, org, _ := newIntegrationStore(t)
-	if _, err := s.CreateIntegration(ctx, integ(org, uid, integrations.Claude, integrations.SourceOAuth, store.EnvScopeOrg, nil),
+	if _, err := s.CreateIntegration(ctx, integ(org, uid, integrations.Claude, integrations.SourceOAuth),
 		store.IntegrationSecret{Token: dummyAccess}); !errors.Is(err, store.ErrIntegrationRefresh) {
 		t.Fatalf("oauth without refresh: %v", err)
 	}
-	if _, err := s.CreateIntegration(ctx, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeOrg, nil),
+	if _, err := s.CreateIntegration(ctx, integ(org, uid, integrations.GitHub, integrations.SourcePAT),
 		store.IntegrationSecret{Token: dummyGH, Refresh: dummyRefresh}); !errors.Is(err, store.ErrIntegrationRefresh) {
 		t.Fatalf("pat with refresh: %v", err)
 	}
-	v := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceSetupToken, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: dummyAccess})
+	v := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceSetupToken), store.IntegrationSecret{Token: dummyAccess})
 	n := v
 	n.Source = integrations.SourceOAuth
 	if err := s.ReplaceIntegrationToken(ctx, v, n, store.IntegrationSecret{Token: dummyAccess}); !errors.Is(err, store.ErrIntegrationRefresh) || strings.Contains(err.Error(), "obsph_") {
@@ -401,7 +405,7 @@ func TestIntegrationRefreshNonceRequired(t *testing.T) {
 	ctx := context.Background()
 	s, pool, uid, org, _ := newIntegrationStore(t)
 	exp := time.Now().Add(time.Hour)
-	v := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceOAuth, store.EnvScopeOrg, nil),
+	v := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceOAuth),
 		store.IntegrationSecret{Token: dummyAccess, Refresh: dummyRefresh, AccessExpiresAt: &exp})
 	if _, err := pool.Exec(ctx, "UPDATE integration_accounts SET refresh_nonce = NULL WHERE id = $1", v.ID); err == nil {
 		t.Fatal("oauth row without refresh nonce accepted")
@@ -412,7 +416,7 @@ func TestIntegrationAccessExpiryOnlyForOAuth(t *testing.T) {
 	ctx := context.Background()
 	s, _, uid, org, _ := newIntegrationStore(t)
 	exp := time.Now().Add(time.Hour)
-	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT, store.EnvScopeOrg, nil), store.IntegrationSecret{Token: dummyGH, AccessExpiresAt: &exp})
+	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GitHub, integrations.SourcePAT), store.IntegrationSecret{Token: dummyGH, AccessExpiresAt: &exp})
 	if v.AccessExpiresAt != nil || mustIntegration(t, s, org.ID, v.ID).AccessExpiresAt != nil {
 		t.Fatal("pat create stored an access expiry")
 	}
@@ -464,7 +468,7 @@ func (f *fakeRefresh) calls() []string {
 func dueClaude(t *testing.T, s *store.Store, org store.Org, uid uuid.UUID, in time.Duration) store.AccountRef {
 	t.Helper()
 	exp := time.Now().Add(in)
-	v := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceOAuth, store.EnvScopeUser, &uid),
+	v := mustCreateIntegration(t, s, integ(org, uid, integrations.Claude, integrations.SourceOAuth),
 		store.IntegrationSecret{Token: dummyAccess, Refresh: dummyRefresh, AccessExpiresAt: &exp})
 	return store.AccountRef{OrgID: org.ID, ID: v.ID}
 }
@@ -482,7 +486,7 @@ func TestRefreshIntegrationRotates(t *testing.T) {
 	if ok, err := s.RefreshIntegration(ctx, ref, before, f.refresh); !ok || err != nil {
 		t.Fatalf("refresh %v %v", ok, err)
 	}
-	if res := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid)); res[integrations.Claude].Token != "at-new-1" {
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll); res[integrations.Claude].Token != "at-new-1" {
 		t.Fatal("resolution after refresh")
 	}
 	if ok, err := s.RefreshIntegration(ctx, ref, before, f.refresh); !ok || err != nil {
@@ -536,7 +540,7 @@ func TestRefreshIntegrationInvalidGrant(t *testing.T) {
 	if got := mustIntegration(t, s, org.ID, ref.ID); got.Status != store.IntegrationExpired || got.LastError != "sign in again" {
 		t.Fatalf("after invalid grant %+v", got)
 	}
-	if res := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid)); res[integrations.Claude].Token != dummyAccess {
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll); res[integrations.Claude].Token != dummyAccess {
 		t.Fatal("old access token no longer resolved")
 	}
 	if due, err := s.DueOAuthRefreshes(ctx, time.Now().Add(time.Hour)); err != nil || len(due) != 0 {
@@ -596,7 +600,7 @@ func TestRefreshIntegrationSurvivesCancel(t *testing.T) {
 	if ok, err := s.RefreshIntegration(ctx, ref, time.Now().Add(time.Hour), f.refresh); !ok || err != nil {
 		t.Fatalf("refresh %v %v", ok, err)
 	}
-	if res := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid)); res[integrations.Claude].Token != "at-new-1" {
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll); res[integrations.Claude].Token != "at-new-1" {
 		t.Fatal("rotation rolled back after cancel")
 	}
 }
@@ -623,28 +627,28 @@ const dummyADC = `{"type":"authorized_user","client_id":"cid","client_secret":"c
 func dueGcloud(t *testing.T, s *store.Store, org store.Org, uid uuid.UUID, in time.Duration) store.AccountRef {
 	t.Helper()
 	exp := time.Now().Add(in)
-	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GCloud, integrations.SourceADC, store.EnvScopeUser, &uid),
+	v := mustCreateIntegration(t, s, integ(org, uid, integrations.GCloud, integrations.SourceADC),
 		store.IntegrationSecret{Token: "ya29.dummyaccess", Refresh: dummyADC, AccessExpiresAt: &exp})
 	return store.AccountRef{OrgID: org.ID, ID: v.ID}
 }
 
 func TestCreateGcloudIntegration(t *testing.T) {
 	ctx := context.Background()
-	s, _, uid, org, team := newIntegrationStore(t)
+	s, _, uid, org, _ := newIntegrationStore(t)
 	exp := time.Now().Add(time.Hour)
-	v := integ(org, uid, integrations.GCloud, integrations.SourceADC, store.EnvScopeUser, &uid)
+	v := ownedBy(integ(org, uid, integrations.GCloud, integrations.SourceADC), uid)
 	v.QuotaProject = "my-project-1"
 	created := mustCreateIntegration(t, s, v, store.IntegrationSecret{Token: "ya29.dummyaccess", Refresh: dummyADC, AccessExpiresAt: &exp})
 	got := mustIntegration(t, s, org.ID, created.ID)
 	if got.QuotaProject != "my-project-1" || got.Source != integrations.SourceADC || got.AccessExpiresAt == nil {
 		t.Fatalf("got %+v", got)
 	}
-	res := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid))
+	res := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll)
 	if r := res[integrations.GCloud]; r.Token != "ya29.dummyaccess" || !strings.HasPrefix(r.Placeholder, "obsph_") || r.QuotaProject != "my-project-1" {
 		t.Fatalf("resolved %v", r)
 	}
-	if res := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.TeamSubject(team.ID)); len(res) != 0 {
-		t.Fatalf("team resolved %d", len(res))
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, login(t, s, "integ-other").User.ID), allowAll); len(res) != 0 {
+		t.Fatalf("another member's VM resolved %d", len(res))
 	}
 	if err := s.SetIntegrationQuotaProject(ctx, got, "other-project", uid); err != nil {
 		t.Fatal(err)
@@ -655,7 +659,7 @@ func TestCreateGcloudIntegration(t *testing.T) {
 	if err := s.SetIntegrationQuotaProject(ctx, got, "Bad Project!", uid); err == nil {
 		t.Fatal("invalid quota project accepted")
 	}
-	v.Scope, v.OwnerID, v.QuotaProject = store.EnvScopeOrg, nil, "Bad Project!"
+	v.QuotaProject = "Bad Project!"
 	if _, err := s.CreateIntegration(ctx, v, store.IntegrationSecret{Token: "ya29.x", Refresh: dummyADC, AccessExpiresAt: &exp}); err == nil {
 		t.Fatal("create with invalid quota project accepted")
 	}
@@ -683,7 +687,7 @@ func TestRefreshADCIntegration(t *testing.T) {
 	if ok, err := s.RefreshADCIntegration(ctx, ref, before, refresh); !ok || err != nil {
 		t.Fatalf("refresh %v %v", ok, err)
 	}
-	if res := resolveIntegrations(t, s, enforcer(t, s), org.ID, authz.UserSubject(uid)); res[integrations.GCloud].Token != "ya29.new" {
+	if res := resolveIntegrations(t, s, vmIn(t, s, org, uid), allowAll); res[integrations.GCloud].Token != "ya29.new" {
 		t.Fatal("resolution after refresh")
 	}
 	v := mustIntegration(t, s, org.ID, ref.ID)
@@ -711,7 +715,7 @@ func TestRefreshADCIntegrationErrors(t *testing.T) {
 		t.Fatalf("after failure %+v", got)
 	}
 	past := time.Now().Add(-time.Minute)
-	stale := mustCreateIntegration(t, s, integ(org, uid, integrations.GCloud, integrations.SourceADC, store.EnvScopeOrg, nil),
+	stale := mustCreateIntegration(t, s, integ(org, uid, integrations.GCloud, integrations.SourceADC),
 		store.IntegrationSecret{Token: "ya29.dummyaccess", Refresh: dummyADC, AccessExpiresAt: &past})
 	cctx, cancel := context.WithCancel(ctx)
 	f = &fakeRefresh{err: integrations.ErrUnreachable, after: cancel}

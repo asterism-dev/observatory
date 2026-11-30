@@ -14,8 +14,9 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/builds"
+	"github.com/asterism-dev/observatory/internal/iam"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
 )
@@ -36,7 +37,7 @@ var autoPeriods = map[string]time.Duration{store.AutoDaily: 24 * time.Hour, stor
 // AutoRebuilds starts builds of images on their schedule and when a base image of their latest version changed.
 type AutoRebuilds struct {
 	store    *store.Store
-	z        *authz.Service
+	iam      *iam.Service
 	builds   *builds.Scheduler
 	hubHosts []string
 	resolve  func(ctx context.Context, ref name.Reference) (string, error)
@@ -52,8 +53,8 @@ type resolution struct {
 }
 
 // NewAutoRebuilds takes the hub URLs that FROM lines may name observatory images by; those are looked up in the database.
-func NewAutoRebuilds(s *store.Store, z *authz.Service, b *builds.Scheduler, hubURLs ...string) *AutoRebuilds {
-	a := &AutoRebuilds{store: s, z: z, builds: b, Now: time.Now,
+func NewAutoRebuilds(s *store.Store, rights *iam.Service, b *builds.Scheduler, hubURLs ...string) *AutoRebuilds {
+	a := &AutoRebuilds{store: s, iam: rights, builds: b, Now: time.Now,
 		resolve: func(ctx context.Context, ref name.Reference) (string, error) {
 			return registry.PlatformDigest(ctx, ref, remote.WithTransport(registry.PublicTransport()))
 		}}
@@ -209,8 +210,7 @@ func (a *AutoRebuilds) start(ctx context.Context, img store.Image) error {
 	if img.AutoBy == nil {
 		return a.store.SetImageAutoResult(ctx, img.ID, "automatic rebuilds have no user to run as, save the settings again", a.Now())
 	}
-	sub := authz.UserSubject(*img.AutoBy)
-	rev, fetchLog, err := fetchSource(ctx, a.store, a.github, func(obj, act string) bool { return a.z.Allowed(sub, img.OrgID, obj, act) }, img, *img.AutoBy)
+	rev, fetchLog, err := fetchSource(ctx, a.store, a.github, a.may(img, *img.AutoBy), img, *img.AutoBy)
 	var he httpError
 	if errors.As(err, &he) {
 		return a.store.SetImageAutoResult(ctx, img.ID, autoFetchPrefix+trimError(he), a.Now())
@@ -258,18 +258,25 @@ func (a *AutoRebuilds) problem(ctx context.Context, img store.Image, rev store.R
 			return fmt.Sprintf("recipe revision %d by %s: %s — approve the revision for automatic builds after review", rev.Number, a.userName(ctx, rev.CreatedBy), msg), nil
 		}
 	}
-	if over, err := overImageStorageLimit(ctx, a.store, img.OrgID); err != nil || over {
-		return "the org is over its image storage limit", err
+	if over, err := overImageStorageLimit(ctx, a.store, img.AccountID); err != nil || over {
+		return errImageStorageFull, err
 	}
 	return "", nil
 }
 
 func (a *AutoRebuilds) mayBuild(ctx context.Context, img store.Image, rev store.RecipeRevision, user uuid.UUID) (string, error) {
-	sub := authz.UserSubject(user)
-	if !a.z.Allowed(sub, img.OrgID, imageObject(img.Scope, img.OwnerID), "image:build") {
+	may := a.may(img, user)
+	if !may("images:image:build", imageID(img), imageContext(img)) {
 		return "no right to build the image", nil
 	}
-	return refsUsable(ctx, a.store, img.OrgID, rev.Refs, func(obj, act string) bool { return a.z.Allowed(sub, img.OrgID, obj, act) })
+	return refsUsable(ctx, a.store, img, user, rev.Refs, may)
+}
+
+// may checks user's current rights acting in img's account, as a build of the image does.
+func (a *AutoRebuilds) may(img store.Image, user uuid.UUID) mayFunc {
+	return func(action string, id policy.ID, c policy.Context) bool {
+		return a.iam.Can(user, img.AccountID, action, id, c).Allowed
+	}
 }
 
 func (a *AutoRebuilds) userName(ctx context.Context, id uuid.UUID) string {

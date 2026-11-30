@@ -1,6 +1,8 @@
 export interface NodeInfo {
   id: string
   name: string
+  accountId: string
+  tags: Record<string, string>
   state: 'pending' | 'online' | 'offline'
   version: string
   outdated: boolean
@@ -56,7 +58,9 @@ export function liveUsage(vm: VmInfo, now = Date.now()) {
 export interface VmInfo {
   id: string
   name: string
-  owner: { kind: 'user' | 'team'; id: string; name: string }
+  accountId: string
+  tags: Record<string, string>
+  createdBy: { id: string; name: string }
   node: { id: string; name: string }
   state: 'pending' | 'starting' | 'running' | 'stopped' | 'paused' | 'hibernated' | 'suspended' | 'error' | 'unknown'
   power: 'running' | 'stopped' | 'paused' | 'hibernated'
@@ -111,7 +115,7 @@ export const powerActions = (state: VmInfo['state']) => {
 export interface VmHistory {
   id: string
   name: string
-  owner: { kind: 'user' | 'team'; id: string; name: string }
+  image: string
   cpus: number
   memoryMB: number
   diskGB: number

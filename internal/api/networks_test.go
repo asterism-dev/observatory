@@ -11,23 +11,19 @@ import (
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
-func networksPath(org uuid.UUID) string { return "/api/orgs/" + org.String() + "/networks" }
+func (e *env) networksPath(org uuid.UUID) string { return accNetworksPath(e.orgAccount(org)) }
 
 type networkTest struct {
 	ID, Name, Subnet  string
+	AccountID         string
+	Tags              map[string]string
 	VMCount           int
 	CanUse, CanDelete bool
 }
 
 func (e *env) createNetwork(tok string, org uuid.UUID, body string) networkTest {
 	e.t.Helper()
-	rec := e.send("POST", networksPath(org), tok, body)
-	if rec.Code != 201 {
-		e.t.Fatalf("create network %s: %d %s", body, rec.Code, rec.Body.String())
-	}
-	var got networkTest
-	decode(e.t, rec, &got)
-	return got
+	return e.createNetworkIn(tok, e.orgAccount(org), body)
 }
 
 func (e *env) setVMNetworks(tok string, org uuid.UUID, vm string, restart bool, ids ...string) int {
@@ -36,7 +32,7 @@ func (e *env) setVMNetworks(tok string, org uuid.UUID, vm string, restart bool, 
 	if len(ids) == 0 {
 		body = `{"networkIds":[],"restartAllowed":` + map[bool]string{true: "true", false: "false"}[restart] + `}`
 	}
-	return e.send("PUT", vmsPath(org)+"/"+vm+"/networks", tok, body).Code
+	return e.send("PUT", vmsPath(e.orgAccount(org))+"/"+vm+"/networks", tok, body).Code
 }
 
 func (e *env) generation(vm string) int {
@@ -51,7 +47,7 @@ func (e *env) generation(vm string) int {
 func (e *env) vmGet(tok string, org uuid.UUID, vm string) vmFullTest {
 	e.t.Helper()
 	var got vmFullTest
-	decode(e.t, e.do("GET", vmsPath(org)+"/"+vm, tok), &got)
+	decode(e.t, e.do("GET", vmsPath(e.orgAccount(org))+"/"+vm, tok), &got)
 	return got
 }
 
@@ -73,15 +69,15 @@ func TestNetworkCreate(t *testing.T) {
 		t.Fatalf("auto: %+v", n)
 	}
 	for _, body := range []string{`{"name":"Web"}`, `{"name":"1a"}`, `{"name":"a_b"}`, `{"name":"` + strings.Repeat("a", 32) + `"}`, `{"name":"x","subnet":"10.64.0.0/24"}`, `{"name":"x","subnet":"nope"}`} {
-		if rec := e.send("POST", networksPath(org), tok, body); rec.Code != 400 {
+		if rec := e.send("POST", e.networksPath(org), tok, body); rec.Code != 400 {
 			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
 		}
 	}
 	e.createNetwork(tok, org, `{"name":"db","subnet":"172.20.0.0/24"}`)
-	if rec := e.send("POST", networksPath(other), otherTok, `{"name":"clash","subnet":"172.20.0.0/25"}`); rec.Code != 409 {
+	if rec := e.send("POST", e.networksPath(other), otherTok, `{"name":"clash","subnet":"172.20.0.0/25"}`); rec.Code != 409 {
 		t.Fatalf("overlap: %d", rec.Code)
 	}
-	if rec := e.send("POST", networksPath(org), tok, `{"name":"web","subnet":"172.21.0.0/24"}`); rec.Code != 409 {
+	if rec := e.send("POST", e.networksPath(org), tok, `{"name":"web","subnet":"172.21.0.0/24"}`); rec.Code != 409 {
 		t.Fatalf("dup: %d", rec.Code)
 	}
 	if es := e.audit("network:create"); len(es) != 2 || es[1].Details["name"] != "web" || es[1].Details["subnet"] != "10.210.0.0/24" {
@@ -92,15 +88,35 @@ func TestNetworkCreate(t *testing.T) {
 	}
 }
 
-func TestNetworkCreateByMemberCannotDelete(t *testing.T) {
+func TestNetworkCreateByMemberAndViewer(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
+	carol, carolTok := e.user("carol")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
-	n := e.createNetwork(bobTok, org, `{"name":"web"}`)
-	if !n.CanUse || n.CanDelete {
+	e.addMember(org, carol, store.RoleMember)
+	e.bindAccount(acc, bob, "member")
+	e.bindAccount(acc, carol, "viewer")
+	n := e.createNetwork(bobTok, org, `{"name":"web","tags":{"env":"dev"}}`)
+	if !n.CanUse || !n.CanDelete || n.AccountID != acc.String() || n.Tags["env"] != "dev" {
 		t.Fatalf("create response: %+v", n)
+	}
+	if rec := e.send("POST", e.networksPath(org), carolTok, `{"name":"x"}`); rec.Code != 403 {
+		t.Fatalf("viewer create: %d", rec.Code)
+	}
+	var list []networkTest
+	decode(t, e.do("GET", e.networksPath(org), carolTok), &list)
+	if len(list) != 1 || list[0].CanUse || list[0].CanDelete {
+		t.Fatalf("viewer list: %+v", list)
+	}
+	tags := e.networksPath(org) + "/" + n.ID + "/tags"
+	if rec := e.send("PUT", tags, carolTok, `{"tags":{}}`); rec.Code != 403 {
+		t.Fatalf("viewer tags: %d", rec.Code)
+	}
+	if rec := e.send("PUT", tags, bobTok, `{"tags":{"env":"prod"}}`); rec.Code != 200 {
+		t.Fatalf("member tags: %d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -110,8 +126,8 @@ func TestVMNetworksRestart(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
 	n := e.createNetwork(tok, org, `{"name":"web"}`)
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
-	if rec := e.do("POST", vmsPath(org)+"/"+v.ID+"/start", tok); rec.Code != 200 {
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
+	if rec := e.do("POST", vmsPath(e.orgAccount(org))+"/"+v.ID+"/start", tok); rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
 	gen := e.generation(v.ID)
@@ -146,7 +162,7 @@ func TestVMNetworksRestart(t *testing.T) {
 		t.Fatalf("detach: %+v vs %+v", after, before)
 	}
 
-	if rec := e.do("POST", vmsPath(org)+"/"+v.ID+"/stop", tok); rec.Code != 200 {
+	if rec := e.do("POST", vmsPath(e.orgAccount(org))+"/"+v.ID+"/stop", tok); rec.Code != 200 {
 		t.Fatal(rec.Code)
 	}
 	if code := e.setVMNetworks(tok, org, v.ID, false, n.ID); code != 200 {
@@ -164,17 +180,15 @@ func TestVMNetworksPermissions(t *testing.T) {
 	e.addMember(org, bob, store.RoleMember)
 	e.addMember(org, carol, store.RoleMember)
 	e.addMember(org, dave, store.RoleAdmin)
-	team := e.createTeam(ownerTok, org, "core")
-	if rec := e.send("PUT", teamMemberPath(org, team, bob), ownerTok, `{"admin":false}`); rec.Code != 204 {
-		t.Fatal(rec.Code)
-	}
-	e.makeTeamAdmin(ownerTok, org, team, carol)
+	acc := e.orgAccount(org)
+	e.bindAccount(acc, bob, "viewer")
+	e.bindAccount(acc, carol, "member")
 	node := e.enrolledNode(ownerTok, org, "n1")
 	n := e.createNetwork(ownerTok, org, `{"name":"web"}`)
-	v := e.createVM(carolTok, org, vmBody("t1", teamOwner(team), node))
+	v := e.createVM(carolTok, acc, vmBody("t1", node))
 
 	if code := e.setVMNetworks(bobTok, org, v.ID, true, n.ID); code != 403 {
-		t.Fatalf("team member: %d", code)
+		t.Fatalf("viewer: %d", code)
 	}
 	for _, tok := range []string{carolTok, daveTok, ownerTok} {
 		if code := e.setVMNetworks(tok, org, v.ID, true, n.ID); code != 200 {
@@ -185,9 +199,9 @@ func TestVMNetworksPermissions(t *testing.T) {
 		}
 	}
 
-	role := e.createRole(ownerTok, org, `{"name":"no-use","rules":[{"effect":"deny","object":"org/networks/*","action":"network:use"}]}`)
-	e.bind(ownerTok, org, "user:"+bob.ID.String(), role)
-	mine := e.createVM(bobTok, org, vmBody("b1", userOwner(), node))
+	e.bindAccount(acc, bob, "member")
+	e.bindRule(org, acc, bob, "deny", "compute:network:use")
+	mine := e.createVM(bobTok, acc, vmBody("b1", node))
 	if code := e.setVMNetworks(bobTok, org, mine.ID, true, n.ID); code != 403 {
 		t.Fatalf("no network:use: %d", code)
 	}
@@ -202,20 +216,20 @@ func TestNetworkDeleteAttached(t *testing.T) {
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
 	n := e.createNetwork(tok, org, `{"name":"web"}`)
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	if code := e.setVMNetworks(tok, org, v.ID, true, n.ID); code != 200 {
 		t.Fatal(code)
 	}
-	if rec := e.do("DELETE", networksPath(org)+"/"+n.ID, tok); rec.Code != 409 {
+	if rec := e.do("DELETE", e.networksPath(org)+"/"+n.ID, tok); rec.Code != 409 {
 		t.Fatalf("delete attached: %d", rec.Code)
 	}
 	var list []networkTest
-	decode(t, e.do("GET", networksPath(org), tok), &list)
+	decode(t, e.do("GET", e.networksPath(org), tok), &list)
 	if len(list) != 1 || list[0].VMCount != 1 {
 		t.Fatalf("list: %+v", list)
 	}
 	e.setVMNetworks(tok, org, v.ID, true)
-	if rec := e.do("DELETE", networksPath(org)+"/"+n.ID, tok); rec.Code != 204 {
+	if rec := e.do("DELETE", e.networksPath(org)+"/"+n.ID, tok); rec.Code != 204 {
 		t.Fatalf("delete: %d", rec.Code)
 	}
 	if es := e.audit("network:delete"); len(es) != 1 || es[0].Details["name"] != "web" {
@@ -228,7 +242,7 @@ func TestVMJSONMgmt(t *testing.T) {
 	_, tok := e.user("alice")
 	org := e.createOrg(tok, "Acme")
 	node := e.enrolledNode(tok, org, "n1")
-	v := e.createVM(tok, org, vmBody("dev", userOwner(), node))
+	v := e.createVM(tok, e.orgAccount(org), vmBody("dev", node))
 	got := e.vmGet(tok, org, v.ID)
 	slice, err := e.store.OrgSlice(context.Background(), org)
 	if err != nil {

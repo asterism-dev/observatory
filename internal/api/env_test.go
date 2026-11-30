@@ -10,34 +10,30 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
 type envListJSON struct {
 	Vars []struct {
-		ID, Name, Kind, Scope string
-		TeamID                *uuid.UUID
-		TeamName              string
-		Value                 *string
-		Hosts                 []string
-		UpdatedBy             struct{ ID, Name string }
-		CanEdit, CanDelete    bool
-	}
-	WritableScopes []struct {
-		Scope    string
-		TeamID   *uuid.UUID
-		TeamName string
+		ID, Name, Kind, AccountID string
+		Tags                      map[string]string
+		Value                     *string
+		Hosts                     []string
+		UpdatedBy                 struct{ ID, Name string }
+		CanEdit, CanDelete        bool
 	}
 }
 
-func envPath(org uuid.UUID) string { return "/api/orgs/" + org.String() + "/env" }
+func accEnvPath(acc uuid.UUID) string { return "/api/accounts/" + acc.String() + "/env" }
 
-func envVarPath(org uuid.UUID, id string) string { return envPath(org) + "/" + id }
+// envPath is the env collection of org's default account.
+func (e *env) envPath(org uuid.UUID) string { return accEnvPath(e.orgAccount(org)) }
+
+func (e *env) envVarPath(org uuid.UUID, id string) string { return e.envPath(org) + "/" + id }
 
 func (e *env) createEnv(tok string, org uuid.UUID, body string) string {
 	e.t.Helper()
-	rec := e.send("POST", envPath(org), tok, body)
+	rec := e.send("POST", e.envPath(org), tok, body)
 	if rec.Code != 201 {
 		e.t.Fatalf("create env %s: %d %s", body, rec.Code, rec.Body.String())
 	}
@@ -48,7 +44,7 @@ func (e *env) createEnv(tok string, org uuid.UUID, body string) string {
 
 func (e *env) listEnv(tok string, org uuid.UUID) envListJSON {
 	e.t.Helper()
-	rec := e.do("GET", envPath(org), tok)
+	rec := e.do("GET", e.envPath(org), tok)
 	if rec.Code != 200 {
 		e.t.Fatalf("list env: %d %s", rec.Code, rec.Body.String())
 	}
@@ -57,30 +53,36 @@ func (e *env) listEnv(tok string, org uuid.UUID) envListJSON {
 	return got
 }
 
-func (e *env) makeTeamAdmin(ownerTok string, org, team uuid.UUID, u store.User) {
+// accountEnv is a secret of acc created behind the API.
+func (e *env) accountEnv(org, acc, by uuid.UUID, name string) {
 	e.t.Helper()
-	if rec := e.send("PUT", teamMemberPath(org, team, u), ownerTok, `{"admin":true}`); rec.Code != 204 {
-		e.t.Fatalf("make team admin: %d %s", rec.Code, rec.Body.String())
+	if _, err := e.store.CreateEnvVar(context.Background(), store.EnvVar{OrgID: org, AccountID: acc, Kind: store.EnvSecret, Name: name, CreatedBy: by}, "v"); err != nil {
+		e.t.Fatal(err)
 	}
 }
 
-func (e *env) resolve(org uuid.UUID, owner string) map[string]string {
+// resolve is the env a VM of org's default account boots with.
+func (e *env) resolve(org uuid.UUID) map[string]string {
 	e.t.Helper()
-	got, err := e.store.ResolveEnv(context.Background(), e.z.Enforcer(), org, owner)
+	got, _, err := e.store.ResolveVMEnv(context.Background(), store.VM{OrgID: org, AccountID: e.orgAccount(org)}, nil)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	return got
 }
 
-func TestEnvPrivateSecretNeverLeaks(t *testing.T) {
+func TestEnvSecretNeverLeaks(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	carol, carolTok := e.user("carol")
+	_, daveTok := e.user("dave")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
 	e.addMember(org, carol, store.RoleMember)
+	e.bindAccount(acc, bob, "member")
+	e.bindAccount(acc, carol, "viewer")
 	const secret = "hunter2-very-secret"
 	var bodies []string
 	send := func(method, path, tok, body string) *httptest.ResponseRecorder {
@@ -89,7 +91,7 @@ func TestEnvPrivateSecretNeverLeaks(t *testing.T) {
 		return rec
 	}
 
-	rec := send("POST", envPath(org), bobTok, `{"name":"GH_TOKEN","value":"`+secret+`","kind":"secret","scope":"user"}`)
+	rec := send("POST", e.envPath(org), bobTok, `{"name":"GH_TOKEN","value":"`+secret+`","kind":"secret","tags":{"team":"core"}}`)
 	if rec.Code != 201 {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
 	}
@@ -97,50 +99,45 @@ func TestEnvPrivateSecretNeverLeaks(t *testing.T) {
 	decode(t, rec, &created)
 	id := created.ID
 
-	rec = send("GET", envPath(org), bobTok, "")
+	rec = send("GET", e.envPath(org), bobTok, "")
 	var list envListJSON
 	decode(t, rec, &list)
-	if len(list.Vars) != 1 || list.Vars[0].ID != id || list.Vars[0].Scope != "user" || list.Vars[0].Kind != "secret" ||
+	if len(list.Vars) != 1 || list.Vars[0].ID != id || list.Vars[0].AccountID != acc.String() || list.Vars[0].Kind != "secret" || list.Vars[0].Tags["team"] != "core" ||
 		list.Vars[0].Value != nil || !list.Vars[0].CanEdit || !list.Vars[0].CanDelete || list.Vars[0].UpdatedBy.Name != "bob" {
 		t.Fatalf("bob list: %s", rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), `"value"`) {
 		t.Fatalf("secret has a value field: %s", rec.Body.String())
 	}
-
-	for _, tok := range []string{carolTok, ownerTok} {
-		decode(t, send("GET", envPath(org), tok, ""), &list)
-		if len(list.Vars) != 0 {
-			t.Fatalf("other user sees private var: %+v", list.Vars)
+	decode(t, send("GET", e.envPath(org), carolTok, ""), &list)
+	if len(list.Vars) != 1 || list.Vars[0].CanEdit || list.Vars[0].CanDelete {
+		t.Fatalf("viewer list: %+v", list.Vars)
+	}
+	for _, c := range []struct {
+		tok  string
+		code int
+	}{{carolTok, 403}, {daveTok, 404}} {
+		if rec := send("PATCH", e.envVarPath(org, id), c.tok, `{"name":"X"}`); rec.Code != c.code {
+			t.Fatalf("patch: %d, want %d", rec.Code, c.code)
 		}
-		if rec := send("PATCH", envVarPath(org, id), tok, `{"name":"X"}`); rec.Code != 404 {
-			t.Fatalf("patch other's private: %d", rec.Code)
-		}
-		if rec := send("POST", envVarPath(org, id)+"/move", tok, `{"scope":"org"}`); rec.Code != 404 {
-			t.Fatalf("move other's private: %d", rec.Code)
-		}
-		if rec := send("DELETE", envVarPath(org, id), tok, ""); rec.Code != 404 {
-			t.Fatalf("delete other's private: %d", rec.Code)
+		if rec := send("DELETE", e.envVarPath(org, id), c.tok, ""); rec.Code != c.code {
+			t.Fatalf("delete: %d, want %d", rec.Code, c.code)
 		}
 	}
-	for _, a := range []string{store.ActionEnvSet, store.ActionEnvDelete, store.ActionEnvMove} {
-		for _, es := range e.audit(a) {
-			if es.Result == store.ResultDenied {
-				t.Fatalf("denial audited for hidden var: %+v", es)
-			}
-		}
+	if rec := send("POST", e.envVarPath(org, id)+"/move", bobTok, `{}`); rec.Code != 404 && rec.Code != 405 {
+		t.Fatalf("move still routed: %d", rec.Code)
 	}
 
-	if rec := send("PATCH", envVarPath(org, id), bobTok, `{"name":"GH_TOKEN2"}`); rec.Code != 204 {
+	if rec := send("PATCH", e.envVarPath(org, id), bobTok, `{"name":"GH_TOKEN2"}`); rec.Code != 204 {
 		t.Fatalf("edit without value: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := e.resolve(org, authz.UserSubject(bob.ID)); got["GH_TOKEN2"] != secret {
+	if got := e.resolve(org); got["GH_TOKEN2"] != secret {
 		t.Fatalf("value not kept: %v", got)
 	}
-	if rec := send("PATCH", envVarPath(org, id), bobTok, `{"kind":"env"}`); rec.Code != 400 {
+	if rec := send("PATCH", e.envVarPath(org, id), bobTok, `{"kind":"env"}`); rec.Code != 400 {
 		t.Fatalf("secret to env: %d", rec.Code)
 	}
-	if rec := send("DELETE", envVarPath(org, id), bobTok, ""); rec.Code != 204 {
+	if rec := send("DELETE", e.envVarPath(org, id), bobTok, ""); rec.Code != 204 {
 		t.Fatalf("delete: %d", rec.Code)
 	}
 
@@ -158,24 +155,25 @@ func TestEnvPrivateSecretNeverLeaks(t *testing.T) {
 	}
 }
 
-func TestEnvOrgScopeAndAudit(t *testing.T) {
+func TestEnvPermissionsAndAudit(t *testing.T) {
 	e := newEnv(t)
 	owner, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
+	e.bindAccount(acc, bob, "viewer")
 
-	if rec := e.send("POST", envPath(org), bobTok, `{"name":"LOG_LEVEL","value":"debug","kind":"env","scope":"org"}`); rec.Code != 403 {
-		t.Fatalf("member creates org var: %d", rec.Code)
+	if rec := e.send("POST", e.envPath(org), bobTok, `{"name":"LOG_LEVEL","value":"debug","kind":"env"}`); rec.Code != 403 {
+		t.Fatalf("viewer creates: %d", rec.Code)
 	}
-	if es := e.audit(store.ActionEnvSet); len(es) != 1 || es[0].Result != store.ResultDenied || es[0].Resource != authz.ObjEnv || es[0].ActorID != bob.ID.String() {
+	if es := e.audit("secrets:env:set"); len(es) != 1 || es[0].Result != store.ResultDenied || es[0].Resource != "obs:secrets:"+acc.String()+":env/-" || es[0].ActorID != bob.ID.String() {
 		t.Fatalf("denied audit: %+v", es)
 	}
-	id := e.createEnv(ownerTok, org, `{"name":"LOG_LEVEL","value":"debug","kind":"env","scope":"org"}`)
+	id := e.createEnv(ownerTok, org, `{"name":"LOG_LEVEL","value":"debug","kind":"env"}`)
 	es := e.audit(store.ActionEnvSet)
-	if len(es) != 2 || es[0].Result != store.ResultAllowed || es[0].Resource != authz.ObjEnv || es[0].ActorID != owner.ID.String() ||
-		es[0].Details["name"] != "LOG_LEVEL" || es[0].Details["kind"] != "env" || es[0].Details["scope"] != "org" ||
-		es[0].Details["ownerId"] != nil || es[0].Details["created"] != true {
+	if len(es) != 1 || es[0].Result != store.ResultAllowed || es[0].Resource != "obs:secrets:"+acc.String()+":env/"+id || es[0].ActorID != owner.ID.String() ||
+		es[0].Details["name"] != "LOG_LEVEL" || es[0].Details["kind"] != "env" || es[0].Details["scope"] != nil || es[0].Details["created"] != true {
 		t.Fatalf("create audit: %+v", es)
 	}
 	if _, ok := es[0].Details["value"]; ok {
@@ -184,169 +182,117 @@ func TestEnvOrgScopeAndAudit(t *testing.T) {
 
 	list := e.listEnv(bobTok, org)
 	if len(list.Vars) != 1 || list.Vars[0].Value == nil || *list.Vars[0].Value != "debug" || list.Vars[0].CanEdit || list.Vars[0].CanDelete {
-		t.Fatalf("member list: %+v", list)
+		t.Fatalf("viewer list: %+v", list)
 	}
-	if rec := e.send("PATCH", envVarPath(org, id), bobTok, `{"value":"info"}`); rec.Code != 403 {
-		t.Fatalf("member edits org var: %d", rec.Code)
+	if rec := e.send("PATCH", e.envVarPath(org, id), bobTok, `{"value":"info"}`); rec.Code != 403 {
+		t.Fatalf("viewer edits: %d", rec.Code)
 	}
-	if rec := e.do("DELETE", envVarPath(org, id), bobTok); rec.Code != 403 {
-		t.Fatalf("member deletes org var: %d", rec.Code)
+	if rec := e.do("DELETE", e.envVarPath(org, id), bobTok); rec.Code != 403 {
+		t.Fatalf("viewer deletes: %d", rec.Code)
 	}
 
-	if rec := e.send("PATCH", envVarPath(org, id), ownerTok, `{"value":"info","kind":"secret"}`); rec.Code != 204 {
+	if rec := e.send("PATCH", e.envVarPath(org, id), ownerTok, `{"value":"info","kind":"secret"}`); rec.Code != 204 {
 		t.Fatalf("env to secret: %d %s", rec.Code, rec.Body.String())
 	}
 	if es := e.audit(store.ActionEnvSet); es[0].Details["created"] != false || es[0].Details["kind"] != "secret" {
 		t.Fatalf("update audit: %+v", es[0])
 	}
-	if got := e.resolve(org, authz.UserSubject(bob.ID)); got["LOG_LEVEL"] != "info" {
+	if got := e.resolve(org); got["LOG_LEVEL"] != "info" {
 		t.Fatalf("resolve: %v", got)
 	}
 	if list := e.listEnv(ownerTok, org); list.Vars[0].Value != nil || list.Vars[0].Kind != "secret" || !list.Vars[0].CanEdit {
 		t.Fatalf("after kind change: %+v", list)
 	}
 
-	if rec := e.do("DELETE", envVarPath(org, id), ownerTok); rec.Code != 204 {
+	if rec := e.do("DELETE", e.envVarPath(org, id), ownerTok); rec.Code != 204 {
 		t.Fatalf("delete: %d", rec.Code)
 	}
-	if es := e.audit(store.ActionEnvDelete); len(es) != 2 || es[0].Result != store.ResultAllowed || es[0].Resource != authz.ObjEnv ||
-		es[0].Details["name"] != "LOG_LEVEL" || es[0].Details["scope"] != "org" {
+	if es := e.audit(store.ActionEnvDelete); len(es) != 1 || es[0].Result != store.ResultAllowed || es[0].Resource != "obs:secrets:"+acc.String()+":env/"+id ||
+		es[0].Details["name"] != "LOG_LEVEL" {
 		t.Fatalf("delete audit: %+v", es)
 	}
-	if rec := e.do("DELETE", envVarPath(org, id), ownerTok); rec.Code != 404 {
+	if rec := e.do("DELETE", e.envVarPath(org, id), ownerTok); rec.Code != 404 {
 		t.Fatalf("delete again: %d", rec.Code)
 	}
-	if rec := e.do("DELETE", envVarPath(org, "nope"), ownerTok); rec.Code != 404 {
+	if rec := e.do("DELETE", e.envVarPath(org, "nope"), ownerTok); rec.Code != 404 {
 		t.Fatalf("bad id: %d", rec.Code)
 	}
 }
 
-func TestEnvTeamScope(t *testing.T) {
+func TestEnvTags(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(ownerTok, "Acme")
-	otherOrg := e.createOrg(ownerTok, "Other")
 	e.addMember(org, bob, store.RoleMember)
-	core, ops := e.createTeam(ownerTok, org, "core"), e.createTeam(ownerTok, org, "ops")
-	foreign := e.createTeam(ownerTok, otherOrg, "foreign")
-	e.makeTeamAdmin(ownerTok, org, core, bob)
-
-	id := e.createEnv(bobTok, org, `{"name":"DB_URL","value":"x","kind":"secret","scope":"team","teamId":"`+core.String()+`"}`)
-	if es := e.audit(store.ActionEnvSet); es[0].Resource != authz.TeamEnvObject(core) || es[0].Details["ownerId"] != core.String() || es[0].Details["scope"] != "team" {
-		t.Fatalf("team audit: %+v", es[0])
-	}
-	if rec := e.send("POST", envPath(org), bobTok, `{"name":"DB_URL","value":"x","kind":"secret","scope":"team","teamId":"`+ops.String()+`"}`); rec.Code != 403 {
-		t.Fatalf("other team: %d", rec.Code)
-	}
-	for _, team := range []string{foreign.String(), uuid.NewString(), "nope", ""} {
-		if rec := e.send("POST", envPath(org), ownerTok, `{"name":"A","value":"x","kind":"env","scope":"team","teamId":"`+team+`"}`); rec.Code != 400 {
-			t.Fatalf("team %q: %d", team, rec.Code)
+	e.bindAccount(e.orgAccount(org), bob, "viewer")
+	id := e.createEnv(ownerTok, org, `{"name":"A","value":"x","kind":"env"}`)
+	tags := e.envVarPath(org, id) + "/tags"
+	for _, bad := range []string{`{"tags":{"obs:owner":"x"}}`, `{"tags":{"a b":"x"}}`} {
+		if rec := e.send("PUT", tags, ownerTok, bad); rec.Code != 400 {
+			t.Fatalf("bad tags %s: %d", bad, rec.Code)
 		}
 	}
-
-	list := e.listEnv(bobTok, org)
-	if len(list.Vars) != 1 || list.Vars[0].ID != id || list.Vars[0].TeamID == nil || *list.Vars[0].TeamID != core || list.Vars[0].TeamName != "core" || !list.Vars[0].CanEdit {
-		t.Fatalf("team list: %+v", list)
+	if rec := e.send("POST", e.envPath(org), ownerTok, `{"name":"B","value":"x","kind":"env","tags":{"obs:x":"1"}}`); rec.Code != 400 {
+		t.Fatalf("create with reserved tag: %d", rec.Code)
 	}
-	if len(list.WritableScopes) != 2 || list.WritableScopes[0].Scope != "team" || *list.WritableScopes[0].TeamID != core ||
-		list.WritableScopes[0].TeamName != "core" || list.WritableScopes[1].Scope != "user" {
-		t.Fatalf("team admin writable scopes: %+v", list.WritableScopes)
+	if rec := e.send("PUT", tags, bobTok, `{"tags":{"a":"b"}}`); rec.Code != 403 {
+		t.Fatalf("viewer tags: %d", rec.Code)
 	}
-
-	// A team admin may not move into the org scope nor pull an org var into the team (no env:delete on org/env).
-	if rec := e.send("POST", envVarPath(org, id)+"/move", bobTok, `{"scope":"org"}`); rec.Code != 403 {
-		t.Fatalf("team admin moves to org: %d", rec.Code)
+	rec := e.send("PUT", tags, ownerTok, `{"tags":{"env":"prod"}}`)
+	var got struct{ Tags map[string]string }
+	decode(t, rec, &got)
+	if rec.Code != 200 || len(got.Tags) != 1 || got.Tags["env"] != "prod" {
+		t.Fatalf("set tags: %d %s", rec.Code, rec.Body)
 	}
-	orgID := e.createEnv(ownerTok, org, `{"name":"DB_URL","value":"y","kind":"secret","scope":"org"}`)
-	if rec := e.send("POST", envVarPath(org, orgID)+"/move", bobTok, `{"scope":"team","teamId":"`+core.String()+`"}`); rec.Code != 403 {
-		t.Fatalf("team admin pulls org var: %d", rec.Code)
-	}
-	if rec := e.send("POST", envVarPath(org, orgID)+"/move", ownerTok, `{"scope":"team","teamId":"`+core.String()+`"}`); rec.Code != 409 {
-		t.Fatalf("move onto same name: %d", rec.Code)
-	}
-	if rec := e.send("POST", envVarPath(org, orgID)+"/move", ownerTok, `{"scope":"team","teamId":"`+foreign.String()+`"}`); rec.Code != 400 {
-		t.Fatalf("move to foreign team: %d", rec.Code)
-	}
-	if rec := e.send("POST", envVarPath(org, orgID)+"/move", ownerTok, `{"scope":"team","teamId":"`+ops.String()+`"}`); rec.Code != 204 {
-		t.Fatalf("move: %d %s", rec.Code, rec.Body.String())
-	}
-	es := e.audit(store.ActionEnvMove)
-	if len(es) != 1 || es[0].Result != store.ResultAllowed || es[0].Resource != authz.TeamEnvObject(ops) ||
-		es[0].Details["scope"] != "team" || es[0].Details["ownerId"] != ops.String() || es[0].Details["name"] != "DB_URL" || es[0].Details["kind"] != "secret" {
-		t.Fatalf("move audit: %+v", es)
-	}
-	if got := e.resolve(org, authz.TeamSubject(ops)); got["DB_URL"] != "y" {
-		t.Fatalf("resolve after move: %v", got)
+	if l := e.listEnv(ownerTok, org); l.Vars[0].Tags["env"] != "prod" {
+		t.Fatalf("list tags: %+v", l.Vars[0])
 	}
 }
 
 func TestEnvValidationAndConflicts(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
-	bob, bobTok := e.user("bob")
 	org := e.createOrg(ownerTok, "Acme")
-	e.addMember(org, bob, store.RoleMember)
 
 	for _, body := range []string{
-		`{"name":"lower","value":"x","kind":"env","scope":"org"}`,
-		`{"name":"1ABC","value":"x","kind":"env","scope":"org"}`,
-		`{"name":"` + strings.Repeat("A", 129) + `","value":"x","kind":"env","scope":"org"}`,
-		`{"name":"A","value":"` + strings.Repeat("x", 65537) + `","kind":"env","scope":"org"}`,
-		`{"name":"A","value":"x","kind":"plain","scope":"org"}`,
-		`{"name":"A","value":"x","kind":"env","scope":"global"}`,
+		`{"name":"lower","value":"x","kind":"env"}`,
+		`{"name":"1ABC","value":"x","kind":"env"}`,
+		`{"name":"` + strings.Repeat("A", 129) + `","value":"x","kind":"env"}`,
+		`{"name":"A","value":"` + strings.Repeat("x", 65537) + `","kind":"env"}`,
+		`{"name":"A","value":"x","kind":"plain"}`,
 		`nope`,
 	} {
-		if rec := e.send("POST", envPath(org), ownerTok, body); rec.Code != 400 {
+		if rec := e.send("POST", e.envPath(org), ownerTok, body); rec.Code != 400 {
 			t.Fatalf("%.60s: %d", body, rec.Code)
 		}
 	}
-	e.createEnv(ownerTok, org, `{"name":"`+strings.Repeat("A", 128)+`","value":"`+strings.Repeat("x", 65536)+`","kind":"env","scope":"org"}`)
+	e.createEnv(ownerTok, org, `{"name":"`+strings.Repeat("A", 128)+`","value":"`+strings.Repeat("x", 65536)+`","kind":"env"}`)
 
-	id := e.createEnv(ownerTok, org, `{"name":"API_KEY","value":"a","kind":"env","scope":"org"}`)
-	if rec := e.send("POST", envPath(org), ownerTok, `{"name":"API_KEY","value":"b","kind":"secret","scope":"org"}`); rec.Code != 409 {
+	id := e.createEnv(ownerTok, org, `{"name":"API_KEY","value":"a","kind":"env"}`)
+	if rec := e.send("POST", e.envPath(org), ownerTok, `{"name":"API_KEY","value":"b","kind":"secret"}`); rec.Code != 409 {
 		t.Fatalf("duplicate: %d", rec.Code)
 	}
-	mine := e.createEnv(bobTok, org, `{"name":"API_KEY","value":"c","kind":"secret","scope":"user"}`)
-	e.createEnv(bobTok, org, `{"name":"OTHER","value":"d","kind":"secret","scope":"user"}`)
-	if rec := e.send("PATCH", envVarPath(org, mine), bobTok, `{"name":"OTHER"}`); rec.Code != 409 {
+	other := e.createEnv(ownerTok, org, `{"name":"OTHER","value":"d","kind":"secret"}`)
+	if rec := e.send("PATCH", e.envVarPath(org, other), ownerTok, `{"name":"API_KEY"}`); rec.Code != 409 {
 		t.Fatalf("rename onto existing: %d", rec.Code)
 	}
-	if rec := e.send("PATCH", envVarPath(org, mine), bobTok, `{"name":"bad name"}`); rec.Code != 400 {
+	if rec := e.send("PATCH", e.envVarPath(org, other), ownerTok, `{"name":"bad name"}`); rec.Code != 400 {
 		t.Fatalf("invalid rename: %d", rec.Code)
 	}
-	if rec := e.send("PATCH", envVarPath(org, id), ownerTok, `{"value":"`+strings.Repeat("x", 65537)+`"}`); rec.Code != 400 {
+	if rec := e.send("PATCH", e.envVarPath(org, id), ownerTok, `{"value":"`+strings.Repeat("x", 65537)+`"}`); rec.Code != 400 {
 		t.Fatalf("value too long: %d", rec.Code)
 	}
-	if rec := e.send("POST", envVarPath(org, mine)+"/move", bobTok, `{"scope":"org"}`); rec.Code != 403 {
-		t.Fatalf("member moves private to org: %d", rec.Code)
-	}
-	if es := e.audit(store.ActionEnvSet); es[0].Result != store.ResultDenied || es[0].Resource != authz.ObjEnv {
-		t.Fatalf("move denial audit: %+v", es[0])
-	}
-}
-
-func TestEnvWritableScopes(t *testing.T) {
-	e := newEnv(t)
-	_, ownerTok := e.user("alice")
-	bob, bobTok := e.user("bob")
-	org := e.createOrg(ownerTok, "Acme")
-	e.addMember(org, bob, store.RoleMember)
-	a, b := e.createTeam(ownerTok, org, "a"), e.createTeam(ownerTok, org, "b")
-
-	if got := e.listEnv(bobTok, org).WritableScopes; len(got) != 1 || got[0].Scope != "user" || got[0].TeamID != nil {
-		t.Fatalf("member: %+v", got)
-	}
-	got := e.listEnv(ownerTok, org).WritableScopes
-	if len(got) != 4 || got[0].Scope != "org" || *got[1].TeamID != a || got[1].TeamName != "a" || *got[2].TeamID != b || got[3].Scope != "user" {
-		t.Fatalf("owner: %+v", got)
+	ml := e.newAccount(org, "ml")
+	if rec := e.send("POST", accEnvPath(ml), ownerTok, `{"name":"API_KEY","value":"c","kind":"env"}`); rec.Code != 201 {
+		t.Fatalf("same name in another account: %d", rec.Code)
 	}
 }
 
 const boundValue = "0123456789abcdef"
 
 func secretBody(name string, hosts string) string {
-	return `{"name":"` + name + `","value":"` + boundValue + `","kind":"secret","scope":"org","hosts":` + hosts + `}`
+	return `{"name":"` + name + `","value":"` + boundValue + `","kind":"secret","hosts":` + hosts + `}`
 }
 
 func TestEnvHostsAPI(t *testing.T) {
@@ -354,11 +300,11 @@ func TestEnvHostsAPI(t *testing.T) {
 	owner, ownerTok := e.user("alice")
 	org := e.createOrg(ownerTok, "Acme")
 
-	rec := e.send("POST", envPath(org), ownerTok, secretBody("GH_TOKEN", `["API.GitHub.com","github.com"]`))
+	rec := e.send("POST", e.envPath(org), ownerTok, secretBody("GH_TOKEN", `["API.GitHub.com","github.com"]`))
 	if rec.Code != 201 {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
 	}
-	list := e.do("GET", envPath(org), ownerTok)
+	list := e.do("GET", e.envPath(org), ownerTok)
 	for _, b := range []string{rec.Body.String(), list.Body.String()} {
 		if strings.Contains(b, "obsph_") || strings.Contains(b, boundValue) {
 			t.Fatalf("placeholder or value in response: %s", b)
@@ -373,9 +319,9 @@ func TestEnvHostsAPI(t *testing.T) {
 	if len(es) != 1 || es[0].ActorID != owner.ID.String() || strings.Join(toStrings(es[0].Details["hosts"]), ",") != "api.github.com,github.com" {
 		t.Fatalf("audit: %+v", es)
 	}
-	e.createEnv(ownerTok, org, `{"name":"PLAIN","value":"x","kind":"env","scope":"org"}`)
+	e.createEnv(ownerTok, org, `{"name":"PLAIN","value":"x","kind":"env"}`)
 	var all envListJSON
-	decode(t, e.do("GET", envPath(org), ownerTok), &all)
+	decode(t, e.do("GET", e.envPath(org), ownerTok), &all)
 	for _, v := range all.Vars {
 		if v.Name == "PLAIN" && (v.Hosts == nil || len(v.Hosts) != 0) {
 			t.Fatalf("unbound hosts must be an empty array: %+v", v.Hosts)
@@ -404,19 +350,19 @@ func TestEnvHostsValidation(t *testing.T) {
 		"ip":       secretBody("A", `["1.2.3.4"]`),
 		"port":     secretBody("A", `["github.com:443"]`),
 		"eleven":   secretBody("A", "["+strings.Join(many, ",")+"]"),
-		"kind env": `{"name":"A","value":"` + boundValue + `","kind":"env","scope":"org","hosts":["github.com"]}`,
-		"short":    `{"name":"A","value":"01234567890","kind":"secret","scope":"org","hosts":["github.com"]}`,
+		"kind env": `{"name":"A","value":"` + boundValue + `","kind":"env","hosts":["github.com"]}`,
+		"short":    `{"name":"A","value":"01234567890","kind":"secret","hosts":["github.com"]}`,
 	} {
-		if rec := e.send("POST", envPath(org), ownerTok, body); rec.Code != 400 {
+		if rec := e.send("POST", e.envPath(org), ownerTok, body); rec.Code != 400 {
 			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body.String())
 		}
 	}
-	rec := e.send("POST", envPath(org), ownerTok, secretBody("A", `["github.com:443"]`))
+	rec := e.send("POST", e.envPath(org), ownerTok, secretBody("A", `["github.com:443"]`))
 	if !strings.Contains(rec.Body.String(), `invalid host: \"github.com:443\"`) {
 		t.Fatalf("message: %s", rec.Body.String())
 	}
-	id := e.createEnv(ownerTok, org, `{"name":"B","value":"`+boundValue+`","kind":"secret","scope":"org"}`)
-	if rec := e.send("PATCH", envVarPath(org, id), ownerTok, `{"hosts":["1.2.3.4"]}`); rec.Code != 400 {
+	id := e.createEnv(ownerTok, org, `{"name":"B","value":"`+boundValue+`","kind":"secret"}`)
+	if rec := e.send("PATCH", e.envVarPath(org, id), ownerTok, `{"hosts":["1.2.3.4"]}`); rec.Code != 400 {
 		t.Fatalf("patch: %d", rec.Code)
 	}
 }
@@ -427,13 +373,13 @@ func TestEnvUnbind(t *testing.T) {
 	org := e.createOrg(ownerTok, "Acme")
 	id := e.createEnv(ownerTok, org, secretBody("GH_TOKEN", `["github.com"]`))
 
-	if rec := e.send("PATCH", envVarPath(org, id), ownerTok, `{"name":"GH_TOKEN2"}`); rec.Code != 204 {
+	if rec := e.send("PATCH", e.envVarPath(org, id), ownerTok, `{"name":"GH_TOKEN2"}`); rec.Code != 204 {
 		t.Fatalf("rename: %d %s", rec.Code, rec.Body.String())
 	}
 	if got := e.listEnv(ownerTok, org); len(got.Vars[0].Hosts) != 1 {
 		t.Fatalf("omitted hosts changed: %+v", got.Vars[0].Hosts)
 	}
-	if rec := e.send("PATCH", envVarPath(org, id), ownerTok, `{"hosts":[]}`); rec.Code != 204 {
+	if rec := e.send("PATCH", e.envVarPath(org, id), ownerTok, `{"hosts":[]}`); rec.Code != 204 {
 		t.Fatalf("unbind: %d %s", rec.Code, rec.Body.String())
 	}
 	if got := e.listEnv(ownerTok, org); got.Vars[0].Hosts == nil || len(got.Vars[0].Hosts) != 0 {
@@ -449,15 +395,15 @@ func TestEnvStaleUpdateKeepsHosts(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	org := e.createOrg(ownerTok, "Acme")
-	id := e.createEnv(ownerTok, org, `{"name":"GH_TOKEN","value":"`+boundValue+`","kind":"secret","scope":"org"}`)
+	id := e.createEnv(ownerTok, org, `{"name":"GH_TOKEN","value":"`+boundValue+`","kind":"secret"}`)
 	ctx := context.Background()
-	vars, err := e.store.EnvVars(ctx, org)
+	vars, err := e.store.EnvVars(ctx, e.orgAccount(org))
 	if err != nil {
 		t.Fatal(err)
 	}
 	stale := vars[0]
 
-	if rec := e.send("PATCH", envVarPath(org, id), ownerTok, `{"hosts":["github.com"]}`); rec.Code != 204 {
+	if rec := e.send("PATCH", e.envVarPath(org, id), ownerTok, `{"hosts":["github.com"]}`); rec.Code != 204 {
 		t.Fatalf("bind: %d", rec.Code)
 	}
 	renamed := stale
@@ -474,25 +420,17 @@ func TestEnvHostsPermission(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
-	carol, carolTok := e.user("carol")
 	org := e.createOrg(ownerTok, "Acme")
+	acc := e.orgAccount(org)
 	e.addMember(org, bob, store.RoleMember)
-	e.addMember(org, carol, store.RoleMember)
-	team := e.createTeam(ownerTok, org, "core")
-	teamVar := e.createEnv(ownerTok, org, `{"name":"T","value":"`+boundValue+`","kind":"secret","scope":"team","teamId":"`+team.String()+`"}`)
-
-	mine := e.createEnv(bobTok, org, `{"name":"M","value":"`+boundValue+`","kind":"secret","scope":"user"}`)
-	if rec := e.send("PATCH", envVarPath(org, mine), bobTok, `{"hosts":["github.com"]}`); rec.Code != 204 {
-		t.Fatalf("bind own: %d %s", rec.Code, rec.Body.String())
+	e.bindAccount(acc, bob, "member")
+	mine := e.createEnv(bobTok, org, `{"name":"M","value":"`+boundValue+`","kind":"secret"}`)
+	if rec := e.send("PATCH", e.envVarPath(org, mine), bobTok, `{"hosts":["github.com"]}`); rec.Code != 204 {
+		t.Fatalf("bind: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := e.send("PATCH", envVarPath(org, teamVar), carolTok, `{"hosts":["github.com"]}`); rec.Code != 403 {
-		t.Fatalf("bind team var without env:set: %d", rec.Code)
-	}
-
-	role := e.createRole(ownerTok, org, `{"name":"nohosts","rules":[{"effect":"deny","object":"org/user-env/*","action":"env:set"}]}`)
-	e.bind(ownerTok, org, authz.UserSubject(bob.ID), role)
+	e.bindRule(org, acc, bob, "deny", "secrets:env:set")
 	for _, body := range []string{`{"hosts":["example.com"]}`, `{"hosts":[]}`} {
-		if rec := e.send("PATCH", envVarPath(org, mine), bobTok, body); rec.Code != 403 {
+		if rec := e.send("PATCH", e.envVarPath(org, mine), bobTok, body); rec.Code != 403 {
 			t.Fatalf("%s with deny: %d", body, rec.Code)
 		}
 	}
@@ -500,20 +438,19 @@ func TestEnvHostsPermission(t *testing.T) {
 
 func TestVMEgressInfo(t *testing.T) {
 	e := newEnv(t)
-	_, ownerTok := e.user("alice")
+	alice, ownerTok := e.user("alice")
 	bob, bobTok := e.user("bob")
 	org := e.createOrg(ownerTok, "Acme")
 	e.addMember(org, bob, store.RoleMember)
 	node := e.enrolledNode(ownerTok, org, "n1")
-	vm := e.createVM(ownerTok, org, vmBody("v", userOwner(), node))
-	id := e.createEnv(ownerTok, org, `{"name":"GH_TOKEN","value":"`+boundValue+`","kind":"secret","scope":"user","hosts":["api.github.com"]}`)
-	_ = id
+	vm := struct{ ID string }{e.vmBy(org, alice.ID, node, "v")}
+	id := e.createEnv(ownerTok, org, `{"name":"GH_TOKEN","value":"`+boundValue+`","kind":"secret","hosts":["api.github.com"]}`)
 	vmID := uuid.MustParse(vm.ID)
 	ctx := context.Background()
 	if _, err := e.store.EnsureEgressCAs(ctx, org, vmID, []string{"api.github.com"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	path := vmsPath(org) + "/" + vm.ID + "/egress"
+	path := vmsPath(e.orgAccount(org)) + "/" + vm.ID + "/egress"
 	type info struct {
 		Secrets      int
 		Hosts        []string
@@ -532,7 +469,7 @@ func TestVMEgressInfo(t *testing.T) {
 	if got := get(); got.Secrets != 1 || strings.Join(got.Hosts, ",") != "api.github.com" || got.CANotAfter == nil || got.TrustChanged {
 		t.Fatalf("initial: %+v", got)
 	}
-	if rec := e.send("PATCH", envVarPath(org, id), ownerTok, `{"hosts":["api.github.com","github.com"]}`); rec.Code != 204 {
+	if rec := e.send("PATCH", e.envVarPath(org, id), ownerTok, `{"hosts":["api.github.com","github.com"]}`); rec.Code != 204 {
 		t.Fatalf("bind second: %d", rec.Code)
 	}
 	if _, err := e.store.EnsureEgressCAs(ctx, org, vmID, []string{"api.github.com", "github.com"}, time.Now()); err != nil {
@@ -541,7 +478,15 @@ func TestVMEgressInfo(t *testing.T) {
 	if got := get(); !got.TrustChanged || len(got.Hosts) != 2 {
 		t.Fatalf("after bind: %+v", got)
 	}
-	if rec := e.do("GET", path, bobTok); rec.Code != 403 {
-		t.Fatalf("no vm:read: %d", rec.Code)
+	if rec := e.do("GET", path, bobTok); rec.Code != 404 {
+		t.Fatalf("not in the account: %d", rec.Code)
+	}
+	ml := e.newAccount(org, "ml")
+	e.moveNode(node, ml)
+	other := e.createVM(ownerTok, ml, vmBody("other", node))
+	var got struct{ Secrets int }
+	decode(t, e.do("GET", vmsPath(ml)+"/"+other.ID+"/egress", ownerTok), &got)
+	if got.Secrets != 0 {
+		t.Fatalf("VM of another account gets the env: %+v", got)
 	}
 }

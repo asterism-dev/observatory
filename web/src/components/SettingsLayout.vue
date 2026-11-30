@@ -10,7 +10,7 @@ const props = defineProps<{ icon: Component; title: string; subtitle: string; ta
 const route = useRoute()
 const router = useRouter()
 
-// Detail pages like /orgs/:id/teams/:teamId keep their parent tab active.
+// Detail pages like /orgs/:id/roles/:roleId keep their parent tab active.
 const active = computed({
   get: () => props.tabs.find((tab) => route.path === tab.path || route.path.startsWith(tab.path + '/'))?.path ?? '',
   set: (path) => router.push(path),

@@ -14,9 +14,9 @@ INSERT INTO accounts (name, platform) VALUES ('platform', true);
 
 -- +goose StatementBegin
 CREATE FUNCTION account_name(org uuid, wanted text, self uuid) RETURNS text LANGUAGE sql STABLE AS $$
-    -- A clash gets a suffix: old code must never fail on an account name.
+    -- A clash gets a suffix: old code must never fail on an account name. Image references read platform/ and observatory/ as the platform account.
     SELECT CASE
-        WHEN NOT EXISTS (SELECT 1 FROM accounts WHERE org_id = org AND name = wanted AND id IS DISTINCT FROM self) THEN wanted
+        WHEN wanted NOT IN ('platform', 'observatory') AND NOT EXISTS (SELECT 1 FROM accounts WHERE org_id = org AND name = wanted AND id IS DISTINCT FROM self) THEN wanted
         WHEN NOT EXISTS (SELECT 1 FROM accounts WHERE org_id = org AND name = wanted || '-team' AND id IS DISTINCT FROM self) THEN wanted || '-team'
         ELSE wanted || '-' || left(gen_random_uuid()::text, 8)
     END

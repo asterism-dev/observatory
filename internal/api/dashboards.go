@@ -13,7 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/store"
 )
 
@@ -37,22 +37,22 @@ type panel struct {
 }
 
 type dashboardJSON struct {
-	ID        uuid.UUID       `json:"id"`
-	Name      string          `json:"name"`
-	Scope     store.EnvScope  `json:"scope"`
-	OwnerID   *uuid.UUID      `json:"ownerId"`
-	Panels    json.RawMessage `json:"panels"`
-	CreatedBy uuid.UUID       `json:"createdBy"`
-	CreatedAt time.Time       `json:"createdAt"`
-	UpdatedAt time.Time       `json:"updatedAt"`
-	CanEdit   bool            `json:"canEdit"`
+	ID        uuid.UUID         `json:"id"`
+	Name      string            `json:"name"`
+	AccountID uuid.UUID         `json:"accountId"`
+	Tags      map[string]string `json:"tags"`
+	Panels    json.RawMessage   `json:"panels"`
+	CreatedBy uuid.UUID         `json:"createdBy"`
+	CreatedAt time.Time         `json:"createdAt"`
+	UpdatedAt time.Time         `json:"updatedAt"`
+	CanEdit   bool              `json:"canEdit"`
+	CanDelete bool              `json:"canDelete"`
 }
 
 type dashboardBody struct {
 	Name      string
-	Scope     store.EnvScope
-	TeamID    *uuid.UUID
 	Panels    []panel
+	Tags      map[string]string
 	UpdatedAt *time.Time
 }
 
@@ -100,129 +100,75 @@ func validDashboard(w http.ResponseWriter, b *dashboardBody) (json.RawMessage, b
 	return raw, true
 }
 
-func dashboardObject(scope store.EnvScope, owner *uuid.UUID) string {
-	switch scope {
-	case store.EnvScopeTeam:
-		return authz.TeamDashboardsObject(*owner)
-	case store.EnvScopeUser:
-		return authz.UserDashboardsObject(*owner)
-	}
-	return authz.ObjDashboards
+func dashboardID(d store.Dashboard) policy.ID {
+	return policy.NewID("telemetry", d.AccountID, "dashboard", d.ID.String())
 }
 
 func dashboardAudit(r *http.Request, action string, d store.Dashboard) store.AuditEntry {
-	e := auditEntry(r, &d.OrgID, action, dashboardObject(d.Scope, d.OwnerID), store.ResultAllowed)
-	e.Details = map[string]any{"dashboardId": d.ID, "name": d.Name, "scope": d.Scope, "ownerId": d.OwnerID}
+	e := auditEntry(r, &d.OrgID, action, dashboardID(d).String(), store.ResultAllowed)
+	e.Details = map[string]any{"dashboardId": d.ID, "name": d.Name}
 	return e
 }
 
-// dashboardAccess answers read and edit for one caller; teams are the caller's team IDs.
-type dashboardAccess struct {
-	e     *authz.Enforcer
-	sub   string
-	user  uuid.UUID
-	org   uuid.UUID
-	teams []uuid.UUID
-}
-
-func (h *api) dashboardAccess(r *http.Request, org uuid.UUID) (dashboardAccess, error) {
-	p, _ := auth.PrincipalFrom(r.Context())
-	teams, err := h.store.UserTeamIDs(r.Context(), org, p.User.ID)
-	return dashboardAccess{h.z.Enforcer(), authz.UserSubject(p.User.ID), p.User.ID, org, teams}, err
-}
-
-// hidden: another member's private dashboard is never shown, whatever rules a custom role grants.
-func (a dashboardAccess) hidden(d store.Dashboard) bool {
-	return d.Scope == store.EnvScopeUser && *d.OwnerID != a.user
-}
-
-func (a dashboardAccess) canRead(d store.Dashboard) bool {
-	return !a.hidden(d) && a.e.Allowed(a.sub, a.org, dashboardObject(d.Scope, d.OwnerID), "dashboard:read")
-}
-
-// canEdit adds the creator rule: a team dashboard's creator while in the team, an org dashboard's creator always.
-func (a dashboardAccess) canEdit(d store.Dashboard) bool {
-	if a.hidden(d) {
-		return false
-	}
-	if a.e.Allowed(a.sub, a.org, dashboardObject(d.Scope, d.OwnerID), "dashboard:edit") {
-		return true
-	}
-	return d.CreatedBy == a.user && a.canRead(d) && (d.Scope != store.EnvScopeTeam || slices.Contains(a.teams, *d.OwnerID))
-}
-
-func (a dashboardAccess) json(d store.Dashboard) dashboardJSON {
-	return dashboardJSON{d.ID, d.Name, d.Scope, d.OwnerID, d.Panels, d.CreatedBy, d.CreatedAt, d.UpdatedAt, a.canEdit(d)}
+func (h *api) dashboardJSON(r *http.Request, d store.Dashboard) dashboardJSON {
+	id, ctx := dashboardID(d), resourceContext(d.Tags, d.CreatedBy)
+	return dashboardJSON{d.ID, d.Name, d.AccountID, d.Tags, d.Panels, d.CreatedBy, d.CreatedAt, d.UpdatedAt,
+		h.can(r, d.AccountID, "telemetry:dashboard:edit", id, ctx), h.can(r, d.AccountID, "telemetry:dashboard:delete", id, ctx)}
 }
 
 func (h *api) listDashboards(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
-	ds, err := h.store.Dashboards(r.Context(), m.Org.ID)
+	ds, err := h.store.AccountDashboards(r.Context(), acc.ID)
 	if err != nil {
 		serverError(w, "dashboards", err)
 		return
 	}
-	a, err := h.dashboardAccess(r, m.Org.ID)
-	if err != nil {
-		serverError(w, "user teams", err)
-		return
-	}
 	out := []dashboardJSON{}
 	for _, d := range ds {
-		if a.canRead(d) {
-			out = append(out, a.json(d))
+		if h.can(r, acc.ID, "telemetry:dashboard:read", dashboardID(d), resourceContext(d.Tags, d.CreatedBy)) {
+			out = append(out, h.dashboardJSON(r, d))
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-// dashboardFromPath loads {id} and checks read access; another member's private dashboard is 404.
-func (h *api) dashboardFromPath(w http.ResponseWriter, r *http.Request) (store.Dashboard, dashboardAccess, bool) {
-	m, ok := h.orgFromPath(w, r)
+// loadDashboard loads {id} within {account}; a dashboard of another account is not found.
+func (h *api) loadDashboard(w http.ResponseWriter, r *http.Request) (store.Dashboard, bool) {
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
-		return store.Dashboard{}, dashboardAccess{}, false
+		return store.Dashboard{}, false
 	}
 	id, ok := pathID(w, r, "id")
 	if !ok {
-		return store.Dashboard{}, dashboardAccess{}, false
+		return store.Dashboard{}, false
 	}
-	a, err := h.dashboardAccess(r, m.Org.ID)
-	if err != nil {
-		serverError(w, "user teams", err)
-		return store.Dashboard{}, dashboardAccess{}, false
-	}
-	d, err := h.store.Dashboard(r.Context(), m.Org.ID, id)
-	if errors.Is(err, store.ErrNotFound) || (err == nil && a.hidden(d)) {
+	d, err := h.store.AccountDashboard(r.Context(), acc.ID, id)
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "not found")
-		return store.Dashboard{}, dashboardAccess{}, false
+		return store.Dashboard{}, false
 	} else if err != nil {
 		serverError(w, "dashboard", err)
-		return store.Dashboard{}, dashboardAccess{}, false
+		return store.Dashboard{}, false
 	}
-	return d, a, h.authorize(w, r, m.Org.ID, dashboardObject(d.Scope, d.OwnerID), "dashboard:read")
+	return d, true
 }
 
-func (h *api) dashboardEditable(w http.ResponseWriter, r *http.Request, a dashboardAccess, d store.Dashboard) bool {
-	if a.canEdit(d) {
-		return true
-	}
-	h.auditDenied(r, d.OrgID, dashboardObject(d.Scope, d.OwnerID), "dashboard:edit")
-	writeError(w, http.StatusForbidden, "forbidden")
-	return false
+func (h *api) dashboardFromPath(w http.ResponseWriter, r *http.Request, action string) (store.Dashboard, bool) {
+	d, ok := h.loadDashboard(w, r)
+	return d, ok && h.authorize(w, r, d.AccountID, action, dashboardID(d), resourceContext(d.Tags, d.CreatedBy))
 }
 
 func (h *api) getDashboard(w http.ResponseWriter, r *http.Request) {
-	d, a, ok := h.dashboardFromPath(w, r)
-	if ok {
-		writeJSON(w, http.StatusOK, a.json(d))
+	if d, ok := h.dashboardFromPath(w, r, "telemetry:dashboard:read"); ok {
+		writeJSON(w, http.StatusOK, h.dashboardJSON(r, d))
 	}
 }
 
 func (h *api) createDashboard(w http.ResponseWriter, r *http.Request) {
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return
 	}
@@ -234,31 +180,34 @@ func (h *api) createDashboard(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	owner, ok := h.envTarget(w, r, m.Org.ID, body.Scope, body.TeamID)
-	if !ok || !h.authorize(w, r, m.Org.ID, dashboardObject(body.Scope, owner), "dashboard:create") {
+	if err := validateTags(body.Tags); err != nil {
+		writeFieldError(w, "tags", err.Error())
 		return
 	}
-	a, err := h.dashboardAccess(r, m.Org.ID)
-	if err != nil {
-		serverError(w, "user teams", err)
+	if !h.authorize(w, r, acc.ID, "telemetry:dashboard:create", policy.NewID("telemetry", acc.ID, "dashboard", "-"), requestTagContext(nil, body.Tags)) {
 		return
 	}
-	d := store.Dashboard{OrgID: m.Org.ID, Scope: body.Scope, OwnerID: owner, Name: body.Name, Panels: panels, CreatedBy: a.user}
+	p, _ := auth.PrincipalFrom(r.Context())
+	d := store.Dashboard{OrgID: acc.OrgID, AccountID: acc.ID, Tags: body.Tags, Name: body.Name, Panels: panels, CreatedBy: p.User.ID}
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
 		if d, err = tx.CreateDashboard(r.Context(), d); err != nil {
 			return err
 		}
-		return tx.Audit(r.Context(), dashboardAudit(r, store.ActionDashboardCreate, d))
+		e := dashboardAudit(r, store.ActionDashboardCreate, d)
+		if len(d.Tags) > 0 {
+			e.Details["tags"] = d.Tags
+		}
+		return tx.Audit(r.Context(), e)
 	}) {
 		return
 	}
-	writeJSON(w, http.StatusCreated, a.json(d))
+	writeJSON(w, http.StatusCreated, h.dashboardJSON(r, d))
 }
 
 func (h *api) updateDashboard(w http.ResponseWriter, r *http.Request) {
-	old, a, ok := h.dashboardFromPath(w, r)
-	if !ok || !h.dashboardEditable(w, r, a, old) {
+	old, ok := h.dashboardFromPath(w, r, "telemetry:dashboard:edit")
+	if !ok {
 		return
 	}
 	var body dashboardBody
@@ -278,45 +227,60 @@ func (h *api) updateDashboard(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	owner, ok := h.envTarget(w, r, old.OrgID, body.Scope, body.TeamID)
-	if !ok {
-		return
-	}
-	moved := body.Scope != old.Scope || (owner != nil && *owner != *old.OwnerID)
-	// Making a dashboard private would take it from everyone else, so only its creator may.
-	if moved && body.Scope == store.EnvScopeUser && old.CreatedBy != a.user {
-		h.auditDenied(r, old.OrgID, dashboardObject(old.Scope, old.OwnerID), "dashboard:edit")
-		writeError(w, http.StatusForbidden, "forbidden")
-		return
-	}
-	if moved && !h.authorize(w, r, old.OrgID, dashboardObject(body.Scope, owner), "dashboard:create") {
-		return
-	}
 	d := old
-	d.Scope, d.OwnerID, d.Name, d.Panels = body.Scope, owner, body.Name, panels
+	d.Name, d.Panels = body.Name, panels
 	if !h.commit(w, r, func(tx *store.Store) error {
 		var err error
 		if d, err = tx.UpdateDashboard(r.Context(), d, *body.UpdatedAt); err != nil {
 			return err
 		}
-		entry := dashboardAudit(r, store.ActionDashboardUpdate, d)
-		if moved {
-			entry.Details["fromScope"], entry.Details["fromOwnerId"] = old.Scope, old.OwnerID
-		}
-		return tx.Audit(r.Context(), entry)
+		return tx.Audit(r.Context(), dashboardAudit(r, store.ActionDashboardUpdate, d))
 	}) {
 		return
 	}
-	writeJSON(w, http.StatusOK, a.json(d))
+	writeJSON(w, http.StatusOK, h.dashboardJSON(r, d))
+}
+
+func (h *api) setDashboardTags(w http.ResponseWriter, r *http.Request) {
+	d, ok := h.loadDashboard(w, r)
+	if !ok {
+		return
+	}
+	var body struct{ Tags map[string]string }
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if err := validateTags(body.Tags); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !h.authorize(w, r, d.AccountID, "telemetry:dashboard:tag", dashboardID(d), requestTagContext(resourceContext(d.Tags, d.CreatedBy), body.Tags)) {
+		return
+	}
+	if body.Tags == nil {
+		body.Tags = map[string]string{}
+	}
+	if !h.commit(w, r, func(tx *store.Store) error {
+		var err error
+		if d, err = tx.SetDashboardTags(r.Context(), d.AccountID, d.ID, body.Tags); err != nil {
+			return err
+		}
+		e := dashboardAudit(r, "dashboard:tag", d)
+		e.Details["tags"] = body.Tags
+		return tx.Audit(r.Context(), e)
+	}) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": d.ID, "tags": d.Tags})
 }
 
 func (h *api) deleteDashboard(w http.ResponseWriter, r *http.Request) {
-	d, a, ok := h.dashboardFromPath(w, r)
-	if !ok || !h.dashboardEditable(w, r, a, d) {
+	d, ok := h.dashboardFromPath(w, r, "telemetry:dashboard:delete")
+	if !ok {
 		return
 	}
 	if !h.commit(w, r, func(tx *store.Store) error {
-		if err := tx.DeleteDashboard(r.Context(), d.OrgID, d.ID); err != nil {
+		if err := tx.DeleteDashboard(r.Context(), d.AccountID, d.ID); err != nil {
 			return err
 		}
 		return tx.Audit(r.Context(), dashboardAudit(r, store.ActionDashboardDelete, d))

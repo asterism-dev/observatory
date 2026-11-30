@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Button, Dialog, SegmentedControl, Select, TextInput } from '@asterism-dev/lumen'
+import { Button, Dialog, SegmentedControl, TextInput } from '@asterism-dev/lumen'
 import { ArrowDown, ArrowUp, ChartLine, Pencil, Plus, Trash2 } from '@lucide/vue'
 import { computed, onBeforeUnmount, ref, toRaw, watch, watchEffect } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -8,30 +8,30 @@ import { useRoute, useRouter } from 'vue-router'
 import { api, ApiError } from '@/api'
 import DashboardPanel from '@/components/DashboardPanel.vue'
 import PanelEditor from '@/components/PanelEditor.vue'
-import { copyPanel, creatableTeams, dashboardScope, dashboardScopes, exampleQuery, nameValid, newPanel, panelKey, type Dashboard, type Panel, type Team } from '@/composables/dashboards'
-import { scopeKey, scopeLabel, scopeRef } from '@/composables/envScopes'
+import TagList from '@/components/TagList.vue'
+import TagsEditor from '@/components/TagsEditor.vue'
+import { copyPanel, exampleQuery, nameValid, newPanel, panelKey, type Dashboard, type Panel } from '@/composables/dashboards'
+import { userTags, type Tags } from '@/composables/tags'
 import { presets, rangeFor, type Preset } from '@/composables/telemetry'
+import { memberNames, useAccount } from '@/composables/useAccount'
 import { useCrumbs } from '@/composables/useCrumbs'
-import { useMe } from '@/composables/useMe'
-import { useOrg } from '@/composables/useOrg'
-import { EmptyState, PageHeader, Tag } from '@/ui'
+import { EmptyState, PageHeader } from '@/ui'
 
 const { t } = useI18n()
-const { org, can } = useOrg()
-const { me } = useMe()
+const { account, can } = useAccount()
 const route = useRoute()
 const router = useRouter()
 const { setCrumbs } = useCrumbs()
 
 const dash = ref<Dashboard | null>(null)
-const teams = ref<Team[]>([])
-const ownTeams = ref<Team[]>([])
+const names = ref<Record<string, string>>({})
 const error = ref('')
 const preset = ref<Preset>('6h')
 const zoomed = ref<{ from: Date; to: Date } | null>(null)
 const range = ref(rangeFor('6h', new Date()))
 const editing = ref(false)
-const draft = ref<{ name: string; scope: string; panels: Panel[] }>({ name: '', scope: '', panels: [] })
+const draft = ref<{ name: string; tags: Tags; panels: Panel[] }>({ name: '', tags: {}, panels: [] })
+const tagsValid = ref(true)
 const editorOpen = ref(false)
 const editIndex = ref<number | null>(null)
 const editorPanel = ref<Panel | null>(null)
@@ -43,13 +43,6 @@ const deleteOpen = ref(false)
 const id = computed(() => String(route.params.dashboardId))
 const presetOptions = presets.map((p) => ({ value: p, label: p.replace(/(\d+)/, '$1 ') }))
 const panels = computed(() => (editing.value ? draft.value.panels : (dash.value?.panels ?? [])))
-const scopes = computed(() => {
-  if (!dash.value) return []
-  const list = dashboardScopes(ownTeams.value, can('dashboard:create'), dash.value.createdBy === me.value?.user.id)
-  const current = dashboardScope(dash.value, teams.value)
-  return list.some((s) => scopeKey(s) === scopeKey(current)) ? list : [current, ...list]
-})
-const scopeOptions = computed(() => scopes.value.map((s) => ({ value: scopeKey(s), label: scopeLabel(s, t) })))
 
 function setRange() {
   range.value = zoomed.value ?? rangeFor(preset.value, new Date())
@@ -62,14 +55,14 @@ function pick(p: Preset | '') {
 }
 
 async function load() {
-  if (!org.value) return false
-  const orgId = org.value.id
+  if (!account.value) return false
+  const { id: accountId, orgId } = account.value
   const want = id.value
   try {
-    const [d, ts] = await Promise.all([api<Dashboard>(`/api/orgs/${orgId}/dashboards/${want}`), api<Team[]>(`/api/orgs/${orgId}/teams`).catch(() => [])])
+    const [d, ns] = await Promise.all([api<Dashboard>(`/api/accounts/${accountId}/dashboards/${want}`), memberNames(orgId)])
     if (want !== id.value) return false
     dash.value = d
-    teams.value = ts
+    names.value = ns
     error.value = ''
     if (route.query.edit && d.canEdit && !editing.value) startEdit()
     return true
@@ -79,14 +72,13 @@ async function load() {
   }
 }
 
-async function startEdit() {
+function startEdit() {
   const d = dash.value
-  if (!d || !org.value || !me.value) return
-  draft.value = { name: d.name, scope: scopeKey(dashboardScope(d, teams.value)), panels: d.panels.map((p) => copyPanel(toRaw(p))) }
+  if (!d) return
+  draft.value = { name: d.name, tags: userTags(d.tags), panels: d.panels.map((p) => copyPanel(toRaw(p))) }
   saveError.value = ''
   conflict.value = false
   editing.value = true
-  ownTeams.value = await creatableTeams(api, org.value.id, me.value.user.id, can('dashboard:create'), teams.value)
 }
 
 function stopEdit() {
@@ -111,22 +103,25 @@ function move(i: number, by: number) {
   if (p) ps.splice(i + by, 0, p)
 }
 
-async function addExample() {
-  await startEdit()
+function addExample() {
+  startEdit()
   openEditor(null, { ...newPanel(exampleQuery), title: t('dashboards.exampleTitle') })
 }
 
 async function save() {
   const d = dash.value
-  const target = scopes.value.find((s) => scopeKey(s) === draft.value.scope)
-  if (!d || !target || !org.value) return
+  if (!d || !account.value) return
+  const url = `/api/accounts/${account.value.id}/dashboards/${d.id}`
   busy.value = true
   saveError.value = ''
   try {
-    dash.value = await api<Dashboard>(`/api/orgs/${org.value.id}/dashboards/${d.id}`, {
+    const saved = await api<Dashboard>(url, {
       method: 'PUT',
-      body: JSON.stringify({ name: draft.value.name.trim(), panels: draft.value.panels, updatedAt: d.updatedAt, ...scopeRef(target) }),
+      body: JSON.stringify({ name: draft.value.name.trim(), panels: draft.value.panels, updatedAt: d.updatedAt }),
     })
+    if (can('telemetry:dashboard:tag') && JSON.stringify(draft.value.tags) !== JSON.stringify(userTags(d.tags)))
+      saved.tags = (await api<{ tags: Tags }>(`${url}/tags`, { method: 'PUT', body: JSON.stringify({ tags: draft.value.tags }) })).tags
+    dash.value = saved
     stopEdit()
   } catch (e) {
     if (e instanceof ApiError && e.status === 409) conflict.value = true
@@ -155,11 +150,11 @@ function zoomTo(a: number, b: number) {
 }
 
 async function remove() {
-  if (!dash.value || !org.value) return
+  if (!dash.value || !account.value) return
   busy.value = true
   try {
-    await api(`/api/orgs/${org.value.id}/dashboards/${dash.value.id}`, { method: 'DELETE' })
-    router.push(`/orgs/${org.value.id}/dashboards`)
+    await api(`/api/accounts/${account.value.id}/dashboards/${dash.value.id}`, { method: 'DELETE' })
+    router.push(`/accounts/${account.value.id}/dashboards`)
   } catch (e) {
     saveError.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -173,7 +168,7 @@ watchEffect(() => {
 })
 
 watch(
-  () => [org.value?.id, id.value],
+  () => [account.value?.id, id.value],
   () => {
     dash.value = null
     editing.value = false
@@ -196,12 +191,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <template v-if="org">
+  <template v-if="account">
     <p v-if="error && !dash" role="alert" class="load-error">{{ error }}</p>
     <template v-if="dash">
-      <PageHeader :icon="ChartLine" :title="dash.name">
+      <PageHeader :icon="ChartLine" :title="dash.name" :subtitle="t('resource.createdBy', { name: names[dash.createdBy] ?? dash.createdBy.slice(0, 8) })">
         <template #tags>
-          <Tag>{{ scopeLabel(dashboardScope(dash, teams), t) }}</Tag>
+          <TagList :tags="dash.tags" />
         </template>
         <Button v-if="dash.canEdit && !editing" :icon="Pencil" @click="startEdit">{{ t('dashboards.edit') }}</Button>
       </PageHeader>
@@ -211,15 +206,15 @@ onBeforeUnmount(() => {
             {{ t('dashboards.name') }}
             <TextInput v-model="draft.name" :aria-label="t('dashboards.name')" :invalid="!nameValid(draft.name)" />
           </label>
-          <label>
-            {{ t('dashboards.visibility') }}
-            <Select v-model="draft.scope" :options="scopeOptions" :aria-label="t('dashboards.visibility')" />
-          </label>
+          <div class="editbar__tags">
+            {{ t('tags.title') }}
+            <TagsEditor v-model="draft.tags" v-model:valid="tagsValid" :disabled="!can('telemetry:dashboard:tag')" />
+          </div>
           <div class="actions">
             <Button :icon="Plus" :disabled="draft.panels.length >= 20" @click="openEditor(null)">{{ t('dashboards.addPanel') }}</Button>
-            <Button variant="danger" :icon="Trash2" :disabled="busy" @click="deleteOpen = true">{{ t('dashboards.delete') }}</Button>
+            <Button v-if="dash.canDelete" variant="danger" :icon="Trash2" :disabled="busy" @click="deleteOpen = true">{{ t('dashboards.delete') }}</Button>
             <Button :disabled="busy" @click="stopEdit">{{ t('profile.cancel') }}</Button>
-            <Button variant="accent" :disabled="busy || !nameValid(draft.name)" @click="save">{{ t('dashboards.save') }}</Button>
+            <Button variant="accent" :disabled="busy || !nameValid(draft.name) || !tagsValid" @click="save">{{ t('dashboards.save') }}</Button>
           </div>
         </div>
         <div v-if="conflict" role="alert" class="conflict">
@@ -256,7 +251,7 @@ onBeforeUnmount(() => {
               <Button size="sm" variant="ghost" :icon="Trash2" :aria-label="t('dashboards.removePanel')" :title="t('dashboards.removePanel')" @click="draft.panels.splice(i, 1)" />
             </div>
             <DashboardPanel
-              :org-id="org.id"
+              :account-id="account.id"
               :panel="p"
               :from="range.from"
               :to="range.to"
@@ -267,7 +262,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-      <PanelEditor v-model:open="editorOpen" :org-id="org.id" :panel="editorPanel" :adding="editIndex === null" :from="range.from" :to="range.to" @save="applyPanel" />
+      <PanelEditor v-model:open="editorOpen" :account-id="account.id" :panel="editorPanel" :adding="editIndex === null" :from="range.from" :to="range.to" @save="applyPanel" />
       <Dialog :open="deleteOpen" :title="t('dashboards.deleteTitle')" @update:open="(o) => !busy && (deleteOpen = o)">
         <p>{{ t('dashboards.deleteText', { name: dash.name }) }}</p>
         <template #actions>
@@ -286,7 +281,8 @@ onBeforeUnmount(() => {
   align-items: end;
   gap: 8px;
 }
-.editbar label {
+.editbar label,
+.editbar__tags {
   display: grid;
   gap: 4px;
   min-width: 0;

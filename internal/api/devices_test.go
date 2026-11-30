@@ -113,7 +113,7 @@ func TestDeviceCreateConfigOnce(t *testing.T) {
 	}
 }
 
-func TestDeviceVisibility(t *testing.T) {
+func TestDevicesOwnOrAdmin(t *testing.T) {
 	e := newEnv(t)
 	_, ownerTok := e.user("alice")
 	admin, adminTok := e.user("bob")
@@ -152,6 +152,16 @@ func TestDeviceVisibility(t *testing.T) {
 	if n := len(e.audit(store.ActionDeviceDelete)); n != 2 {
 		t.Fatalf("audit rows: %d", n)
 	}
+	if all := e.listDevices(ownerTok, org); len(all) != 1 || all[0].Owner.Name != "dave" || !all[0].CanDelete {
+		t.Fatalf("owner list: %+v", all)
+	}
+	dd := e.listDevices(daveTok, org)
+	if len(dd) != 1 {
+		t.Fatalf("dave list: %+v", dd)
+	}
+	if rec := e.do("DELETE", devicesPath(org)+"/"+dd[0].ID, daveTok); rec.Code != 204 {
+		t.Fatalf("dave deletes own: %d", rec.Code)
+	}
 }
 
 func TestRemoveMemberDeletesDevicesAPI(t *testing.T) {
@@ -183,7 +193,7 @@ func (loginAuth) VerifyCLIToken(context.Context, string, string) (store.Identity
 
 func TestFreshLoginCanCreateDevice(t *testing.T) {
 	e := newEnv(t)
-	a := &auth.Handler{Store: e.store, Auth: loginAuth{}, Reload: e.z.Reload}
+	a := &auth.Handler{Store: e.store, Auth: loginAuth{}, Reload: e.api.iam.Reload}
 	mux := http.NewServeMux()
 	a.Routes(mux)
 	req := httptest.NewRequest("POST", "/api/auth/cli-token", strings.NewReader(`{"idToken":"x","accessToken":"y"}`))
@@ -204,7 +214,7 @@ func TestLoginReloadIgnoresRequestCancel(t *testing.T) {
 		if ctx.Done() != nil {
 			t.Error("reload runs on a cancellable request context")
 		}
-		return e.z.Reload(ctx)
+		return e.api.iam.Reload(ctx)
 	}
 	a := &auth.Handler{Store: e.store, Auth: loginAuth{}, Reload: reload}
 	mux := http.NewServeMux()

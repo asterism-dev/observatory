@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -13,9 +12,9 @@ import (
 
 var grafanaLogsPath = regexp.MustCompile(`^/grafana/logs/select/logsql/(query|tail|hits|field_names|field_values|stream_field_names|stream_field_values|streams|stream_ids|stats_query|stats_query_range|facets)$`)
 
-// logsProxy forwards an allowlisted LogsQL read to VictoriaLogs, confined to the token's org.
+// logsProxy forwards an allowlisted LogsQL read to VictoriaLogs, confined to the token's scope.
 func (h *api) logsProxy(w http.ResponseWriter, r *http.Request) {
-	tok, done, ok := h.grafanaRequest(w, r)
+	tok, scope, done, ok := h.grafanaRequest(w, r)
 	if !ok {
 		return
 	}
@@ -42,7 +41,7 @@ func (h *api) logsProxy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "query uses a LogsQL construct the hub does not allow")
 		return
 	}
-	params.Set("extra_filters", fmt.Sprintf("observatory.org:=%q", tok.OrgID.String()))
+	params.Set("extra_filters", telemetry.GroupsFilter(tok.OrgID, scopeGroups(scope)))
 
 	timeout := grafanaUpstreamTimeout
 	if m[1] == "tail" {
@@ -97,4 +96,15 @@ func (f flushWriter) Write(p []byte) (int, error) {
 		err = http.NewResponseController(f.ResponseWriter).Flush()
 	}
 	return n, err
+}
+
+func scopeGroups(s telemetry.Scope) []telemetry.GroupRef {
+	out := make([]telemetry.GroupRef, 0, len(s.VMs)+len(s.Nodes))
+	for _, id := range s.VMs {
+		out = append(out, telemetry.GroupRef{Kind: telemetry.KindVM, ID: id})
+	}
+	for _, id := range s.Nodes {
+		out = append(out, telemetry.GroupRef{Kind: telemetry.KindNode, ID: id})
+	}
+	return out
 }

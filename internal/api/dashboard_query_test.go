@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,16 +18,15 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/telemetry"
 )
 
-// dashQueryEnv: alice owns the org, bob owns vmA, carol owns vmB, dave is a member without VMs.
+// dashQueryEnv: alice owns the org; bob is a member of accA (vmA, nodeA), carol of accB (vmB, nodeB), dave of the empty default account.
 type dashQueryEnv struct {
 	*env
-	org                                 uuid.UUID
-	vmA, vmB                            string
+	org, accA, accB                     uuid.UUID
+	vmA, vmB, nodeA, nodeB              string
 	bob                                 store.User
 	aliceTok, bobTok, carolTok, daveTok string
 
@@ -71,15 +71,22 @@ func newDashQueryEnv(t *testing.T) *dashQueryEnv {
 	for _, u := range []store.User{bob, carol, dave} {
 		d.addMember(d.org, u, store.RoleMember)
 	}
-	node := d.enrolledNode(d.aliceTok, d.org, "n1")
-	d.vmA = d.createVM(bobTok, d.org, vmBody("a", userOwner(), node)).ID
-	d.vmB = d.createVM(carolTok, d.org, vmBody("b", userOwner(), node)).ID
+	// Nothing is private inside an account, so bob's and carol's VMs live in separate accounts.
+	d.accA, d.accB = d.newAccount(d.org, "a"), d.newAccount(d.org, "b")
+	d.bindAccount(d.accA, bob, "member")
+	d.bindAccount(d.accB, carol, "member")
+	d.bindAccount(d.orgAccount(d.org), dave, "member")
+	d.nodeA, d.nodeB = d.enrolledNode(d.aliceTok, d.org, "n1"), d.enrolledNode(d.aliceTok, d.org, "n2")
+	d.moveNode(d.nodeA, d.accA)
+	d.moveNode(d.nodeB, d.accB)
+	d.vmA = d.createVM(bobTok, d.accA, vmBody("a", d.nodeA)).ID
+	d.vmB = d.createVM(carolTok, d.accB, vmBody("b", d.nodeB)).ID
 	d.paths, d.forms = nil, nil
 	return d
 }
 
 func (d *dashQueryEnv) query(tok, body string) *httptest.ResponseRecorder {
-	return d.send("POST", dashboardsPath(d.org)+"/query", tok, body)
+	return d.send("POST", accDashboardsPath(d.accA)+"/query", tok, body)
 }
 
 func (d *dashQueryEnv) rangeBody(q string) string {
@@ -94,8 +101,17 @@ func (d *dashQueryEnv) upstream() ([]string, []url.Values) {
 }
 
 func (d *dashQueryEnv) grantNodeMetrics() {
-	role := d.createRole(d.aliceTok, d.org, `{"name":"nodes","rules":[{"effect":"allow","object":"org/nodes/*","action":"node:metrics"}]}`)
-	d.bind(d.aliceTok, d.org, authz.UserSubject(d.bob.ID), role)
+	var role uuid.UUID
+	if err := d.pool.QueryRow(context.Background(), `INSERT INTO roles (org_id, name) VALUES ($1, 'nodes') RETURNING id`, d.org).Scan(&role); err != nil {
+		d.t.Fatal(err)
+	}
+	d.exec(`INSERT INTO policy_rules (role_id, position, effect, actions, resources) VALUES ($1, 0, 'allow', '{compute:node:metrics}', $2)`, role, []string{"obs:compute:${account}:node/*"})
+	d.exec(`INSERT INTO account_bindings (account_id, user_id, role_id) VALUES ($1, $2, $3)`, d.accA, d.bob.ID, role)
+	d.reloadIAM()
+}
+
+func (d *dashQueryEnv) ownerScope() []string {
+	return []string{`{observatory_vm=~"` + d.vmA + `"}`, `{observatory_vm="",observatory_node=~"` + d.nodeA + `"}`}
 }
 
 func checkScope(t *testing.T, form url.Values, org uuid.UUID, filters ...string) {
@@ -119,7 +135,7 @@ type rangeResultTest struct {
 	}
 }
 
-func TestDashboardQueryAdminOrgOnly(t *testing.T) {
+func TestDashboardQueryOwner(t *testing.T) {
 	d := newDashQueryEnv(t)
 	rec := d.query(d.aliceTok, d.rangeBody("sum(up)"))
 	if rec.Code != 200 {
@@ -129,10 +145,10 @@ func TestDashboardQueryAdminOrgOnly(t *testing.T) {
 	if len(paths) != 1 || paths[0] != "/api/v1/query_range" || forms[0].Get("query") != "sum(up)" {
 		t.Fatalf("upstream %v %v", paths, forms)
 	}
-	checkScope(t, forms[0], d.org)
+	checkScope(t, forms[0], d.org, d.ownerScope()...)
 	var res rangeResultTest
 	decode(t, rec, &res)
-	if !slices.Equal(res.T, []int64{1000, 1015}) || len(res.Series) != 3 {
+	if !slices.Equal(res.T, []int64{1000, 1015}) || len(res.Series) != 2 || strings.Contains(rec.Body.String(), d.vmB) {
 		t.Fatalf("result %s", rec.Body.String())
 	}
 	if a := res.Series[0]; a.Labels["observatory_vm"] != d.vmA || *a.Values[0] != 1 || a.Values[1] != nil {
@@ -147,7 +163,7 @@ func TestDashboardQueryAdminOrgOnly(t *testing.T) {
 	if paths[1] != "/api/v1/query" || forms[1].Get("time") != strconv.FormatInt(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), 10) {
 		t.Fatalf("instant upstream %v %v", paths, forms[1])
 	}
-	checkScope(t, forms[1], d.org)
+	checkScope(t, forms[1], d.org, d.ownerScope()...)
 	var inst struct {
 		Series []struct {
 			Labels map[string]string
@@ -155,7 +171,7 @@ func TestDashboardQueryAdminOrgOnly(t *testing.T) {
 		}
 	}
 	decode(t, rec, &inst)
-	if len(inst.Series) != 2 || *inst.Series[0].Value != 1.5 {
+	if len(inst.Series) != 1 || *inst.Series[0].Value != 1.5 {
 		t.Fatalf("instant result %s", rec.Body.String())
 	}
 }
@@ -190,20 +206,21 @@ func TestDashboardQueryMemberFilters(t *testing.T) {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	_, forms = d.upstream()
-	checkScope(t, forms[2], d.org, vmFilter, `{observatory_vm=""}`)
+	checkScope(t, forms[2], d.org, d.ownerScope()...)
 }
 
 func TestDashboardQueryEmptyScope(t *testing.T) {
 	d := newDashQueryEnv(t)
-	rec := d.query(d.daveTok, d.rangeBody(`{__name__=~".+"}`))
+	dave := accDashboardsPath(d.orgAccount(d.org)) + "/query"
+	rec := d.send("POST", dave, d.daveTok, d.rangeBody(`{__name__=~".+"}`))
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"t":[],"series":[]}` {
 		t.Fatalf("range: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = d.query(d.daveTok, `{"query":"up"}`)
+	rec = d.send("POST", dave, d.daveTok, `{"query":"up"}`)
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"series":[]}` {
 		t.Fatalf("instant: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = d.do("GET", dashboardsPath(d.org)+"/metric-names", d.daveTok)
+	rec = d.do("GET", accDashboardsPath(d.orgAccount(d.org))+"/metric-names", d.daveTok)
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"names":[]}` {
 		t.Fatalf("names: %d %s", rec.Code, rec.Body.String())
 	}
@@ -261,10 +278,10 @@ func TestDashboardQueryRateLimit(t *testing.T) {
 	if rec := d.query(d.bobTok, `{"query":"up"}`); rec.Code != 429 {
 		t.Fatalf("over burst: %d", rec.Code)
 	}
-	if rec := d.do("GET", dashboardsPath(d.org)+"/metric-names", d.bobTok); rec.Code != 429 {
+	if rec := d.do("GET", accDashboardsPath(d.accA)+"/metric-names", d.bobTok); rec.Code != 429 {
 		t.Fatalf("names over burst: %d", rec.Code)
 	}
-	if rec := d.query(d.carolTok, `{"query":"up"}`); rec.Code != 200 {
+	if rec := d.send("POST", accDashboardsPath(d.accB)+"/query", d.carolTok, `{"query":"up"}`); rec.Code != 200 {
 		t.Fatalf("other user limited: %d", rec.Code)
 	}
 	now = now.Add(time.Second)
@@ -320,7 +337,7 @@ func TestDashboardQueryErrors(t *testing.T) {
 		t.Fatalf("redirect: %d %s", rec.Code, rec.Body.String())
 	}
 	d.api.telemetry = nil
-	for _, rec := range []*httptest.ResponseRecorder{d.query(d.aliceTok, `{"query":"up"}`), d.do("GET", dashboardsPath(d.org)+"/metric-names", d.aliceTok)} {
+	for _, rec := range []*httptest.ResponseRecorder{d.query(d.aliceTok, `{"query":"up"}`), d.do("GET", accDashboardsPath(d.accA)+"/metric-names", d.aliceTok)} {
 		decode(t, rec, &e)
 		if rec.Code != 404 || e.Error != "telemetry is off" {
 			t.Fatalf("telemetry off: %d %s", rec.Code, rec.Body.String())
@@ -330,7 +347,7 @@ func TestDashboardQueryErrors(t *testing.T) {
 
 func TestMetricNamesScoped(t *testing.T) {
 	d := newDashQueryEnv(t)
-	rec := d.do("GET", dashboardsPath(d.org)+"/metric-names?match="+url.QueryEscape(`{job="shop"}`), d.bobTok)
+	rec := d.do("GET", accDashboardsPath(d.accA)+"/metric-names?match="+url.QueryEscape(`{job="shop"}`), d.bobTok)
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"names":["orders_total","up"]}` {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
@@ -343,16 +360,16 @@ func TestMetricNamesScoped(t *testing.T) {
 		t.Fatalf("timeout: %v", forms[0])
 	}
 
-	if rec := d.do("GET", dashboardsPath(d.org)+"/metric-names", d.aliceTok); rec.Code != 200 {
+	if rec := d.do("GET", accDashboardsPath(d.accA)+"/metric-names", d.aliceTok); rec.Code != 200 {
 		t.Fatalf("admin: %d", rec.Code)
 	}
 	_, forms = d.upstream()
-	checkScope(t, forms[1], d.org)
+	checkScope(t, forms[1], d.org, d.ownerScope()...)
 	if _, ok := forms[1]["match[]"]; ok {
 		t.Fatalf("empty match forwarded: %v", forms[1])
 	}
-	if rec := d.do("GET", dashboardsPath(uuid.New())+"/metric-names", d.bobTok); rec.Code != 404 {
-		t.Fatalf("foreign org: %d", rec.Code)
+	if rec := d.do("GET", accDashboardsPath(d.accB)+"/metric-names", d.bobTok); rec.Code != 404 {
+		t.Fatalf("foreign account: %d", rec.Code)
 	}
 }
 
@@ -367,7 +384,7 @@ func TestDashboardQueryScopingLive(t *testing.T) {
 	ts := time.Now().Add(-time.Minute).UnixMilli()
 	seed := fmt.Sprintf("dash_probe_a{observatory_org=%q,observatory_vm=%q,run=%q} 1 %d\n", d.org, d.vmA, run, ts) +
 		fmt.Sprintf("dash_probe_b{observatory_org=%q,observatory_vm=%q,run=%q} 2 %d\n", d.org, d.vmB, run, ts) +
-		fmt.Sprintf("dash_probe_node{observatory_org=%q,observatory_node=\"n1\",run=%q} 3 %d\n", d.org, run, ts)
+		fmt.Sprintf("dash_probe_node{observatory_org=%q,observatory_node=%q,run=%q} 3 %d\n", d.org, d.nodeA, run, ts)
 	resp, err := http.Post(metricsURL+"/api/v1/import/prometheus", "text/plain", strings.NewReader(seed))
 	if err != nil || resp.StatusCode >= 300 {
 		t.Fatal("seed", err)
@@ -429,7 +446,7 @@ func TestDashboardQueryScopingLive(t *testing.T) {
 		if !strings.Contains(own, "dash_probe_a") || strings.Contains(own, "dash_probe_node") != node {
 			t.Fatalf("node=%v own series: %s", node, own)
 		}
-		rec = d.do("GET", dashboardsPath(d.org)+"/metric-names?match="+url.QueryEscape(sel), d.bobTok)
+		rec = d.do("GET", accDashboardsPath(d.accA)+"/metric-names?match="+url.QueryEscape(sel), d.bobTok)
 		var names struct{ Names []string }
 		decode(t, rec, &names)
 		want := []string{"dash_probe_a"}
@@ -439,7 +456,7 @@ func TestDashboardQueryScopingLive(t *testing.T) {
 		if rec.Code != 200 || !slices.Equal(names.Names, want) {
 			t.Fatalf("node=%v names: %d %s", node, rec.Code, rec.Body.String())
 		}
-		rec = d.do("GET", dashboardsPath(d.org)+"/metric-names", d.bobTok)
+		rec = d.do("GET", accDashboardsPath(d.accA)+"/metric-names", d.bobTok)
 		names.Names = nil
 		decode(t, rec, &names)
 		if rec.Code != 200 || !slices.Contains(names.Names, "dash_probe_a") || slices.Contains(names.Names, "dash_probe_b") || slices.Contains(names.Names, "dash_probe_node") != node {
@@ -447,7 +464,7 @@ func TestDashboardQueryScopingLive(t *testing.T) {
 		}
 	}
 	var res struct{ Series []json.RawMessage }
-	if err := json.Unmarshal([]byte(instant(d.aliceTok, sel)), &res); err != nil || len(res.Series) != 3 {
-		t.Fatalf("admin sees all: %v %d", err, len(res.Series))
+	if err := json.Unmarshal([]byte(instant(d.aliceTok, sel)), &res); err != nil || len(res.Series) != 2 {
+		t.Fatalf("owner sees the account's VM and node: %v %d", err, len(res.Series))
 	}
 }

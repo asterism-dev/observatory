@@ -23,7 +23,7 @@ type execCall struct {
 func connectHub(t *testing.T, vm, devices string) (*fakeHub, *cli, *[]execCall, *[]execCall, func() string) {
 	h := newFakeHub(t)
 	meOneOrg(h)
-	h.on("GET /api/orgs/o1/vms", 200, `{"vms":[`+vm+`],"nodes":[]}`)
+	h.on("GET /api/accounts/a1/vms", 200, `{"vms":[`+vm+`],"nodes":[]}`)
 	h.on("GET /api/orgs/o1/devices", 200, devices)
 	c, _, errb := newTestCLI(t, h)
 	var execs, runs []execCall

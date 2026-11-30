@@ -112,7 +112,7 @@ func (h *registryEvents) push(ctx context.Context, ev registryEvent) error {
 	}
 	_, err = h.store.ImageVersion(ctx, img.ID, digest)
 	if errors.Is(err, store.ErrNotFound) {
-		if msg, err := h.overLimit(ctx, img.OrgID, v.Layers); err != nil {
+		if msg, err := h.overLimit(ctx, img.AccountID, v.Layers); err != nil {
 			return err
 		} else if msg != "" {
 			return h.reject(ctx, img, repo, digest, msg)
@@ -145,21 +145,18 @@ func (h *registryEvents) push(ctx context.Context, ev registryEvent) error {
 	return err
 }
 
-// overLimit returns the error message when the new layers would push the org past its image storage limit.
-func (h *registryEvents) overLimit(ctx context.Context, org uuid.UUID, layers []store.ImageLayer) (string, error) {
-	ls, err := h.store.Limits(ctx, org)
+// overLimit returns the error message when the new layers would push the account or its org past its image storage limit.
+func (h *registryEvents) overLimit(ctx context.Context, account uuid.UUID, layers []store.ImageLayer) (string, error) {
+	uses, err := h.store.ImageStorageUse(ctx, account, layers...)
 	if err != nil {
 		return "", err
 	}
-	limit := ls[store.ScopeOrg].ImageStorageGB
-	if limit == nil {
-		return "", nil
+	for _, u := range uses {
+		if u.Used > int64(u.LimitGB)<<30 {
+			return fmt.Sprintf("image storage limit exceeded (%d GB)", u.LimitGB), nil
+		}
 	}
-	used, err := h.store.OrgImageUsage(ctx, org, layers...)
-	if err != nil || used <= int64(*limit)<<30 {
-		return "", err
-	}
-	return fmt.Sprintf("image storage limit exceeded (%d GB)", *limit), nil
+	return "", nil
 }
 
 // attribute links the version to the build whose token pushed it, else to the pushing user.

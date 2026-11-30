@@ -10,60 +10,44 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
-	"github.com/asterism-dev/observatory/internal/store"
 	"github.com/asterism-dev/observatory/internal/telemetry"
 )
 
 var dashboardQueryTimeout = 30 * time.Second
 
-var (
-	orgVMMetrics   = authz.Rule{Effect: authz.Allow, Object: authz.ObjVMs + "/*", Action: store.ActionVMMetrics}
-	orgNodeMetrics = authz.Rule{Effect: authz.Allow, Object: authz.ObjNodes + "/*", Action: store.ActionNodeMetrics}
-	storeURL       = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://\S+`)
-)
+var storeURL = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://\S+`)
 
-// dashboardScope is what the caller may see of the org's metrics; org-wide grants count only without any deny under them.
-func (h *api) dashboardScope(r *http.Request, org uuid.UUID) (telemetry.Scope, error) {
-	p, _ := auth.PrincipalFrom(r.Context())
-	e, sub := h.z.Enforcer(), authz.UserSubject(p.User.ID)
-	holds := func(rule authz.Rule) (bool, error) {
-		err := e.CanHold(sub, org, []authz.Rule{rule})
-		if errors.Is(err, authz.ErrEscalation) {
-			return false, nil
-		}
-		return err == nil, err
-	}
+// metricsScope is the VMs and nodes of acc whose metrics user may read; resources of other accounts never count.
+func (h *api) metricsScope(r *http.Request, user, acc uuid.UUID) (telemetry.Scope, error) {
 	var s telemetry.Scope
-	allVMs, err := holds(orgVMMetrics)
-	if err != nil {
-		return s, err
-	}
-	if s.Nodes, err = holds(orgNodeMetrics); err != nil {
-		return s, err
-	}
-	if s.OrgWide = allVMs && s.Nodes; s.OrgWide {
-		return s, nil
-	}
-	vms, err := h.store.VMs(r.Context(), org)
+	vms, err := h.store.AccountVMs(r.Context(), acc)
 	if err != nil {
 		return s, err
 	}
 	for _, v := range vms {
-		if e.Allowed(sub, org, authz.VMObject(v.ID), store.ActionVMMetrics) {
+		if h.canAs(r, user, acc, "compute:vm:metrics", vmID(v), resourceContext(v.Tags, v.CreatedBy)) {
 			s.VMs = append(s.VMs, v.ID)
+		}
+	}
+	nodes, err := h.store.AccountNodes(r.Context(), acc)
+	if err != nil {
+		return s, err
+	}
+	for _, n := range nodes {
+		if h.canAs(r, user, acc, "compute:node:metrics", nodeID(n), resourceContext(n.Tags, n.CreatedBy)) {
+			s.Nodes = append(s.Nodes, n.ID)
 		}
 	}
 	return s, nil
 }
 
-// dashboardRequest resolves the org, applies the caller's rate limit and computes their scope; it writes errors itself.
+// dashboardRequest resolves the account, applies the caller's rate limit and computes their scope; it writes errors itself.
 func (h *api) dashboardRequest(w http.ResponseWriter, r *http.Request) (org uuid.UUID, scope telemetry.Scope, ok bool) {
 	if h.telemetry == nil {
 		writeError(w, http.StatusNotFound, "telemetry is off")
 		return org, scope, false
 	}
-	m, ok := h.orgFromPath(w, r)
+	acc, ok := h.accountFromPath(w, r)
 	if !ok {
 		return org, scope, false
 	}
@@ -72,12 +56,12 @@ func (h *api) dashboardRequest(w http.ResponseWriter, r *http.Request) (org uuid
 		writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 		return org, scope, false
 	}
-	scope, err := h.dashboardScope(r, m.Org.ID)
+	scope, err := h.metricsScope(r, p.User.ID, acc.ID)
 	if err != nil {
 		serverError(w, "dashboard scope", err)
 		return org, scope, false
 	}
-	return m.Org.ID, scope, true
+	return acc.OrgID, scope, true
 }
 
 // dashboardQueryError turns a rejected query into a 400 with the store's text, stripped of URLs that could point at it.

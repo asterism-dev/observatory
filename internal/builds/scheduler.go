@@ -14,7 +14,9 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/uuid"
 
+	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/integrations"
+	"github.com/asterism-dev/observatory/internal/policy"
 	"github.com/asterism-dev/observatory/internal/proto"
 	"github.com/asterism-dev/observatory/internal/registry"
 	"github.com/asterism-dev/observatory/internal/store"
@@ -37,6 +39,7 @@ var errNameTaken = errors.New("a VM with the builder's name exists")
 
 type Scheduler struct {
 	store      *store.Store
+	iam        *iam.Service
 	hubURL     string
 	builder    string
 	builderErr error
@@ -52,8 +55,8 @@ type Scheduler struct {
 }
 
 // New takes the builder image as repo@digest; builderErr says why it is empty, and every build then fails with it.
-func New(s *store.Store, hubURL, builder string, builderErr error, notify func(org uuid.UUID), online func(node uuid.UUID) bool) *Scheduler {
-	return &Scheduler{store: s, hubURL: strings.TrimRight(hubURL, "/"), builder: builder, builderErr: builderErr,
+func New(s *store.Store, rights *iam.Service, hubURL, builder string, builderErr error, notify func(org uuid.UUID), online func(node uuid.UUID) bool) *Scheduler {
+	return &Scheduler{store: s, iam: rights, hubURL: strings.TrimRight(hubURL, "/"), builder: builder, builderErr: builderErr,
 		notify: notify, online: online, kick: make(chan struct{}, 1), Size: DefaultSize, Now: time.Now}
 }
 
@@ -163,22 +166,15 @@ func (s *Scheduler) start(ctx context.Context, b store.ImageBuild) error {
 	if err != nil {
 		return err
 	}
-	node, ok, err := s.pickNode(ctx, img.OrgID)
+	node, ok, err := s.pickNode(ctx, img, b.StartedBy)
 	if err != nil || !ok {
 		return err
 	}
 	_, digest, _ := strings.Cut(s.builder, "@")
-	v := store.VM{OrgID: img.OrgID, NodeID: node, Name: "build-" + strings.ReplaceAll(b.ID.String(), "-", ""), Kind: store.VMKindBuilder,
+	// The builder acts as the build's starter in the image's account.
+	v := store.VM{OrgID: img.OrgID, AccountID: img.AccountID, NodeID: node, Name: "build-" + strings.ReplaceAll(b.ID.String(), "-", ""), Kind: store.VMKindBuilder,
 		CPUs: s.Size.CPUs, MemoryMB: s.Size.MemoryMB, DiskGB: s.Size.DiskGB, CreatedBy: b.StartedBy,
 		ImageRef: s.builder, ImageDigest: digest, ImageSource: store.VMKindBuilder}
-	switch img.Scope {
-	case store.EnvScopeTeam:
-		v.TeamID = img.OwnerID
-	case store.EnvScopeUser:
-		v.UserID = img.OwnerID
-	default:
-		v.UserID = &b.StartedBy
-	}
 	secret, err := s.store.BuildSecret(ctx, img.OrgID, b.ID)
 	if err != nil {
 		return err
@@ -215,16 +211,17 @@ func (s *Scheduler) start(ctx context.Context, b store.ImageBuild) error {
 	return nil
 }
 
-// pickNode returns the online node of org with the most memory left for the builder VM.
-func (s *Scheduler) pickNode(ctx context.Context, org uuid.UUID) (uuid.UUID, bool, error) {
-	nodes, err := s.store.Nodes(ctx, org)
+// pickNode returns the online node with the most memory left for the builder VM among those starter may use in img's account.
+func (s *Scheduler) pickNode(ctx context.Context, img store.Image, starter uuid.UUID) (uuid.UUID, bool, error) {
+	nodes, err := s.store.Nodes(ctx, img.OrgID)
 	if err != nil {
 		return uuid.Nil, false, err
 	}
 	// ponytail: memory-only fit against the node's reported RAM; add CPU and disk once nodes report usable capacity.
 	best, bestFree := uuid.Nil, s.Size.MemoryMB-1
 	for _, n := range nodes {
-		if !n.Enrolled || n.Quarantined || !s.online(n.ID) {
+		if !n.Enrolled || n.Quarantined || !s.online(n.ID) ||
+			!s.iam.Can(starter, img.AccountID, "compute:node:use", policy.NewID("compute", n.AccountID, "node", n.ID.String()), policy.ResourceContext(n.Tags, n.CreatedBy)).Allowed {
 			continue
 		}
 		vms, err := s.store.VMsOnNode(ctx, n.ID)
@@ -299,11 +296,11 @@ func (s *Scheduler) BootEnv(ctx context.Context, v store.VM) (map[string]string,
 	if err != nil {
 		return nil, nil, err
 	}
-	envs, err := s.store.EnvVars(ctx, v.OrgID)
+	envs, err := s.store.ImageEnvVars(ctx, b.ImageID)
 	if err != nil {
 		return nil, nil, err
 	}
-	igs, err := s.store.Integrations(ctx, v.OrgID)
+	igs, err := s.store.ImageIntegrations(ctx, b.ImageID, b.StartedBy)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -317,9 +314,7 @@ func (s *Scheduler) BootEnv(ctx context.Context, v store.VM) (map[string]string,
 			if !slices.Contains(secrets, ref.Name) {
 				secrets = append(secrets, ref.Name)
 			}
-			i := slices.IndexFunc(envs, func(e store.EnvVar) bool {
-				return e.Scope == ref.Scope && sameOwner(e.OwnerID, ref.OwnerID) && e.Name == ref.Name
-			})
+			i := slices.IndexFunc(envs, func(e store.EnvVar) bool { return e.Name == ref.Name })
 			if i < 0 {
 				continue
 			}
@@ -330,23 +325,21 @@ func (s *Scheduler) BootEnv(ctx context.Context, v store.VM) (map[string]string,
 			if !slices.Contains(kinds, ref.Name) {
 				kinds = append(kinds, ref.Name)
 			}
-			i := slices.IndexFunc(igs, func(g store.Integration) bool {
-				return g.Scope == ref.Scope && sameOwner(g.OwnerID, ref.OwnerID) && string(g.Kind) == ref.Name
-			})
+			g, ok := store.RecipeIntegration(igs, ref.Name, b.StartedBy)
 			// The real Google token must never reach a guest; the API refuses such recipes too.
-			if i < 0 || igs[i].Kind == integrations.GCloud {
+			if !ok || g.Kind == integrations.GCloud {
 				continue
 			}
-			tok, err := s.store.IntegrationToken(ctx, igs[i])
+			tok, err := s.store.IntegrationToken(ctx, g)
 			if err != nil {
 				return nil, nil, err
 			}
-			if !igs[i].WasInVM {
-				if err := s.store.MarkIntegrationInVM(ctx, igs[i]); err != nil {
+			if !g.WasInVM {
+				if err := s.store.MarkIntegrationInVM(ctx, g); err != nil {
 					return nil, nil, err
 				}
 			}
-			tokens = append(tokens, proto.IntegrationToken{Kind: ref.Name, Token: tok, ExpiresAt: igs[i].AccessExpiresAt})
+			tokens = append(tokens, proto.IntegrationToken{Kind: ref.Name, Token: tok, ExpiresAt: g.AccessExpiresAt})
 		}
 	}
 	// Set last, so a secret of the same name cannot redirect the agent.
@@ -358,5 +351,3 @@ func (s *Scheduler) BootEnv(ctx context.Context, v store.VM) (map[string]string,
 	env["OBSERVATORY_BUILD_INTEGRATIONS"] = strings.Join(kinds, ",")
 	return env, tokens, nil
 }
-
-func sameOwner(a, b *uuid.UUID) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }

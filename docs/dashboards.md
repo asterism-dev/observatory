@@ -6,39 +6,25 @@ A dashboard is a page of charts built from the metrics in the hub's store: the b
 while it is off, dashboards can still be created and edited, but their panels say that telemetry is off (the query and
 metric-name endpoints answer 404 `telemetry is off`).
 
-## Scopes: who sees and edits a dashboard
+## Who sees and edits a dashboard
 
-A dashboard is in one of three scopes, chosen when you create it and changeable later under *Edit*, *Visibility*:
-
-| Scope | Who sees it | Who edits and deletes it |
-|---|---|---|
-| Private | only you | only you |
-| Team | members of the team | team admins, org admins and owners, and its creator while they are a member of the team |
-| Org | every member | org admins and owners, and its creator |
-
-- Any member creates private dashboards and dashboards of the teams they belong to; only org admins and owners create
-  org dashboards.
-- Moving a dashboard to another scope ("sharing") needs edit rights on it and the right to create in the target scope.
-  Only its creator can make a dashboard private, so an admin cannot take a shared dashboard away from its team.
-- No built-in role reaches another member's private dashboards, not even an owner's. They are deleted when their member
-  leaves the organization.
-
-The permission rules behind this are in [Permissions](permissions.md#dashboards).
+A dashboard belongs to an account and is visible to everyone in it whose role allows `telemetry:dashboard:read`
+(every built-in role). Members and admins create, edit, delete and tag the account's dashboards; viewers only see
+them. To restrict that, use a custom role, for example one that allows `telemetry:dashboard:edit` only where
+`obs:CreatedBy` is `${obs:UserId}` ([Permissions](permissions.md#conditions)). There are no private dashboards: to keep
+a dashboard to a few people, put it in an account only they are bound in.
 
 ## Whose data a panel shows
 
 A dashboard holds queries, not data. Every panel runs as the person viewing it, and the hub restricts each query to
-the data that person may read:
-
-- Org admins and owners (org-wide `vm:metrics` and `node:metrics`) see all metrics of the organization, including those of
-  deleted VMs.
-- Everyone else sees only series of VMs they hold `vm:metrics` on: their own VMs and their teams' VMs. Node series are
-  included only for viewers with `node:metrics` on all nodes (a custom role). A viewer with neither sees empty panels.
+the series of the account's VMs and nodes that person may read: VMs they hold `compute:vm:metrics` on and nodes they
+hold `compute:node:metrics` on. Members see all VMs of the account; node series need an admin or a custom role. A viewer
+sees empty panels. Series of deleted VMs and of other accounts are never included.
 
 The restriction is applied by the store to every series selector in the query, so query text such as
 `{__name__=~".+"}`, `label_replace`, subqueries or `absent()` cannot widen it. The metric-name suggestions in the
-editor are restricted the same way. So when Alice shares a dashboard with the org, Carol sees the same panels but only
-with data of the VMs Carol may read.
+editor are restricted the same way. So when Alice and Carol open the same dashboard, each sees the panels with the data
+they may read.
 
 ## Panels
 
@@ -95,7 +81,7 @@ sort_desc(histogram_quantile(0.95, sum by (le, observatory_vm_name) (rate(http_r
 
 | Limit | Value |
 |---|---|
-| Dashboards per organization | 50 |
+| Dashboards per account | 50 |
 | Panels per dashboard | 20 |
 | Name and panel title | 100 characters |
 | Query | 4 KiB |
@@ -106,15 +92,15 @@ sort_desc(histogram_quantile(0.95, sum by (le, observatory_vm_name) (rate(http_r
 
 Two people editing the same dashboard do not overwrite each other: if it changed since you opened the editor, saving
 fails with "changed elsewhere" and you reload to see the other version. Creating, changing and deleting dashboards is
-recorded in the audit log (`dashboard:create`, `dashboard:update`, `dashboard:delete`); an update that moves a dashboard
-to another scope also records where it came from (`fromScope`, `fromOwnerId`).
+recorded in the audit log (`dashboard:create`, `dashboard:update`, `dashboard:tag`, `dashboard:delete`).
 
 ## API
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/orgs/{org}/dashboards` | dashboards you can see, each with `canEdit` |
-| `POST /api/orgs/{org}/dashboards` | create: `{name, scope, teamId?, panels}` |
-| `GET`, `PUT`, `DELETE /api/orgs/{org}/dashboards/{id}` | read, update (send the `updatedAt` you read; a stale one gives 409), delete |
-| `POST /api/orgs/{org}/dashboards/query` | `{query, from, to, step?}` for a range or `{query, time?}` for one instant |
-| `GET /api/orgs/{org}/dashboards/metric-names?match=` | metric names you can see, optionally limited by a series selector |
+| `GET /api/accounts/{account}/dashboards` | dashboards you can see, each with `canEdit` and `canDelete` |
+| `POST /api/accounts/{account}/dashboards` | create: `{name, panels, tags?}` |
+| `GET`, `PUT`, `DELETE /api/accounts/{account}/dashboards/{id}` | read, update (send the `updatedAt` you read; a stale one gives 409), delete |
+| `PUT /api/accounts/{account}/dashboards/{id}/tags` | replace the tags |
+| `POST /api/accounts/{account}/dashboards/query` | `{query, from, to, step?}` for a range or `{query, time?}` for one instant |
+| `GET /api/accounts/{account}/dashboards/metric-names?match=` | metric names you can see, optionally limited by a series selector |

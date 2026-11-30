@@ -7,8 +7,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-
-	"github.com/asterism-dev/observatory/internal/authz"
 )
 
 var (
@@ -102,6 +100,16 @@ func (s *Store) LockMember(ctx context.Context, orgID, userID uuid.UUID) (Role, 
 	return role, err
 }
 
+// ShareLockMember returns the user's role in org and share-locks the membership, so it can't change or vanish before commit.
+func (s *Store) ShareLockMember(ctx context.Context, orgID, userID uuid.UUID) (Role, error) {
+	var role Role
+	err := s.q.QueryRow(ctx, "SELECT role FROM memberships WHERE org_id = $1 AND user_id = $2 FOR SHARE", orgID, userID).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotMember
+	}
+	return role, err
+}
+
 // checkNotLastOwner must run after lockMember so the count can't change before commit.
 func (s *Store) checkNotLastOwner(ctx context.Context, orgID uuid.UUID, current Role) error {
 	if current != RoleOwner {
@@ -133,7 +141,7 @@ func (s *Store) SetMemberRole(ctx context.Context, orgID, userID uuid.UUID, role
 	})
 }
 
-// RemoveMember also drops the user's team memberships, role bindings, limits, private variables and private integrations in the org; devices go by cascade.
+// RemoveMember also drops the user's bindings, and their owner-tagged integrations in the org; devices go by cascade. Everything else they made belongs to its account and stays.
 func (s *Store) RemoveMember(ctx context.Context, orgID, userID uuid.UUID) error {
 	return s.InTx(ctx, func(tx *Store) error {
 		current, err := tx.LockMember(ctx, orgID, userID)
@@ -143,38 +151,10 @@ func (s *Store) RemoveMember(ctx context.Context, orgID, userID uuid.UUID) error
 		if err := tx.checkNotLastOwner(ctx, orgID, current); err != nil {
 			return err
 		}
-		var owns bool
-		if err := tx.q.QueryRow(ctx, `
-			SELECT EXISTS (SELECT 1 FROM vms WHERE org_id = $1 AND user_id = $2)
-				OR EXISTS (SELECT 1 FROM disks WHERE org_id = $1 AND user_id = $2 AND deleted_at IS NULL)`, orgID, userID).Scan(&owns); err != nil {
+		if _, err := tx.q.Exec(ctx, "DELETE FROM account_bindings WHERE user_id = $2 AND account_id IN (SELECT id FROM accounts WHERE org_id = $1)", orgID, userID); err != nil {
 			return err
 		}
-		if owns {
-			return ErrOwnsResources
-		}
-		if _, err := tx.q.Exec(ctx, `
-			DELETE FROM team_members WHERE user_id = $2 AND team_id IN (SELECT id FROM teams WHERE org_id = $1)`, orgID, userID); err != nil {
-			return err
-		}
-		if _, err := tx.q.Exec(ctx, "DELETE FROM role_bindings WHERE org_id = $1 AND subject = $2", orgID, authz.UserSubject(userID)); err != nil {
-			return err
-		}
-		if _, err := tx.q.Exec(ctx, "DELETE FROM limits WHERE org_id = $1 AND scope = $2", orgID, authz.UserSubject(userID)); err != nil {
-			return err
-		}
-		if _, err := tx.q.Exec(ctx, "DELETE FROM env_vars WHERE org_id = $1 AND scope = 'user' AND user_id = $2", orgID, userID); err != nil {
-			return err
-		}
-		if _, err := tx.q.Exec(ctx, "DELETE FROM integrations WHERE org_id = $1 AND scope = 'user' AND user_id = $2", orgID, userID); err != nil {
-			return err
-		}
-		if _, err := tx.q.Exec(ctx, "DELETE FROM images WHERE org_id = $1 AND scope = 'user' AND user_id = $2", orgID, userID); err != nil {
-			return err
-		}
-		if _, err := tx.q.Exec(ctx, "DELETE FROM image_defaults WHERE org_id = $1 AND scope = 'user' AND user_id = $2", orgID, userID); err != nil {
-			return err
-		}
-		if _, err := tx.q.Exec(ctx, "DELETE FROM dashboards WHERE org_id = $1 AND scope = 'user' AND user_id = $2", orgID, userID); err != nil {
+		if _, err := tx.q.Exec(ctx, "DELETE FROM integrations WHERE org_id = $1 AND tags->>'"+OwnerTag+"' = $2::text", orgID, userID); err != nil {
 			return err
 		}
 		_, err = tx.q.Exec(ctx, "DELETE FROM memberships WHERE org_id = $1 AND user_id = $2", orgID, userID)

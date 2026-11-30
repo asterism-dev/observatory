@@ -8,17 +8,18 @@ import (
 )
 
 type nodeJSON struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
-	State        string     `json:"state"`
-	Version      string     `json:"version"`
-	CPUs         int        `json:"cpus"`
-	MemoryMB     int        `json:"memoryMB"`
-	VMCount      int        `json:"vmCount"`
-	UsedCPUs     int        `json:"usedCPUs"`
-	UsedMemoryMB int        `json:"usedMemoryMB"`
-	LastSeen     *time.Time `json:"lastSeen"`
-	Quarantined  bool       `json:"quarantined"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	State        string            `json:"state"`
+	Version      string            `json:"version"`
+	CPUs         int               `json:"cpus"`
+	MemoryMB     int               `json:"memoryMB"`
+	VMCount      int               `json:"vmCount"`
+	UsedCPUs     int               `json:"usedCPUs"`
+	UsedMemoryMB int               `json:"usedMemoryMB"`
+	LastSeen     *time.Time        `json:"lastSeen"`
+	Quarantined  bool              `json:"quarantined"`
+	Tags         map[string]string `json:"tags"`
 	Image        *struct {
 		Version string     `json:"version"`
 		State   string     `json:"state"`
@@ -31,7 +32,7 @@ func nodeCommands() []command {
 	return []command{
 		{"node list", "", "list nodes", cmdNodeList},
 		{"node show", "<node>", "show a node", cmdNodeShow},
-		{"node add", "<name>", "register a node and print its install command", cmdNodeAdd},
+		{"node add", "<name> [--tag k=v]...", "register a node and print its install command", cmdNodeAdd},
 		{"node token", "<node>", "issue a new install command (revokes the current credential)", cmdNodeToken},
 		{"node rename", "<node> <name>", "rename a node", cmdNodeRename},
 		{"node delete", "<node>", "delete a node", cmdNodeDelete},
@@ -39,7 +40,7 @@ func nodeCommands() []command {
 }
 
 func (c *cli) findNode(key string) (nodeJSON, error) {
-	l, _, err := getList[nodeJSON](c, "/nodes")
+	l, _, err := getList[nodeJSON](c, c.accountPath, "/nodes")
 	if err != nil {
 		return nodeJSON{}, err
 	}
@@ -78,7 +79,7 @@ func cmdNodeList(c *cli, args []string) error {
 	if _, err := c.parse(c.flags("node list"), args, 0, 0); err != nil {
 		return err
 	}
-	l, raw, err := getList[nodeJSON](c, "/nodes")
+	l, raw, err := getList[nodeJSON](c, c.accountPath, "/nodes")
 	if err != nil {
 		return err
 	}
@@ -99,7 +100,7 @@ func cmdNodeShow(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path, err := c.orgPath("/nodes/" + n.ID)
+	path, err := c.accountPath("/nodes/" + n.ID)
 	if err != nil {
 		return err
 	}
@@ -112,7 +113,7 @@ func cmdNodeShow(c *cli, args []string) error {
 	}
 	pairs := [][2]string{{"name", n.Name}, {"id", n.ID}, {"state", nodeState(n)}, {"version", n.Version},
 		{"cpu", fmt.Sprintf("%d/%d used", n.UsedCPUs, n.CPUs)}, {"ram", gb(n.UsedMemoryMB) + "/" + gb(n.MemoryMB) + " used"},
-		{"vms", fmt.Sprint(n.VMCount)}, {"last seen", c.lastSeen(n)}, {"image", c.nodeImage(n)}}
+		{"vms", fmt.Sprint(n.VMCount)}, {"last seen", c.lastSeen(n)}, {"image", c.nodeImage(n)}, {"tags", tagsLabel(n.Tags)}}
 	if n.Image != nil && n.Image.Error != "" {
 		pairs = append(pairs, [2]string{"image error", n.Image.Error})
 	}
@@ -120,16 +121,21 @@ func cmdNodeShow(c *cli, args []string) error {
 }
 
 func cmdNodeAdd(c *cli, args []string) error {
-	pos, err := c.parse(c.flags("node add"), args, 1, 1)
+	fs := c.flags("node add")
+	tags := addTagFlag(fs)
+	pos, err := c.parse(fs, args, 1, 1)
 	if err != nil {
 		return err
 	}
-	path, err := c.orgPath("/nodes")
+	path, err := c.accountPath("/nodes")
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
-	if err := c.call(http.MethodPost, path, map[string]string{"name": pos[0]}, &raw); err != nil {
+	if err := c.call(http.MethodPost, path, struct {
+		Name string            `json:"name"`
+		Tags map[string]string `json:"tags,omitempty"`
+	}{pos[0], tags}, &raw); err != nil {
 		return err
 	}
 	var res struct {
@@ -155,7 +161,7 @@ func cmdNodeToken(c *cli, args []string) error {
 			return err
 		}
 	}
-	path, err := c.orgPath("/nodes/" + n.ID + "/credential")
+	path, err := c.accountPath("/nodes/" + n.ID + "/credential")
 	if err != nil {
 		return err
 	}
@@ -181,7 +187,7 @@ func cmdNodeRename(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path, err := c.orgPath("/nodes/" + n.ID)
+	path, err := c.accountPath("/nodes/" + n.ID)
 	if err != nil {
 		return err
 	}
@@ -204,7 +210,7 @@ func cmdNodeDelete(c *cli, args []string) error {
 	if err := c.confirm(fmt.Sprintf("Delete node %s?", n.Name)); err != nil {
 		return err
 	}
-	path, err := c.orgPath("/nodes/" + n.ID)
+	path, err := c.accountPath("/nodes/" + n.ID)
 	if err != nil {
 		return err
 	}

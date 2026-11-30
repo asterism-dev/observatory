@@ -21,11 +21,11 @@ import (
 	"github.com/asterism-dev/observatory/internal/accounts"
 	"github.com/asterism-dev/observatory/internal/api"
 	"github.com/asterism-dev/observatory/internal/auth"
-	"github.com/asterism-dev/observatory/internal/authz"
 	"github.com/asterism-dev/observatory/internal/builds"
 	"github.com/asterism-dev/observatory/internal/db"
 	"github.com/asterism-dev/observatory/internal/disks"
 	"github.com/asterism-dev/observatory/internal/fleet"
+	"github.com/asterism-dev/observatory/internal/iam"
 	"github.com/asterism-dev/observatory/internal/integrations"
 	"github.com/asterism-dev/observatory/internal/network"
 	"github.com/asterism-dev/observatory/internal/registry"
@@ -54,7 +54,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := db.Migrate(ctx, cfg.DatabaseURL); err != nil {
+	if err := db.Migrate(ctx, cfg.DatabaseURL, db.Hook{After: 34, Run: accounts.Materialize}); err != nil {
 		return err
 	}
 	pool, err := db.Open(ctx, cfg.DatabaseURL)
@@ -71,16 +71,11 @@ func run() error {
 	if err := s.CheckMasterKey(ctx); err != nil {
 		return err
 	}
-	z, err := authz.NewService(ctx, s.PolicySnapshot)
+	rights, err := iam.New(ctx, s.IAMSnapshot)
 	if err != nil {
 		return err
 	}
-	var shadow *accounts.Shadow
-	if cfg.AccountsShadow {
-		shadow = accounts.NewShadow(s.AccountSnapshot)
-		z.OnReload(shadow.Reload)
-	}
-	nh, err := network.Load(ctx, s, z, network.Config{GatewayHost: cfg.GatewayHost, GatewayToken: cfg.GatewayToken})
+	nh, err := network.Load(ctx, s, rights, network.Config{GatewayHost: cfg.GatewayHost, GatewayToken: cfg.GatewayToken})
 	if err != nil {
 		return err
 	}
@@ -89,7 +84,7 @@ func run() error {
 		return err
 	}
 	slog.Info("management addresses backfilled", "vms", filled)
-	a := &auth.Handler{Store: s, Auth: oidc, PublicURL: publicURL, Issuer: cfg.Issuer, CLIClientID: cfg.CLIClientID, Reload: z.Reload}
+	a := &auth.Handler{Store: s, Auth: oidc, PublicURL: publicURL, Issuer: cfg.Issuer, CLIClientID: cfg.CLIClientID, Reload: rights.Reload}
 
 	dist, err := fs.Sub(web.Dist, "dist")
 	if err != nil {
@@ -97,7 +92,7 @@ func run() error {
 	}
 	mux := http.NewServeMux()
 	a.Routes(mux)
-	f, err := fleet.New(ctx, s, z, nh)
+	f, err := fleet.New(ctx, s, rights, nh)
 	if err != nil {
 		return err
 	}
@@ -171,7 +166,7 @@ func run() error {
 		}
 		client := registry.Client{URL: cfg.RegistryURL, Issuer: iss}
 		tags = api.NewTagSync(s, client)
-		sched = newScheduler(ctx, s, f, cfg)
+		sched = newScheduler(ctx, s, rights, f, cfg)
 		if cfg.RegistryConfig != "" {
 			gc = registry.NewGC([]string{"registry", "garbage-collect", cfg.RegistryConfig}, cfg.RegistryGCTime, func(ctx context.Context) (int, error) {
 				active, err := s.ActiveBuilds(ctx)
@@ -183,16 +178,16 @@ func run() error {
 		} else {
 			slog.Warn("OBSERVATORY_REGISTRY_CONFIG is not set; the hub does not garbage-collect the registry")
 		}
-		api.RegistryEndpoints(mux, s, z, api.Registry{Upstream: upstream, PublicURL: publicURL, OtherURLs: []*url.URL{cfg.NodeURL, builderHub}, Issuer: iss, Builds: s, Manifests: client, Tags: tags, EventsSecret: cfg.RegistryEventsSecret, GC: gc})
+		api.RegistryEndpoints(mux, s, rights, api.Registry{Upstream: upstream, PublicURL: publicURL, OtherURLs: []*url.URL{cfg.NodeURL, builderHub}, Issuer: iss, Builds: s, Manifests: client, Tags: tags, EventsSecret: cfg.RegistryEventsSecret, GC: gc})
 		manifests = client
 		f.PullImagesFrom(cfg.NodeURL, iss)
 		f.BootBuildersWith(sched.BootEnv)
 		api.BuildEndpoints(mux, s, sched, client, tags, buildLogs)
 		go sched.Run(ctx, 10*time.Second)
-		go api.NewAutoRebuilds(s, z, sched, cfg.PublicURL, cfg.BuilderHubURL).Run(ctx, 10*time.Minute)
+		go api.NewAutoRebuilds(s, rights, sched, cfg.PublicURL, cfg.BuilderHubURL).Run(ctx, 10*time.Minute)
 	}
-	go api.NewVMExpiry(s, z, f).Run(ctx, time.Minute)
-	apiHandler := api.New(s, a, z, f, nh, dh, ig, manifests, tags, sched, gc, cfg.DocsURL, newer, firecrackerVersion(string(installScript)), tc, cfg.LogsRetention, shadow)
+	go api.NewVMExpiry(s, f).Run(ctx, time.Minute)
+	apiHandler := api.New(s, a, f, nh, dh, ig, manifests, tags, sched, gc, cfg.DocsURL, newer, firecrackerVersion(string(installScript)), tc, cfg.LogsRetention, rights)
 	mux.Handle("/api/", apiHandler)
 	mux.Handle("/", spa(dist))
 	// The mux would redirect unclean paths; the Grafana proxy sees them raw and refuses them.
@@ -220,7 +215,7 @@ func run() error {
 }
 
 // newScheduler resolves the builder image once; if that fails, every build fails with the reason until the hub restarts.
-func newScheduler(ctx context.Context, s *store.Store, f *fleet.Fleet, cfg config) *builds.Scheduler {
+func newScheduler(ctx context.Context, s *store.Store, rights *iam.Service, f *fleet.Fleet, cfg config) *builds.Scheduler {
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	builder, err := builds.ResolveBuilder(rctx, cfg.BuilderImage)
@@ -229,7 +224,7 @@ func newScheduler(ctx context.Context, s *store.Store, f *fleet.Fleet, cfg confi
 	} else {
 		slog.Info("builder image", "ref", builder)
 	}
-	sched := builds.New(s, cfg.BuilderHubURL, builder, err, f.NotifyOrg, f.Online)
+	sched := builds.New(s, rights, cfg.BuilderHubURL, builder, err, f.NotifyOrg, f.Online)
 	sched.Size = cfg.BuilderSize
 	return sched
 }
